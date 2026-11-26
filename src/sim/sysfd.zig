@@ -1,4 +1,4 @@
-//! Pipes, `eventfd` and `epoll` in system-call mode (plan §9.2,
+//! Pipes, `eventfd`, `timerfd` and `epoll` in system-call mode (plan §9.2,
 //! `plan3.md` D9): what an event loop is made of, beside its sockets.
 //!
 //! These have no counterpart in `std.Io`, so unlike files (`sysemu.zig`)
@@ -20,6 +20,19 @@
 //!   signals are not modelled).
 //! - `eventfd`, `eventfd2` (`EFD_SEMAPHORE`, `EFD_NONBLOCK`,
 //!   `EFD_CLOEXEC`).
+//! - `timerfd_create` (`CLOCK_REALTIME`, `CLOCK_MONOTONIC`,
+//!   `CLOCK_BOOTTIME`; `TFD_NONBLOCK`, `TFD_CLOEXEC`), `timerfd_settime`
+//!   (a relative time, or `TFD_TIMER_ABSTIME`; once or periodic) and
+//!   `timerfd_gettime`, in virtual time: a read gives the number of
+//!   expiries since the last, waiting for the next if there were none, and
+//!   the timer is ready for `poll` and `epoll` once it has expired. A
+//!   timer runs on its clock as the program reads it, the node's drift and
+//!   the real-time clock's steps included, so an absolute time is reached
+//!   when that clock reaches it; `TFD_TIMER_CANCEL_ON_SET` never cancels
+//!   (a step is not a `clock_settime`); the alarm clocks fail with
+//!   `EPERM`, as for a program without `CAP_WAKE_ALARM`; `readv` of a
+//!   timer is `EINVAL` unless its first buffer holds 8 bytes;
+//!   `TFD_IOC_SET_TICKS` is stray.
 //! - `socketpair` of the Unix domain, `SOCK_STREAM` (`SOCK_NONBLOCK`,
 //!   `SOCK_CLOEXEC`): two descriptors, each of which reads what was
 //!   written to the other. It is two pipes, one each way, of 64 KiB
@@ -38,15 +51,17 @@
 //!   raised; and a task that writes more than 64 KiB before anyone reads
 //!   waits here where on Linux it would wait only past about 208 KiB.
 //! - `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`,
-//!   `epoll_pwait`, `epoll_pwait2`, over sockets, pipes, pairs and eventfds,
+//!   `epoll_pwait`, `epoll_pwait2`, over sockets, pipes, pairs, eventfds
+//!   and timerfds,
 //!   level-triggered, edge-triggered (`EPOLLET`) and `EPOLLONESHOT`.
 //! - On these descriptors: `read`, `write`, `readv`, `writev`, `close`,
 //!   `fstat` (the kind only), `fcntl` for the flags, `ioctl` `FIONBIO`
-//!   and, for a pipe or a pair, `FIONREAD`. On a pipe, an eventfd or
-//!   an epoll set the calls a pair has beside these fail with `ENOTSOCK`.
+//!   and, for a pipe or a pair, `FIONREAD`. On a pipe, an eventfd, a
+//!   timerfd or an epoll set the calls a pair has beside these fail with
+//!   `ENOTSOCK`.
 //! - `dup` and `fcntl` `F_DUPFD`, `F_DUPFD_CLOEXEC` of one of these (mio
 //!   and so tokio duplicate their epoll descriptor): a second descriptor
-//!   for the same pipe end, counter or epoll set, which lives until the
+//!   for the same pipe end, counter, timer or epoll set, which lives until the
 //!   last is closed. The new number is the lowest free one here, whatever
 //!   minimum `F_DUPFD` asks for. Two divergences: a descriptor leaves
 //!   the epoll sets it is in when it is closed, where Linux keeps it
@@ -58,8 +73,9 @@
 //! something arrives. Here an event is reported once, and reported again
 //! after it was seen to be gone, after the program made any call on that
 //! descriptor, after a write to the other end of a pipe (or a read from
-//! it), and, for a socket, after anything changed in the network or
-//! virtual time passed, since either may be an arrival. The aim is that a
+//! it), for a socket after anything changed in the network or virtual
+//! time passed, since either may be an arrival, and for a timer after it
+//! expired or was set. The aim is that a
 //! program misses no edge Linux would give it. It may get one Linux would
 //! not (after a partial read, with nothing new arrived), which means a
 //! program that fails to drain a descriptor is not caught by this.
@@ -99,7 +115,7 @@ pub const pipe_bytes = 65536;
 /// POSIX `PIPE_BUF`: a write of up to this many bytes is not split.
 const pipe_atomic_bytes = 4096;
 
-const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll };
+const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd };
 
 const Slot = struct {
     kind: Kind = .free,
@@ -142,6 +158,55 @@ const Counter = struct {
     value: u64 = 0,
 };
 
+/// A timerfd's timer, and how many descriptors it has.
+const Timer = struct {
+    holders: u8 = 0,
+    /// The next expiry, as a time on the timer's clock (what
+    /// `clock_gettime` of it gives, drift and steps included); null while
+    /// disarmed.
+    next: ?i128 = null,
+    /// 0 for a timer that expires once.
+    interval_ns: u64 = 0,
+    /// Expiries not yet read.
+    ticks: u64 = 0,
+    /// Expiries ever: an edge-triggered `epoll` entry hears of each one.
+    expiries: u64 = 0,
+    /// The clock it was made on (`CLOCK_MONOTONIC` and the rest).
+    clock: u32 = 1,
+
+    /// Its clock now.
+    fn clockNow(t: *const Timer, s: *Sim) i128 {
+        return sysemu.clockNs(s, t.clock).?;
+    }
+
+    /// Counts the expiries up to its clock's `now`, and returns `now`.
+    fn settle(t: *Timer, s: *Sim) i128 {
+        const now = t.clockNow(s);
+        const next = t.next orelse return now;
+        if (now < next) return now;
+        if (t.interval_ns == 0) {
+            t.ticks +|= 1;
+            t.expiries +%= 1;
+            t.next = null;
+            return now;
+        }
+        const behind: u64 = @intCast(@min(now - next, std.math.maxInt(u64)));
+        const n = behind / t.interval_ns + 1;
+        t.ticks +|= n;
+        t.expiries +%= n;
+        t.next = next + @as(i128, n) * t.interval_ns;
+        return now;
+    }
+
+    /// When it next expires, in the simulator's time: its clock runs at
+    /// its node's pace (`Sim.globalDelta`, as a sleep's does). Null while
+    /// disarmed. Its clock reads `clock_now` now.
+    fn due(t: *const Timer, s: *Sim, clock_now: i128) ?u64 {
+        const next = t.next orelse return null;
+        return s.now_ns +| s.globalDelta(next - clock_now);
+    }
+};
+
 const Entry = struct {
     fd: i32,
     events: u32,
@@ -150,6 +215,8 @@ const Entry = struct {
     armed: u32 = ~@as(u32, 0),
     /// `EPOLLONESHOT` after its report: silent until `EPOLL_CTL_MOD`.
     disabled: bool = false,
+    /// For a timer: its expiries at the last scan (`Timer.expiries`).
+    expiries: u64 = 0,
 };
 
 const Epoll = struct {
@@ -169,6 +236,7 @@ const Epoll = struct {
 threadlocal var slots: [slots_max]Slot = @splat(.{});
 threadlocal var pipes: [pipes_max]Pipe = @splat(.{});
 threadlocal var counters: [slots_max]Counter = @splat(.{});
+threadlocal var timers: [slots_max]Timer = @splat(.{});
 threadlocal var epolls: [epolls_max]Epoll = @splat(.{});
 /// The pipes' bytes, mapped on the first `pipe` of the thread and kept.
 threadlocal var pipe_buffers: ?[]u8 = null;
@@ -189,6 +257,7 @@ pub fn reset() void {
     slots = @splat(.{});
     for (&pipes) |*p| p.* = .{};
     counters = @splat(.{});
+    timers = @splat(.{});
     for (&epolls) |*e| e.* = .{};
     epoll_count = 0;
     net_changes = 0;
@@ -259,6 +328,11 @@ fn release(index: usize) void {
             c.holders -= 1;
             if (c.holders == 0) c.* = .{};
         },
+        .timerfd => {
+            const t = &timers[slot.object];
+            t.holders -= 1;
+            if (t.holders == 0) t.* = .{};
+        },
         .epoll => {
             const e = &epolls[slot.object];
             e.holders -= 1;
@@ -307,6 +381,15 @@ fn touchedCounter(index: usize) void {
     if (epoll_count == 0) return;
     for (&slots, 0..) |*slot, i| {
         if (slot.kind == .eventfd and slot.object == index) touched(fdOf(i));
+    }
+}
+
+/// A timer was set or read: an edge for whoever watches any of its
+/// descriptors.
+fn touchedTimer(index: usize) void {
+    if (epoll_count == 0) return;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .timerfd and slot.object == index) touched(fdOf(i));
     }
 }
 
@@ -417,12 +500,19 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         293 => return pipe(s, a[0], @truncate(a[1])),
         284 => return eventfd(s, a[0], 0),
         290 => return eventfd(s, a[0], @truncate(a[1])),
+        283 => return timerfdCreate(s, @truncate(a[0]), @truncate(a[1])),
         213 => return if (@as(i32, @bitCast(@as(u32, @truncate(a[0])))) <= 0) fail(.INVAL) else epollCreate(s, 0),
         291 => return epollCreate(s, @truncate(a[0])),
         53 => return socketpair(s, @truncate(a[0]), @truncate(a[1]), @truncate(a[2]), a[3]),
         else => {},
     }
     const fd: i32 = @bitCast(@as(u32, @truncate(a[0])));
+    // A timer call on another simulated descriptor: not a timer.
+    if ((number == 286 or number == 287) and !isFd(fd)) return switch (sysemu.descriptorKind(s, fd)) {
+        .real => null,
+        .closed => fail(.BADF),
+        .file, .pollable => fail(.INVAL),
+    };
     if (!isFd(fd)) return null;
     // A scheduling point, before the descriptor is looked at.
     s.yieldPoint();
@@ -439,6 +529,8 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             }
             break :blk epollWait(s, slot, a[1], a[2], deadline);
         },
+        286 => timerfdSettime(s, slot, @truncate(a[1]), a[2], a[3]),
+        287 => timerfdGettime(s, slot, a[1]),
         0 => read(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), false),
         1 => write(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), false),
         44, 45, 46, 47, 48, 51, 52, 54, 55 => if (slot.kind == .pair) onSocket(s, slot, number, a) else fail(.NOTSOCK),
@@ -774,6 +866,116 @@ fn eventWrite(s: *Sim, slot: *Slot, buf: []const u8) u64 {
     return 8;
 }
 
+// --- timerfd --------------------------------------------------------------------
+
+const tfd_timer_abstime = 1;
+const tfd_timer_cancel_on_set = 2;
+
+fn timerfdCreate(s: *Sim, clock: u32, flags: u32) ?u64 {
+    // CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME; the two alarm
+    // clocks need a capability the program does not have.
+    const known = clock == 0 or clock == 1 or clock == 7 or clock == 8 or clock == 9;
+    if (!known or flags & ~@as(u32, o_nonblock | o_cloexec) != 0) return fail(.INVAL);
+    if (clock == 8 or clock == 9) return fail(.PERM);
+    const index = for (&timers, 0..) |*t, n| {
+        if (t.holders == 0) break n;
+    } else return fail(.MFILE);
+    const i = take(s, .timerfd) orelse return fail(.MFILE);
+    slots[i].object = @intCast(index);
+    slots[i].nonblock = flags & o_nonblock != 0;
+    timers[index] = .{ .holders = 1, .clock = clock };
+    return @intCast(fdOf(i));
+}
+
+/// A `struct timespec`'s nanoseconds, or null for one Linux refuses.
+fn specNs(sec: i64, nsec: i64) ?u64 {
+    if (sec < 0 or nsec < 0 or nsec >= std.time.ns_per_s) return null;
+    return @as(u64, @intCast(sec)) *| std.time.ns_per_s +| @as(u64, @intCast(nsec));
+}
+
+/// Writes a timer's `struct itimerspec`: its interval, and the time on
+/// its clock to its next expiry (0 while disarmed). Its clock reads
+/// `clock_now`, which `settle` gave.
+fn writeSpec(t: *const Timer, clock_now: i128, out_ptr: u64) void {
+    const left: u64 = if (t.next) |next| @intCast(@min(next - clock_now, std.math.maxInt(i64))) else 0;
+    const out: *align(1) [4]i64 = @ptrFromInt(out_ptr);
+    out.* = .{
+        @intCast(t.interval_ns / std.time.ns_per_s), @intCast(t.interval_ns % std.time.ns_per_s),
+        @intCast(left / std.time.ns_per_s),          @intCast(left % std.time.ns_per_s),
+    };
+}
+
+fn timerfdSettime(s: *Sim, slot: *Slot, flags: u32, new_ptr: u64, old_ptr: u64) u64 {
+    if (slot.kind != .timerfd) return fail(.INVAL);
+    if (flags & ~@as(u32, tfd_timer_abstime | tfd_timer_cancel_on_set) != 0) return fail(.INVAL);
+    if (new_ptr == 0) return fail(.FAULT);
+    const new: *align(1) const [4]i64 = @ptrFromInt(new_ptr);
+    const interval = specNs(new[0], new[1]) orelse return fail(.INVAL);
+    const value = specNs(new[2], new[3]) orelse return fail(.INVAL);
+    const t = &timers[slot.object];
+    const now = t.settle(s);
+    if (old_ptr != 0) writeSpec(t, now, old_ptr);
+    t.ticks = 0;
+    t.interval_ns = interval;
+    t.next = if (value == 0) null else if (flags & tfd_timer_abstime == 0) now + value else @as(i128, value);
+    // An absolute time already past: the expiries it missed count at
+    // once, as Linux's do.
+    _ = t.settle(s);
+    touchedTimer(slot.object);
+    s.wakeNetwork();
+    return 0;
+}
+
+fn timerfdGettime(s: *Sim, slot: *Slot, out_ptr: u64) u64 {
+    if (slot.kind != .timerfd) return fail(.INVAL);
+    if (out_ptr == 0) return fail(.FAULT);
+    const t = &timers[slot.object];
+    writeSpec(t, t.settle(s), out_ptr);
+    return 0;
+}
+
+/// A read: how many times the timer expired since the last, as 8 bytes;
+/// it waits for the next expiry when there was none.
+fn timerRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
+    if (buf.len < 8) return fail(.INVAL);
+    const gen = slot.gen;
+    const t = &timers[slot.object];
+    while (true) {
+        const now = t.settle(s);
+        if (t.ticks > 0) break;
+        if (slot.nonblock) return fail(.AGAIN);
+        // Until it is due, or another task sets it.
+        if (!wait(s, t.due(s, now))) return fail(.INTR);
+        if (slot.gen != gen) return fail(.BADF);
+    }
+    std.mem.writeInt(u64, buf[0..8], t.ticks, .little);
+    t.ticks = 0;
+    touchedTimer(slot.object);
+    return 8;
+}
+
+/// When, in the simulator's time, the next armed timer of the run that
+/// is not yet due expires: a wait for readiness (`poll`, `epoll_wait`)
+/// wakes then.
+pub fn nextTimerAfter(s: *Sim) ?u64 {
+    var best: ?u64 = null;
+    for (&timers) |*t| {
+        if (t.holders == 0) continue;
+        const next = t.next orelse continue;
+        const now = t.clockNow(s);
+        if (next <= now) continue;
+        const at = t.due(s, now).?;
+        best = if (best) |b| @min(b, at) else at;
+    }
+    return best;
+}
+
+/// The expiries ever of the timer `fd` is for; null for another kind.
+fn timerExpiries(fd: i32) ?u64 {
+    const slot = slotOf(fd) orelse return null;
+    return if (slot.kind == .timerfd) timers[slot.object].expiries else null;
+}
+
 // --- read, write and the rest -----------------------------------------------------
 
 /// `dontwait` is `MSG_DONTWAIT`, which only a pair is given.
@@ -782,6 +984,7 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
         .pipe_read => pipeRead(s, slot, buf, .{}),
         .pair => pipeRead(s, slot, buf, .{ .dontwait = dontwait }),
         .eventfd => eventRead(s, slot, buf),
+        .timerfd => timerRead(s, slot, buf),
         .pipe_write => fail(.BADF),
         .epoll => fail(.INVAL),
         .free => unreachable,
@@ -794,7 +997,7 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
         .pair => pipeWrite(s, slot, slot.out, buf, false, dontwait),
         .eventfd => eventWrite(s, slot, buf),
         .pipe_read => fail(.BADF),
-        .epoll => fail(.INVAL),
+        .epoll, .timerfd => fail(.INVAL),
         .free => unreachable,
     };
 }
@@ -880,6 +1083,7 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
             pipes[from.out].writers += 1;
         },
         .eventfd => counters[from.object].holders += 1,
+        .timerfd => timers[from.object].holders += 1,
         .epoll => epolls[from.object].holders += 1,
     }
     return @intCast(fdOf(i));
@@ -944,8 +1148,8 @@ const rdnorm = 0x40;
 const wrnorm = 0x100;
 const poll_rdhup = 0x2000;
 
-/// The events one of these descriptors has, as `poll` names them.
-pub fn pollMask(fd: i32) u16 {
+/// The events one of these descriptors has now, as `poll` names them.
+pub fn pollMask(s: *Sim, fd: i32) u16 {
     const slot = slotOf(fd) orelse return poll_nval;
     var m: u16 = 0;
     switch (slot.kind) {
@@ -977,6 +1181,11 @@ pub fn pollMask(fd: i32) u16 {
             const value = counters[slot.object].value;
             if (value > 0) m |= poll_in | rdnorm;
             if (value < counter_max) m |= poll_out | wrnorm;
+        },
+        .timerfd => {
+            const t = &timers[slot.object];
+            _ = t.settle(s);
+            if (t.ticks > 0) m |= poll_in | rdnorm;
         },
         // An epoll set inside a `poll` is not emulated: the caller makes
         // the call a stray before asking.
@@ -1016,7 +1225,7 @@ fn epollCreate(s: *Sim, flags: u32) ?u64 {
 fn epollCtl(s: *Sim, slot: *Slot, op: u32, fd: i32, event_ptr: u64) ?u64 {
     if (slot.kind != .epoll) return fail(.INVAL);
     const e = &epolls[slot.object];
-    // What may be in a set: a socket, a pipe, an eventfd.
+    // What may be in a set: a socket, a pipe, an eventfd, a timerfd.
     switch (sysemu.descriptorKind(s, fd)) {
         .real => return null,
         .closed => return fail(.BADF),
@@ -1079,6 +1288,11 @@ fn epollWait(s: *Sim, slot: *Slot, events_ptr: u64, max_events: u64, deadline: ?
             // What is not ready now is an edge when it next is.
             entry.armed |= ~mask;
             if (maybe_arrived and sysnet.isSocketFd(entry.fd)) entry.armed = ~@as(u32, 0);
+            // A timer's expiry is an edge: one since the last scan.
+            if (timerExpiries(entry.fd)) |count| {
+                if (count != entry.expiries) entry.armed = ~@as(u32, 0);
+                entry.expiries = count;
+            }
             if (entry.disabled or n == out_events.len) continue;
             var ready = mask & ((entry.events & 0xFFFF) | epoll_always);
             if (entry.events & epoll_et != 0) ready &= entry.armed;
@@ -1092,9 +1306,11 @@ fn epollWait(s: *Sim, slot: *Slot, events_ptr: u64, max_events: u64, deadline: ?
         }
         if (n > 0) return n;
         if (deadline) |d| if (s.now_ns >= d) return 0;
-        // Wake for the next network event too: a delivery due later.
+        // Wake for the next network event too, a delivery due later, and
+        // for the next timer to expire.
         var until = deadline;
         if (s.net.nextEventAfter(s.now_ns)) |t| until = if (until) |d| @min(d, t) else t;
+        if (nextTimerAfter(s)) |t| until = if (until) |d| @min(d, t) else t;
         s.waitNetwork(until) catch return fail(.INTR);
         // Closed by another task while this one waited.
         if (slot.gen != gen) return fail(.BADF);

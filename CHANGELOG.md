@@ -5,6 +5,20 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 141 (core: timerfd)
+
+`timerfd_create` was a stray call in system-call mode. Event loops wait on timers through it, with `epoll`: Boost.Asio's reactor, systemd's sd-event and the libraries built like them. Such a program could not run in system-call mode at all.
+
+**What it is** (`src/sim/sysfd.zig`, "timerfd"). `timerfd_create` on `CLOCK_REALTIME`, `CLOCK_MONOTONIC` or `CLOCK_BOOTTIME` (`TFD_NONBLOCK`, `TFD_CLOEXEC`), `timerfd_settime` (a relative time or `TFD_TIMER_ABSTIME`, once or periodic, with the setting before), `timerfd_gettime`, and `read`, which gives the number of expiries since the last and waits for the next if there were none. A timer runs on its clock as the program reads it: the node's drift and the real-time clock's steps included, so a timer never expires before its clock reaches the time, as a sleep does not. An absolute time already past counts the expiries it missed, as Linux's does. The timer is ready for `poll` and `epoll` once it has expired, and both wake when it is due; an edge-triggered `epoll` entry hears of each expiry once. A duplicate is the same timer. Linux's errors: `EINVAL` for an unknown clock or flag, a time out of range, a read of less than 8 bytes, a write, and a timer call on a descriptor that is not a timer; `EPERM` for the alarm clocks. `poll` and `epoll_wait` find the next timer through `sysfd.nextTimerAfter`, and the simulator's `globalDelta` is public for it.
+
+**Tested** (`src/tests/sysmode_test.zig`): a read waiting for a timer 30 ms ahead, after exactly 30 ms; a periodic timer read after 35 ms (three expiries, 5 ms to the next); the setting before, and expiries forgotten by a new one; absolute times ahead and overdue (three missed expiries); a non-blocking read with nothing; `poll` waking at the expiry; edge-triggered `epoll` reporting each expiry of a periodic timer once and nothing once disarmed, and an expiry not read only once; a duplicate; a read waiting on a disarmed timer that another task arms; an absolute time on `CLOCK_REALTIME`; under clock drift of up to 5000 ppm, a timer that expires no earlier than its clock says and counts expiries by its clock; a read that can never end, a deadlock; and Linux's errors.
+
+**Review.** A fresh reviewer found that a timer ran on the simulator's time and not on its node's clock, so under clock drift it could expire before the program's own clock reached the time (now it runs on its clock, as a sleep does; tested); that an edge-triggered `epoll` entry of an expired timer not read was reported again whenever time passed (now once for each expiry; tested); that a timer call on a simulated descriptor that is not a timer was a stray call where Linux says `EINVAL` (fixed; tested); and lists of descriptor kinds in the docs that left the timer out (fixed).
+
+Tested on Linux (WSL2, static musl, Debug): all 41 test binaries pass; Rust 16 of 16 on musl and on glibc 2.41; Windows, Debug: every step passed (with revision 142 on top). On top of revision 140 again: every system-call-mode test (67 passed, 1 skipped). Not run: the release configurations and `-Dsec`.
+
+**Limits.** `TFD_TIMER_CANCEL_ON_SET` never cancels: a step of the real-time clock is not a `clock_settime`. `TFD_IOC_SET_TICKS` is stray. `readv` of a timer is `EINVAL` unless its first buffer holds 8 bytes. `poll`'s and `epoll_wait`'s own timeouts are in the simulator's time and do not follow a node's drift (as before this revision), where a timer does. A run has as many timers as descriptors here (`slots_max`).
+
 ## Revision 140 (core: a shrink kept to a time, the tail cut first, and its best run printed on an interrupt)
 
 The sixth request of the SQL engine's second list, "shrink knobs", made exact by its session: the problem was wall time. A failing run of about 25,000 decisions went on shrinking long after the failure was clear, and the run count and the decision cap were the wrong levers. Now:

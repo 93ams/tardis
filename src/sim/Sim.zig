@@ -2979,7 +2979,7 @@ fn localTime(s: *const Sim, g: u64) i128 {
 
 /// Global virtual nanoseconds that elapse while the current node's clock
 /// advances by `local_delta`.
-fn globalDelta(s: *const Sim, local_delta: i128) u64 {
+pub fn globalDelta(s: *const Sim, local_delta: i128) u64 {
     if (local_delta <= 0) return 0;
     const drift = s.nodes[s.currentNode()].drift_ppm;
     const den: i128 = @as(i128, decide.ppm_one) + drift;

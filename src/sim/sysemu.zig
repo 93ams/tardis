@@ -66,7 +66,7 @@
 //! cancellation is spent. `dup`, and `fcntl` with `F_DUPFD` or
 //! `F_DUPFD_CLOEXEC`, give a file or a directory a second descriptor with
 //! the same position and flags (`dups`, below), as they do a socket
-//! (`sysnet.zig`) and a pipe, an eventfd or an epoll set (`sysfd.zig`).
+//! (`sysnet.zig`) and a pipe, an eventfd, a timerfd or an epoll set (`sysfd.zig`).
 //! `mmap` of a simulated file, shared or private, is emulated (below,
 //! "file mappings"). `O_TMPFILE`, `dup2`, `dup3` and `select`
 //! are not emulated: they are stray, as is `dup` of the root descriptor
@@ -342,9 +342,11 @@ fn poll(s: *Sim, fds_ptr: u64, nfds: u64, deadline: ?u64) ?u64 {
         }
         if (ready > 0) return ready;
         if (deadline) |d| if (s.now_ns >= d) return 0;
-        // Wake for the next network event too: a delivery due later.
+        // Wake for the next network event too, a delivery due later, and
+        // for the next timer to expire.
         var until = deadline;
         if (s.net.nextEventAfter(s.now_ns)) |t| until = if (until) |d| @min(d, t) else t;
+        if (sysfd.nextTimerAfter(s)) |t| until = if (until) |d| @min(d, t) else t;
         s.waitNetwork(until) catch return fail(.INTR);
     }
 }
@@ -358,14 +360,14 @@ pub const DescriptorKind = enum {
     closed,
     /// A simulated file or directory: always ready.
     file,
-    /// A socket, a pipe, an eventfd or an epoll set.
+    /// A socket, a pipe, an eventfd, a timerfd or an epoll set.
     pollable,
 };
 
 pub fn descriptorKind(s: *Sim, raw: i32) DescriptorKind {
     const fd = resolve(s, raw);
     if (sysnet.isSocketFd(fd)) return if (sysnet.pollMask(s, fd) == sysnet.pollnval) .closed else .pollable;
-    if (sysfd.isFd(fd)) return if (sysfd.pollMask(fd) == sysfd.poll_nval and !sysfd.isEpoll(fd)) .closed else .pollable;
+    if (sysfd.isFd(fd)) return if (sysfd.pollMask(s, fd) == sysfd.poll_nval and !sysfd.isEpoll(fd)) .closed else .pollable;
     if (!simulated(fd)) return .real;
     return if (fd == root_fd or fd == random_fd or handleOf(s, fd) != null) .file else .closed;
 }
@@ -374,13 +376,13 @@ pub fn descriptorKind(s: *Sim, raw: i32) DescriptorKind {
 pub fn descriptorMask(s: *Sim, raw: i32) u16 {
     const fd = resolve(s, raw);
     if (sysnet.isSocketFd(fd)) return sysnet.pollMask(s, fd);
-    if (sysfd.isFd(fd)) return sysfd.pollMask(fd);
+    if (sysfd.isFd(fd)) return sysfd.pollMask(s, fd);
     if (fd == root_fd or fd == random_fd or (simulated(fd) and handleOf(s, fd) != null))
         return sysnet.pollin | sysnet.pollout | 0x40 | 0x100;
     return sysnet.pollnval;
 }
 
-/// A run begins: no socket, pipe, eventfd or epoll set is open.
+/// A run begins: no socket, pipe, eventfd, timerfd or epoll set is open.
 pub fn resetRun() void {
     sysnet.reset();
     sysfd.reset();
@@ -416,9 +418,9 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
         56, 435, 334, 273, 24, 14, 60, 186, 218, 131, 11, 200, 234 => return systhread.emulate(s, number, a),
         else => {},
     }
-    // Pipes, eventfds and epoll sets (`sysfd.zig`).
+    // Pipes, eventfds, timerfds and epoll sets (`sysfd.zig`).
     switch (number) {
-        22, 293, 284, 290, 213, 291, 232, 233, 281, 441 => return sysfd.emulate(s, number, a),
+        22, 293, 284, 290, 213, 291, 232, 233, 281, 441, 283, 286, 287 => return sysfd.emulate(s, number, a),
         else => {},
     }
     // Only a call whose first argument is a descriptor: in another, it is
@@ -1979,6 +1981,12 @@ fn clockOf(id: u32) ?Io.Clock {
 
 fn nowNs(s: *Sim, clock: Io.Clock) i128 {
     return Io.Timestamp.now(s.io(), clock).nanoseconds;
+}
+
+/// What the clock `id` (`CLOCK_REALTIME` and the rest) reads now, in
+/// nanoseconds; null for a clock that is not answered.
+pub fn clockNs(s: *Sim, id: u32) ?i128 {
+    return nowNs(s, clockOf(id) orelse return null);
 }
 
 const Timespec = extern struct { sec: i64, nsec: i64 };

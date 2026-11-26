@@ -4268,3 +4268,218 @@ test "system-call mode: two tasks each waiting for the other's flock is a deadlo
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try testing.expectError(error.Deadlock, tardis.check(gpa, flockDeadlock, .{ .iterations = 1, .mode = .syscalls, .report = false }));
 }
+
+// --- timerfd ----------------------------------------------------------------------
+
+const ItimerSpec = extern struct { interval: Timespec, value: Timespec };
+const tfd_abstime = 1;
+const ms_ns = std.time.ns_per_ms;
+
+fn spec(interval_ns: u64, value_ns: u64) ItimerSpec {
+    return .{
+        .interval = .{ .sec = @intCast(interval_ns / std.time.ns_per_s), .nsec = @intCast(interval_ns % std.time.ns_per_s) },
+        .value = .{ .sec = @intCast(value_ns / std.time.ns_per_s), .nsec = @intCast(value_ns % std.time.ns_per_s) },
+    };
+}
+
+fn timerSet(fd: usize, flags: usize, interval_ns: u64, value_ns: u64) isize {
+    const new = spec(interval_ns, value_ns);
+    return sys(.timerfd_settime, fd, flags, @intFromPtr(&new), 0);
+}
+
+fn timerGet(fd: usize) !ItimerSpec {
+    var out: ItimerSpec = undefined;
+    _ = try ok(sys(.timerfd_gettime, fd, @intFromPtr(&out), 0, 0));
+    return out;
+}
+
+/// A read of the expiries since the last.
+fn expiries(fd: usize) !u64 {
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 8), try ok(sys(.read, fd, @intFromPtr(&buf), buf.len, 0)));
+    return std.mem.readInt(u64, &buf, .little);
+}
+
+fn timerfds(env: *Env) !void {
+    _ = env;
+    const t = try ok(sys(.timerfd_create, 1, 0, 0, 0)); // CLOCK_MONOTONIC
+    defer close(t);
+
+    // Once, 30 ms from now: a read waits for it, in virtual time.
+    var before = try monotonicNs();
+    _ = try ok(timerSet(t, 0, 0, 30 * ms_ns));
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+    try testing.expectEqual(30 * ms_ns, try monotonicNs() - before);
+    try testing.expectEqual(spec(0, 0), try timerGet(t));
+
+    // Every 10 ms: 35 ms later, three expiries, and 5 ms to the next.
+    _ = try ok(timerSet(t, 0, 10 * ms_ns, 10 * ms_ns));
+    sleepsMs(35);
+    try testing.expectEqual(spec(10 * ms_ns, 5 * ms_ns), try timerGet(t));
+    try testing.expectEqual(@as(u64, 3), try expiries(t));
+    // `timerfd_settime` gives what was set, and a new setting forgets
+    // the expiries not read.
+    sleepsMs(12);
+    var old: ItimerSpec = undefined;
+    const off = spec(0, 0);
+    _ = try ok(sys(.timerfd_settime, t, 0, @intFromPtr(&off), @intFromPtr(&old)));
+    try testing.expectEqual(spec(10 * ms_ns, 3 * ms_ns), old);
+    try testing.expectEqual(spec(0, 0), try timerGet(t));
+
+    // Absolute times on the timer's clock: ahead, and overdue (what it
+    // missed counts).
+    const now = try monotonicNs();
+    before = now;
+    _ = try ok(timerSet(t, tfd_abstime, 0, now + 20 * ms_ns));
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+    try testing.expectEqual(20 * ms_ns, try monotonicNs() - before);
+    const later = try monotonicNs();
+    _ = try ok(timerSet(t, tfd_abstime, 10 * ms_ns, later - 25 * ms_ns));
+    try testing.expectEqual(@as(u64, 3), try expiries(t));
+    try testing.expectEqual(spec(10 * ms_ns, 5 * ms_ns), try timerGet(t));
+    _ = try ok(timerSet(t, 0, 0, 0));
+
+    // Not blocking: nothing yet.
+    const quick = try ok(sys(.timerfd_create, 1, o_nonblock, 0, 0));
+    defer close(quick);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(errOf(.AGAIN), sys(.read, quick, @intFromPtr(&buf), buf.len, 0));
+
+    // `poll` wakes when it expires.
+    _ = try ok(timerSet(quick, 0, 0, 15 * ms_ns));
+    var p: PollFd = .{ .fd = @intCast(quick), .events = pollin, .revents = 0 };
+    before = try monotonicNs();
+    try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&p), 1, @as(u32, @bitCast(@as(i32, -1))), 0));
+    try testing.expectEqual(@as(i16, pollin), p.revents);
+    try testing.expectEqual(15 * ms_ns, try monotonicNs() - before);
+    try testing.expectEqual(@as(u64, 1), try expiries(quick));
+
+    // `epoll`, edge-triggered, every 5 ms: one report for each expiry
+    // read, each 5 ms after the last.
+    const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    defer close(ep);
+    _ = try ok(epollAdd(ep, 1, quick, epollin | epollet, 7));
+    _ = try ok(timerSet(quick, 0, 5 * ms_ns, 5 * ms_ns));
+    var events: [4]EpollEvent = undefined;
+    for (0..3) |_| {
+        before = try monotonicNs();
+        try testing.expectEqual(@as(usize, 1), try epollWait(ep, &events, -1));
+        try testing.expectEqual(@as(u64, 7), events[0].data);
+        try testing.expectEqual(5 * ms_ns, try monotonicNs() - before);
+        try testing.expectEqual(@as(u64, 1), try expiries(quick));
+    }
+    _ = try ok(timerSet(quick, 0, 0, 0));
+    try testing.expectEqual(@as(usize, 0), try epollWait(ep, &events, 20));
+
+    // A duplicate is the same timer.
+    const copy = try ok(sys(.dup, t, 0, 0, 0));
+    defer close(copy);
+    _ = try ok(timerSet(copy, 0, 0, 1 * ms_ns));
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+
+    // Linux's errors.
+    try testing.expectEqual(errOf(.INVAL), sys(.timerfd_create, 3, 0, 0, 0)); // CLOCK_THREAD_CPUTIME_ID
+    try testing.expectEqual(errOf(.PERM), sys(.timerfd_create, 9, 0, 0, 0)); // CLOCK_BOOTTIME_ALARM
+    try testing.expectEqual(errOf(.INVAL), sys(.timerfd_create, 1, 1, 0, 0));
+    const bad: ItimerSpec = .{ .interval = .{ .sec = 0, .nsec = 0 }, .value = .{ .sec = 0, .nsec = std.time.ns_per_s } };
+    try testing.expectEqual(errOf(.INVAL), sys(.timerfd_settime, t, 0, @intFromPtr(&bad), 0));
+    try testing.expectEqual(errOf(.INVAL), timerSet(t, 4, 0, ms_ns));
+    try testing.expectEqual(errOf(.INVAL), sys(.read, t, @intFromPtr(&buf), 4, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.write, t, @intFromPtr(&buf), 8, 0));
+    const efd = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    defer close(efd);
+    try testing.expectEqual(errOf(.INVAL), timerSet(efd, 0, 0, ms_ns));
+}
+
+test "system-call mode: timerfd expires in virtual time, for read, poll and epoll" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, timerfds, .{ .iterations = 20, .mode = .syscalls });
+}
+
+fn realtimeNs() !i128 {
+    var ts: Timespec = undefined;
+    if (sys(.clock_gettime, 0, @intFromPtr(&ts), 0, 0) != 0) return error.ClockFailed;
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+fn armsLater(fd: usize) void {
+    sleepsMs(5);
+    _ = timerSet(fd, 0, 0, 10 * ms_ns);
+}
+
+/// Other tasks, other clocks, and edges.
+fn timerfdsTogether(env: *Env) !void {
+    // A read waiting on a disarmed timer, which another task arms.
+    const t = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    defer close(t);
+    var arming = try env.io.concurrent(armsLater, .{t});
+    var before = try monotonicNs();
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+    try testing.expectEqual(15 * ms_ns, try monotonicNs() - before);
+    arming.await(env.io);
+
+    // Edge-triggered and not read: reported once, not again.
+    const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    defer close(ep);
+    _ = try ok(epollAdd(ep, 1, t, epollin | epollet, 1));
+    _ = try ok(timerSet(t, 0, 0, 5 * ms_ns));
+    var events: [4]EpollEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), try epollWait(ep, &events, -1));
+    try testing.expectEqual(@as(usize, 0), try epollWait(ep, &events, 10));
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+
+    // `CLOCK_REALTIME`, an absolute time on it.
+    const real = try ok(sys(.timerfd_create, 0, 0, 0, 0));
+    defer close(real);
+    const at: u64 = @intCast(try realtimeNs() + 10 * ms_ns);
+    before = try monotonicNs();
+    _ = try ok(timerSet(real, tfd_abstime, 0, at));
+    try testing.expectEqual(@as(u64, 1), try expiries(real));
+    try testing.expectEqual(10 * ms_ns, try monotonicNs() - before);
+
+    // A timer call on a descriptor that is not a timer: a file, a closed
+    // one.
+    const file = try open("not-a-timer", o_creat | o_rdwr);
+    try testing.expectEqual(errOf(.INVAL), timerSet(file, 0, 0, ms_ns));
+    var out: ItimerSpec = undefined;
+    try testing.expectEqual(errOf(.INVAL), sys(.timerfd_gettime, file, @intFromPtr(&out), 0, 0));
+    close(file);
+    try testing.expectEqual(errOf(.BADF), timerSet(file, 0, 0, ms_ns));
+}
+
+/// Under clock drift: a timer expires when its own clock says so, never
+/// before.
+fn timerfdUnderDrift(env: *Env) !void {
+    _ = env;
+    const t = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    defer close(t);
+    const before = try monotonicNs();
+    _ = try ok(timerSet(t, 0, 0, 30 * ms_ns));
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+    const took = try monotonicNs() - before;
+    try testing.expect(took >= 30 * ms_ns and took < 30 * ms_ns + std.time.ns_per_us);
+    const target = try monotonicNs() + 20 * ms_ns;
+    _ = try ok(timerSet(t, tfd_abstime, 0, target));
+    try testing.expectEqual(@as(u64, 1), try expiries(t));
+    try testing.expect(try monotonicNs() >= target);
+    // Every 7 ms, read after 50 ms of its clock: 7 expiries.
+    _ = try ok(timerSet(t, 0, 7 * ms_ns, 7 * ms_ns));
+    const start = try monotonicNs();
+    sleepsMs(50);
+    try testing.expect(try monotonicNs() - start >= 50 * ms_ns);
+    try testing.expectEqual(@as(u64, 7), try expiries(t));
+}
+
+fn readsDisarmed(env: *Env) !void {
+    _ = env;
+    const t = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    defer close(t);
+    _ = try expiries(t);
+}
+
+test "system-call mode: timerfd with other tasks, the real-time clock, clock drift, and a read that can never end" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, timerfdsTogether, .{ .iterations = 20, .mode = .syscalls });
+    try tardis.check(gpa, timerfdUnderDrift, .{ .iterations = 40, .mode = .syscalls, .swarm = false, .faults = .{ .clock_drift_ppm_max = 5000 } });
+    try testing.expectError(error.Deadlock, tardis.check(gpa, readsDisarmed, .{ .iterations = 1, .mode = .syscalls, .report = false }));
+}
