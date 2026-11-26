@@ -182,7 +182,14 @@ pub const Options = struct {
     /// On failure, shrink to the fewest natural decisions that still fail
     /// the same way, and print a replay token (M3).
     shrink: bool = true,
+    /// At most this many runs of shrinking (`TARDIS_SHRINK_RUNS`; 0 there
+    /// turns shrinking off).
     shrink_runs_max: u32 = 2000,
+    /// At most this many seconds of shrinking, by the wall clock; 0 for no
+    /// limit (`TARDIS_SHRINK_SECONDS`). A shrink cut off by it reports the
+    /// smallest failing run it had found, which replays as any shrunk run
+    /// does; which run that is depends on the machine's speed.
+    shrink_seconds_max: u32 = 0,
     /// Decisions recorded per run while shrinking; larger runs are not shrunk.
     shrink_decisions_max: u32 = 1 << 18,
     shrink_report: ?*ShrinkReport = null,
@@ -1238,11 +1245,29 @@ fn campaignFromEnv(gpa: Allocator, o: *Options) void {
             o.iterations *|= @max(scale, 1);
         } else |_| std.debug.print("tardis: ignoring unparsable TARDIS_ITERATIONS_SCALE=\"{s}\"\n", .{text});
     } else |_| {}
+    shrinkFromEnv(gpa, o);
     if (std.testing.environ.getAlloc(gpa, "TARDIS_EXPLORE")) |text| {
         defer gpa.free(text);
         if (std.meta.stringToEnum(Explore, std.mem.trim(u8, text, " \t\r\n"))) |e| {
             o.explore = e;
         } else std.debug.print("tardis: ignoring TARDIS_EXPLORE=\"{s}\" (random or guided)\n", .{text});
+    } else |_| {}
+}
+
+/// `TARDIS_SHRINK_RUNS` and `TARDIS_SHRINK_SECONDS` (test builds only).
+fn shrinkFromEnv(gpa: Allocator, o: *Options) void {
+    if (!builtin.is_test) return;
+    if (std.testing.environ.getAlloc(gpa, "TARDIS_SHRINK_RUNS")) |text| {
+        defer gpa.free(text);
+        if (std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 0)) |runs| {
+            if (runs == 0) o.shrink = false else o.shrink_runs_max = runs;
+        } else |_| std.debug.print("tardis: ignoring unparsable TARDIS_SHRINK_RUNS=\"{s}\"\n", .{text});
+    } else |_| {}
+    if (std.testing.environ.getAlloc(gpa, "TARDIS_SHRINK_SECONDS")) |text| {
+        defer gpa.free(text);
+        if (std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 0)) |seconds| {
+            o.shrink_seconds_max = seconds;
+        } else |_| std.debug.print("tardis: ignoring unparsable TARDIS_SHRINK_SECONDS=\"{s}\"\n", .{text});
     } else |_| {}
 }
 
@@ -1453,6 +1478,9 @@ pub const ShrinkReport = struct {
     /// False if shrinking was skipped (failure did not reproduce, too many
     /// decisions, or shrinking disabled).
     shrunk: bool = false,
+    /// The shrink was ended by `Options.shrink_seconds_max`: the result is
+    /// the smallest failing run it had found.
+    timed_out: bool = false,
     token_buf: [token_bytes_max]u8 = undefined,
     token_len: usize = 0,
 
@@ -1542,19 +1570,97 @@ fn shrinkAndReport(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!vo
 
     var sh = shrink.Shrinker.init(gpa, rec.keys[0..rec.len], forced, options.shrink_runs_max, options.shrink_decisions_max) catch return;
     defer sh.deinit();
+    const scratch = gpa.alloc(u64, @max(rec.len, 1)) catch return;
+    defer gpa.free(scratch);
+    const scratch_forced = gpa.alloc(decide.Forced, forced.len + rec.len + 1) catch return;
+    defer gpa.free(scratch_forced);
+    var budget: ShrinkBudget = .start(options.shrink_seconds_max, print);
+    defer budget.end();
+    budget.best(&sh, scratch, scratch_forced, persona, seed);
     // The finding of the run as found: candidates must reproduce it.
     const finding = natural.finding;
-    while (sh.next()) |c| sh.result(runCandidate(s, body, seed, persona, c, target, finding, options.leak_check));
+    while (sh.next()) |c| {
+        const failed = runCandidate(s, body, seed, persona, c, target, finding, options.leak_check);
+        sh.result(failed);
+        if (failed) budget.best(&sh, scratch, scratch_forced, persona, seed);
+        budget.tick(&sh);
+    }
+    budget.say(&sh);
 
     // Re-run the shrunk case so the trace ring shows it.
     rec = decide.Recorder.init(rec_buf);
     _ = runCandidate(s, body, seed, persona, .{ .keep = sh.keep(), .forced = sh.forcedResult(), .recorder = &rec }, target, finding, options.leak_check);
     reportShrunk(s, &sh, persona, seed, &report, print);
+    report.timed_out = budget.cut;
     if (leaked) {
         s.config.report = print;
         reportLeakedAllocations(s, body, seed, persona, sh.keep(), sh.forcedResult());
     }
 }
+
+/// How long a shrink may run (`Options.shrink_seconds_max`), a line on its
+/// progress every `progress_s` seconds, and the replay line of the
+/// smallest failing run so far for an interrupt to print (`crash.zig`).
+const ShrinkBudget = struct {
+    print: bool,
+    started: i96,
+    deadline: ?i96,
+    next_progress: i96,
+    cut: bool = false,
+
+    const progress_s = 10;
+
+    fn now() i96 {
+        return std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
+    }
+
+    fn start(seconds_max: u32, print: bool) ShrinkBudget {
+        const t = now();
+        if (print) crash.installInterrupt();
+        return .{
+            .print = print,
+            .started = t,
+            .deadline = if (seconds_max == 0) null else t + @as(i96, seconds_max) * std.time.ns_per_s,
+            .next_progress = t + progress_s * std.time.ns_per_s,
+        };
+    }
+
+    fn end(_: *ShrinkBudget) void {
+        crash.shrinkDone();
+    }
+
+    /// After a candidate: a progress line when one is due; the end of the
+    /// shrink when the time is up.
+    fn tick(b: *ShrinkBudget, sh: *shrink.Shrinker) void {
+        const t = now();
+        if (b.deadline) |d| if (t >= d and !b.cut) {
+            b.cut = true;
+            sh.stop();
+        };
+        if (b.print and t >= b.next_progress) {
+            b.next_progress = t + progress_s * std.time.ns_per_s;
+            std.debug.print("tardis: shrinking: {d} runs in {d} s, {d} of {d} decisions kept so far\n", .{ sh.runs, @divTrunc(t - b.started, std.time.ns_per_s), sh.len, sh.before });
+        }
+    }
+
+    /// The shrink's smallest failing run is what an interrupt prints.
+    fn best(b: *const ShrinkBudget, sh: *const shrink.Shrinker, scratch: []u64, scratch_forced: []decide.Forced, persona: Persona, seed: u64) void {
+        if (!b.print) return;
+        const keep, const forced = sh.best(scratch, scratch_forced);
+        var token: [ShrinkReport.token_bytes_max]u8 = undefined;
+        var line: [ShrinkReport.token_bytes_max + 256]u8 = undefined;
+        const text = if (shrink.formatToken(&token, @tagName(persona), seed, keep, forced)) |t|
+            std.fmt.bufPrint(&line, "tardis: replay with:  TARDIS_REPLAY={s} {s}\n\n", .{ t, replayCommand() }) catch return
+        else
+            std.fmt.bufPrint(&line, "tardis: it keeps {d} decisions, too many for a token; the replay line of the run as found is above\n\n", .{keep.len}) catch return;
+        crash.shrinkBest(text);
+    }
+
+    /// Before the shrunk run's report: whether the time ran out.
+    fn say(b: *const ShrinkBudget, sh: *const shrink.Shrinker) void {
+        if (b.print and b.cut) std.debug.print("tardis: shrinking stopped after {d} s (Options.shrink_seconds_max, TARDIS_SHRINK_SECONDS), {d} runs in: the run below is the smallest failing one it had found\n", .{ @divTrunc(now() - b.started, std.time.ns_per_s), sh.runs });
+    }
+};
 
 /// What warm starts did on the calling thread's simulator
 /// (`Options.warm_report`).
@@ -3433,6 +3539,8 @@ pub const Simulation = struct {
     rec_buf: []u64 = &.{},
     rec: decide.Recorder = undefined,
     shrinker: ?shrink.Shrinker = null,
+    /// `Options.shrink_seconds_max`'s end, by the wall clock.
+    shrink_deadline: ?i96 = null,
     overlay: decide.Overlay = .{},
     report: ShrinkReport = .{},
 
@@ -3522,9 +3630,14 @@ pub const Simulation = struct {
                     self.stop();
                     return;
                 };
+                const seconds = self.options.shrink_seconds_max;
+                self.shrink_deadline = if (seconds == 0) null else ShrinkBudget.now() + @as(i96, seconds) * std.time.ns_per_s;
                 self.mode = .shrinking;
             },
-            .shrinking => self.shrinker.?.result(failed_now != null and failed_now.? == self.target.?),
+            .shrinking => {
+                self.shrinker.?.result(failed_now != null and failed_now.? == self.target.?);
+                if (self.shrink_deadline) |d| if (ShrinkBudget.now() >= d) self.shrinker.?.stop();
+            },
             .final => {
                 reportShrunk(self.s, &self.shrinker.?, self.persona(), self.failed_seed, &self.report, self.print);
                 if (self.options.shrink_report) |r| r.* = self.report;
@@ -3639,6 +3752,7 @@ pub fn sim(gpa: Allocator, options: Options) !Simulation {
     errdefer s.destroy();
     const env_replay = replayFromEnv(gpa);
     var o = options;
+    shrinkFromEnv(gpa, &o);
     if (env_replay.persona) |p| {
         for (options.personas, 0..) |q, i| {
             if (q == p) o.personas = options.personas[i..][0..1];

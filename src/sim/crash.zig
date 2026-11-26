@@ -221,6 +221,98 @@ fn passOn(sig: Sig, prev: *const std.posix.Sigaction, info: *const std.posix.sig
 }
 
 // ---------------------------------------------------------------------------
+// A shrink cut short
+
+/// While a failure is being shrunk: the replay line of the smallest failing
+/// run found so far, printed if the process is interrupted (ctrl-C,
+/// `SIGTERM`) before the shrink ends. Two buffers, so that the handler
+/// reads one that is whole while the other is written.
+var best_lines: [2][token_bytes_max + 512]u8 = undefined;
+var best_lens: [2]usize = .{ 0, 0 };
+/// 0: no shrink running; else which buffer, plus one.
+var best_slot: std.atomic.Value(u8) = .init(0);
+/// The buffer the next line goes in: the writer's own, so that it never
+/// takes the one a handler on another thread may be printing.
+var best_next: usize = 0;
+
+/// The shrink's smallest failing run is now `line` (its replay line).
+pub fn shrinkBest(line: []const u8) void {
+    if (!supported) return;
+    const i = best_next;
+    best_next = 1 - i;
+    const n = @min(line.len, best_lines[i].len);
+    @memcpy(best_lines[i][0..n], line[0..n]);
+    best_lens[i] = n;
+    best_slot.store(@intCast(i + 1), .release);
+}
+
+/// The shrink is over: nothing to print on an interrupt.
+pub fn shrinkDone() void {
+    best_slot.store(0, .release);
+}
+
+fn reportInterrupt() void {
+    // Kept: a handler before this one may let the process go on, and a
+    // second interrupt prints the line again.
+    const which = best_slot.load(.acquire);
+    if (which == 0) return;
+    writeStderr("\ntardis: interrupted while shrinking; the smallest failing run found so far:\n");
+    writeStderr(best_lines[which - 1][0..best_lens[which - 1]]);
+}
+
+var interrupt_state: std.atomic.Value(u8) = .init(0);
+
+/// Installs the handler for an interrupt, once per process: it prints the
+/// shrink's line, if a shrink is running, and the process then ends as it
+/// would have.
+pub fn installInterrupt() void {
+    if (!supported) return;
+    if (interrupt_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) return;
+    if (posix_signals) {
+        // As the faults' handler: the thread may be a task's of system-call
+        // mode, with a thread pointer of its own.
+        const entry: SigactionFn = if (syscalls.supported) @ptrFromInt(syscalls.handlerAddress(&onInterruptC)) else &onInterrupt;
+        const act: std.posix.Sigaction = .{
+            .handler = .{ .sigaction = entry },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART,
+        };
+        for (interrupts, 0..) |sig, i| std.posix.sigaction(sig, null, &interrupt_previous[i]);
+        for (interrupts, 0..) |sig, i| {
+            // An ignored signal stays ignored: nothing is interrupted.
+            if (@intFromPtr(interrupt_previous[i].handler.handler) == 1) continue;
+            std.posix.sigaction(sig, &act, null);
+        }
+    } else {
+        _ = SetConsoleCtrlHandler(&onConsoleCtrl, 1);
+    }
+}
+
+const interrupts = [_]Sig{ .INT, .TERM };
+var interrupt_previous: [interrupts.len]std.posix.Sigaction = undefined;
+
+fn onInterruptC(sig: i32, info: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
+    onInterrupt(@fromBackingInt(@intCast(sig)), @ptrCast(@alignCast(info.?)), context);
+}
+
+fn onInterrupt(sig: Sig, info: *const std.posix.siginfo_t, context: ?*anyopaque) callconv(.c) void {
+    const i: usize = for (interrupts, 0..) |s, k| {
+        if (s == sig) break k;
+    } else return;
+    reportInterrupt();
+    passOn(sig, &interrupt_previous[i], info, context);
+}
+
+extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const fn (u32) callconv(.winapi) i32, add: i32) callconv(.winapi) i32;
+
+/// On its own thread, for ctrl-C, ctrl-break and a closed console: prints,
+/// then lets the next handler (the default ends the process) have it.
+fn onConsoleCtrl(_: u32) callconv(.winapi) i32 {
+    reportInterrupt();
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Windows
 
 fn installWindows() void {

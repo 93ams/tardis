@@ -41,7 +41,23 @@ Cases where the report differs:
 - `tardis: the shrunk replay token is too long to print` means the token
   did not fit in 16 KiB. Use the first line.
 - A check with `Options.report = false` prints nothing. With
-  `Options.shrink = false` there is only the first line.
+  `Options.shrink = false`, or `TARDIS_SHRINK_RUNS=0`, there is only the
+  first line.
+- A long shrink prints `tardis: shrinking: N runs in S s, K of D
+  decisions kept so far` every ten seconds. It stops after
+  `Options.shrink_runs_max` runs (2,000; `TARDIS_SHRINK_RUNS=<n>`), and
+  after `Options.shrink_seconds_max` seconds of wall time when that is
+  set (`TARDIS_SHRINK_SECONDS=<s>`), which prints `tardis: shrinking
+  stopped after …`. Either way the shrunk run reported is the smallest
+  failing run found by then: its token replays like any other, and which
+  run it is depends on the machine's speed when the time ran out.
+- If the process is interrupted while `check` is shrinking (ctrl-C,
+  `SIGTERM`), it prints `tardis: interrupted while shrinking; the smallest
+  failing run found so far:` and that run's replay line before it ends.
+  The loop form (`tardis.sim`) keeps to the limits, the variables
+  included, but prints neither this nor the progress line. An interrupt
+  that was ignored before stays ignored. Tried on Linux; on Windows it is a console
+  control handler, not tried.
 - A forked iteration whose child process crashed prints one line that
   ends in `replay with:  TARDIS_SEED=… TARDIS_PERSONA=…`.
 - A run that crashed the process prints two lines of its own (below).

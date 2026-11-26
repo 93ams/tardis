@@ -42,7 +42,12 @@ pub const Candidate = struct {
 ///
 /// Phases:
 /// 1. **All benign:** every decision 0.
-/// 2. **ddmin** over the decisions of the failing run, re-executing each
+/// 2. **The tail** (runs of `tail_min` decisions or more): a binary search
+///    for the shortest stretch from the run's start whose decisions, alone,
+///    still fail. A failure seldom needs what the run drew after it showed
+///    itself, so on a long run this drops most of the decisions in a few
+///    runs, before ddmin's halving begins.
+/// 3. **ddmin** over the decisions of the failing run, re-executing each
 ///    candidate and accepting it when the run fails the same way. After each
 ///    success the set is narrowed to the decisions the reduced run actually
 ///    drew (decisions that stopped existing are dropped for free). The
@@ -50,8 +55,8 @@ pub const Candidate = struct {
 ///    stretch of the run (a time window) and not a random sample of it:
 ///    keys are hashes, and sorted by key a chunk would hold decisions from
 ///    all over the run, which a failure with one cause seldom lets go.
-/// 3. **Record** the reduced run's decision values.
-/// 4. **Value shrinking**, per kept decision, by forcing it: first the
+/// 4. **Record** the reduced run's decision values.
+/// 5. **Value shrinking**, per kept decision, by forcing it: first the
 ///    fewest low bits that still fail (fuzz integers truncate the raw value,
 ///    so this keeps them exact, while `uniform` draws keep the high bits
 ///    they read), then a binary search for the smallest raw value that
@@ -83,6 +88,9 @@ pub const Shrinker = struct {
     cand_forced: []decide.Forced,
     cand_forced_len: usize = 0,
 
+    // the tail: the shortest failing stretch is longer than `lo` and no
+    // longer than `hi`, the current `len`
+    lo: usize = 0,
     // ddmin
     n: usize = 2,
     start: usize = 0,
@@ -98,7 +106,10 @@ pub const Shrinker = struct {
     vlo: u64 = 0,
     pending: u64 = 0,
 
-    const State = enum { all_benign, ddmin, record, mask, bisect, done };
+    const State = enum { all_benign, tail, ddmin, record, mask, bisect, done };
+
+    /// Runs with fewer decisions skip the tail.
+    pub const tail_min = 1024;
 
     /// `initial`: the decisions the failing run drew (with `base` forced).
     /// `decisions_max` bounds every recorded run.
@@ -171,17 +182,54 @@ pub const Shrinker = struct {
         return sh.forced[0..n];
     }
 
+    /// Ends the shrinking (a budget ran out): the next `next` returns null,
+    /// and the result is the smallest failing run found so far.
+    pub fn stop(sh: *Shrinker) void {
+        sh.runs_max = sh.runs;
+    }
+
+    /// The smallest failing run found so far, at any point: its kept
+    /// decisions sorted into `scratch` (as long as the initial set), and
+    /// its forced ones among them into `scratch_forced` (as long as the
+    /// base and the initial set).
+    pub fn best(sh: *const Shrinker, scratch: []u64, scratch_forced: []decide.Forced) struct { []const u64, []const decide.Forced } {
+        const keep_set: []const u64 = if (sh.sorted) sh.keep_buf[0..sh.len] else blk: {
+            @memcpy(scratch[0..sh.len], sh.keep_buf[0..sh.len]);
+            std.mem.sort(u64, scratch[0..sh.len], {}, std.sort.asc(u64));
+            break :blk scratch[0..sh.len];
+        };
+        const probe: decide.Overlay = .{ .keep = keep_set };
+        var n: usize = 0;
+        for (sh.forced[0..sh.forced_len]) |f| {
+            if (!probe.contains(f.key)) continue;
+            scratch_forced[n] = f;
+            n += 1;
+        }
+        return .{ keep_set, scratch_forced[0..n] };
+    }
+
     pub fn next(sh: *Shrinker) ?Candidate {
         while (true) {
             if (sh.state != .done and sh.runs >= sh.runs_max) sh.state = .done;
             // Past ddmin the set is looked up by key.
-            if (sh.state != .all_benign and sh.state != .ddmin and !sh.sorted) {
+            if (sh.state != .all_benign and sh.state != .tail and sh.state != .ddmin and !sh.sorted) {
                 std.mem.sort(u64, sh.keep_buf[0..sh.len], {}, std.sort.asc(u64));
                 sh.sorted = true;
             }
             switch (sh.state) {
                 .done => return null,
                 .all_benign => return sh.emit(sh.cand_buf[0..0], sh.forced[0..sh.forced_len], false),
+                .tail => {
+                    if (sh.lo + 1 >= sh.len) {
+                        sh.state = .ddmin;
+                        continue;
+                    }
+                    const mid = sh.lo + (sh.len - sh.lo) / 2;
+                    @memcpy(sh.cand_buf[0..mid], sh.keep_buf[0..mid]);
+                    std.mem.sort(u64, sh.cand_buf[0..mid], {}, std.sort.asc(u64));
+                    sh.chunk = mid;
+                    return sh.emit(sh.cand_buf[0..mid], sh.forced[0..sh.forced_len], false);
+                },
                 .ddmin => {
                     if (sh.len == 0) {
                         sh.state = .record;
@@ -246,7 +294,23 @@ pub const Shrinker = struct {
                 sh.len = 0;
                 sh.state = .record;
             } else {
-                sh.state = .ddmin;
+                // No decision fails; all of them do. A short run goes
+                // straight to ddmin, whose first halvings do as well.
+                sh.lo = 0;
+                sh.state = if (sh.len >= tail_min) .tail else .ddmin;
+            },
+            .tail => if (failed) {
+                const mid = sh.chunk;
+                if (sh.rec.overflowed) {
+                    sh.len = mid;
+                } else {
+                    // The decisions the shorter run drew, in its order: a
+                    // stretch, or less where some stopped being drawn.
+                    sh.len = drawOrder(sh.keep_buf, sh.cand_buf, sh.rec.keys[0..sh.rec.len]);
+                }
+                sh.lo = @min(sh.lo, sh.len);
+            } else {
+                sh.lo = sh.chunk;
             },
             .ddmin => if (failed) {
                 const end = @min(sh.start + sh.chunk, sh.len);
@@ -461,8 +525,10 @@ const FakeRun = struct {
     /// Fails given each key's value in this run.
     predicate: *const fn (values: []const u64) bool,
 
+    var values_buf: [32 * 1024]u64 = undefined;
+
     fn run(f: *const FakeRun, c: Candidate) bool {
-        var values: [256]u64 = undefined;
+        const values = &values_buf;
         const o: decide.Overlay = .{ .keep = c.keep, .forced = c.forced };
         for (f.universe, f.natural, 0..) |k, nat, i| {
             if (!o.contains(k)) {
@@ -589,6 +655,61 @@ test "a failure that needs no decisions shrinks in one run, and the budget is re
     var capped = try g.shrink(&.{}, 5);
     defer capped.deinit();
     try testing.expectEqual(@as(u32, 5), capped.runs);
+}
+
+/// Fails when decision 3 happens: a run of 20,000 decisions whose failure
+/// shows early.
+fn needs3(values: []const u64) bool {
+    return values[3] != 0;
+}
+
+test "the tail goes first: a long run whose failure shows early shrinks in few runs" {
+    const n = 20_000;
+    const universe = try testing.allocator.alloc(u64, n);
+    defer testing.allocator.free(universe);
+    const natural = try testing.allocator.alloc(u64, n);
+    defer testing.allocator.free(natural);
+    for (universe, natural, 0..) |*u, *v, i| {
+        u.* = decide.splitmix64(i + 7);
+        v.* = 1;
+    }
+    const f: FakeRun = .{ .universe = universe, .natural = natural, .predicate = needs3 };
+    var sh = try Shrinker.init(testing.allocator, f.universe, &.{}, 1000, n);
+    defer sh.deinit();
+    while (sh.next()) |c| sh.result(f.run(c));
+    try testing.expectEqualSlices(u64, &.{universe[3]}, sh.keep());
+    // About log2(20,000) runs for the tail, a few for ddmin and the value.
+    try testing.expect(sh.runs <= 30);
+}
+
+test "stopped early, the result is the smallest failing run found so far" {
+    var universe: [200]u64 = undefined;
+    var natural: [200]u64 = undefined;
+    for (&universe, &natural, 0..) |*u, *n, i| {
+        u.* = i;
+        n.* = i + 1;
+    }
+    const f: FakeRun = .{ .universe = &universe, .natural = &natural, .predicate = needs17And99 };
+    var sh = try Shrinker.init(testing.allocator, f.universe, &.{}, 1000, 256);
+    defer sh.deinit();
+    var scratch: [256]u64 = undefined;
+    var scratch_forced: [256]decide.Forced = undefined;
+    var runs: u32 = 0;
+    while (sh.next()) |c| {
+        const failed = f.run(c);
+        sh.result(failed);
+        runs += 1;
+        // Whatever the best is at each step, it fails.
+        const keep, const forced = sh.best(&scratch, &scratch_forced);
+        const o: decide.Overlay = .{ .keep = keep, .forced = forced };
+        var rec_buf: [256]u64 = undefined;
+        var rec = decide.Recorder.init(&rec_buf);
+        try testing.expect(f.run(.{ .keep = o.keep.?, .forced = forced, .recorder = &rec }));
+        if (runs == 6) sh.stop();
+    }
+    try testing.expect(sh.keep().len < 200);
+    try testing.expect(std.mem.indexOfScalar(u64, sh.keep(), 17) != null);
+    try testing.expect(std.mem.indexOfScalar(u64, sh.keep(), 99) != null);
 }
 
 test "replay token round trip" {

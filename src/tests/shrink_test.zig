@@ -325,3 +325,40 @@ test "keep going on 4 workers logs the same failures, tokens and overflow as one
     try testing.expect(one.dropped > 0);
     try expectSameLog(&one, &many);
 }
+
+/// A long run (3,000 fuzz draws) that fails when draws 5 and 700 are
+/// both non-zero, and takes 50 ms of wall time per run.
+fn slowAndLong(env: *Env) !void {
+    var values: [3000]u8 = undefined;
+    for (&values) |*v| v.* = try env.fuzz(u8);
+    const io = std.Options.debug_io;
+    const until = Io.Clock.awake.now(io).nanoseconds + 50 * std.time.ns_per_ms;
+    while (Io.Clock.awake.now(io).nanoseconds < until) std.atomic.spinLoopHint();
+    try env.always("not both", values[5] == 0 or values[700] == 0);
+}
+
+test "shrink: a time budget cuts the shrink short, and the smallest failing run found replays" {
+    var report: tardis.ShrinkReport = .{};
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, slowAndLong, .{
+        .iterations = 4,
+        .personas = &.{.linux_ext4},
+        .report = false,
+        .determinism_check_every = 0,
+        .shrink_seconds_max = 1,
+        .shrink_report = &report,
+    }));
+    try testing.expect(report.shrunk);
+    try testing.expect(report.timed_out);
+    // About a second of 50 ms runs, not the hundred or so a whole shrink
+    // takes (how many depends on the machine and its load).
+    try testing.expect(report.runs >= 1 and report.runs <= 30);
+    try testing.expect(report.after <= report.before);
+    // Cut off early, the smallest run found may keep too many decisions
+    // for a token (16 KiB); when one was made, it replays the failure.
+    if (report.token().len == 0) return;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, slowAndLong, .{
+        .replay = report.token(),
+        .report = false,
+        .shrink = false,
+    }));
+}
