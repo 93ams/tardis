@@ -4483,3 +4483,47 @@ test "system-call mode: timerfd with other tasks, the real-time clock, clock dri
     try tardis.check(gpa, timerfdUnderDrift, .{ .iterations = 40, .mode = .syscalls, .swarm = false, .faults = .{ .clock_drift_ppm_max = 5000 } });
     try testing.expectError(error.Deadlock, tardis.check(gpa, readsDisarmed, .{ .iterations = 1, .mode = .syscalls, .report = false }));
 }
+
+// --- timeouts under clock drift ----------------------------------------------------
+
+/// Runs `call`, whose timeout is `ms`, and checks that the node's own
+/// clock moved that much, no less and no more than the rounding.
+fn expectTimedOnOwnClock(ms: u64, expected: isize, call: anytype, args: anytype) !void {
+    const before = try monotonicNs();
+    try testing.expectEqual(expected, @call(.auto, call, args));
+    const took = try monotonicNs() - before;
+    try testing.expect(took >= ms * ms_ns and took < ms * ms_ns + std.time.ns_per_us);
+}
+
+fn timeoutsUnderDrift(env: *Env) !void {
+    _ = env;
+    var none: PollFd = .{ .fd = -1, .events = 0, .revents = 0 };
+    try expectTimedOnOwnClock(50, 0, sys, .{ .poll, @intFromPtr(&none), 1, 50, 0 });
+    const ts: Timespec = .{ .sec = 0, .nsec = 40 * ms_ns };
+    try expectTimedOnOwnClock(40, 0, sys, .{ .ppoll, @intFromPtr(&none), 1, @intFromPtr(&ts), 0 });
+    const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    defer close(ep);
+    var events: [1]EpollEvent = undefined;
+    try expectTimedOnOwnClock(30, 0, sys, .{ .epoll_wait, ep, @intFromPtr(&events), 1, 30 });
+    const pwait: Timespec = .{ .sec = 0, .nsec = 25 * ms_ns };
+    try expectTimedOnOwnClock(25, 0, sys6, .{ .epoll_pwait2, ep, @intFromPtr(&events), 1, @intFromPtr(&pwait), 0, 8 });
+    // A pair's read, and none at all with a timeout already over.
+    const pair = try socketPair(0);
+    defer for (pair) |fd| close(fd);
+    _ = try ok(setTimeout(pair[0], so_rcvtimeo, 0, 15_000));
+    var byte: [1]u8 = undefined;
+    try expectTimedOnOwnClock(15, errOf(.AGAIN), sys, .{ .read, pair[0], @intFromPtr(&byte), 1, 0 });
+    try expectTimedOnOwnClock(0, 0, sys, .{ .poll, @intFromPtr(&none), 1, 0, 0 });
+    const u = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(u);
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 9400);
+    _ = try ok(sys(.bind, u, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(setTimeout(u, so_rcvtimeo, 0, 20_000));
+    var buf: [8]u8 = undefined;
+    try expectTimedOnOwnClock(20, errOf(.AGAIN), sys, .{ .read, u, @intFromPtr(&buf), buf.len, 0 });
+}
+
+test "system-call mode: poll, ppoll, epoll_wait and a socket's timeout end by the node's own clock under drift" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, timeoutsUnderDrift, .{ .iterations = 40, .mode = .syscalls, .swarm = false, .faults = .{ .clock_drift_ppm_max = 5000 } });
+}

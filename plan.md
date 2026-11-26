@@ -786,6 +786,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 141: timerfd.** System-call mode answers `timerfd_create`, `timerfd_settime`, `timerfd_gettime` and reads of a timer (`src/sim/sysfd.zig`), on the program's clocks, drift and steps included, ready for `poll` and `epoll` when it expires: what Boost.Asio's and sd-event's loops wait on.
 
+**Revision 142: timeouts by the node's own clock.** In system-call mode the timeouts of `poll`, `ppoll`, the `epoll_wait` calls and a socket's `SO_RCVTIMEO` and `SO_SNDTIMEO` follow the node's drifting clock, as `nanosleep` does (`sysfd.after`).
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

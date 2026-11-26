@@ -308,7 +308,7 @@ const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
 fn pollDeadline(s: *Sim, timeout_ms: u64) ?u64 {
     const ms: i32 = @bitCast(@as(u32, @truncate(timeout_ms)));
     if (ms < 0) return null;
-    return s.now_ns + @as(u64, @intCast(ms)) * std.time.ns_per_ms;
+    return sysfd.after(s, @as(u64, @intCast(ms)) * std.time.ns_per_ms);
 }
 
 fn ppoll(s: *Sim, fds_ptr: u64, nfds: u64, ts_ptr: u64) ?u64 {
@@ -316,7 +316,7 @@ fn ppoll(s: *Sim, fds_ptr: u64, nfds: u64, ts_ptr: u64) ?u64 {
     const ts: *align(1) const [2]i64 = @ptrFromInt(ts_ptr);
     if (ts[0] < 0 or ts[1] < 0 or ts[1] >= std.time.ns_per_s) return fail(.INVAL);
     const ns = @as(u64, @intCast(ts[0])) *| std.time.ns_per_s +| @as(u64, @intCast(ts[1]));
-    return poll(s, fds_ptr, nfds, s.now_ns +| ns);
+    return poll(s, fds_ptr, nfds, sysfd.after(s, ns));
 }
 
 /// `poll` over simulated descriptors: sockets (`sysnet.pollMask`) and

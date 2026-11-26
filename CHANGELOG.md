@@ -5,6 +5,20 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 142 (core: timeouts by the node's own clock)
+
+In system-call mode the timeout of `poll`, `ppoll`, `epoll_wait`, `epoll_pwait` and `epoll_pwait2`, and a socket's `SO_RCVTIMEO` and `SO_SNDTIMEO` (revision 137), was counted in the simulator's time. Under clock drift (`faults.clock_drift_ppm_max`) a node's clock runs faster or slower than that, so a program that measured its own `poll` saw it end early or late by its clock; `nanosleep`, a `futex` wait with a timeout, and a timerfd (revision 141) already followed the node's clock.
+
+**What it is** (`src/sim/sysfd.zig`, `after`). Each of these timeouts ends when the node's clock has moved by it, converted with the simulator's `globalDelta`, as a sleep's is.
+
+**Tested** (`src/tests/sysmode_test.zig`): under drift of up to 5000 ppm, `poll`, `ppoll`, `epoll_wait`, `epoll_pwait2`, a datagram socket's `SO_RCVTIMEO` and a socket pair's each end after their time by the node's clock, no earlier and less than a microsecond later, over 40 runs, and a `poll` of 0 ms returns at once; without the change the test fails.
+
+**Review.** A fresh reviewer found no wrong outcome: the conversion never ends a timeout early by the node's clock and at most a few nanoseconds late, a timeout of 0 still returns at once, and every deadline is taken on the waiting task's own node. It asked for `epoll_pwait2`, a pair's timeout and a 0 ms `poll` in the test (added) and for two comments that still said virtual time (fixed).
+
+Tested with revision 141 on Linux (WSL2, static musl, Debug): all 41 test binaries pass; Rust 16 of 16 on musl and on glibc 2.41; Windows, Debug: every step passed; the test's later cases (`epoll_pwait2`, a pair, a 0 ms `poll`) were run on their own. On top of revision 140 again: every system-call-mode test (67 passed, 1 skipped). Not run: the release configurations and `-Dsec`.
+
+**Limits.** A clock step does not shorten or lengthen these timeouts (they are durations); it does move an absolute timerfd time (revision 141).
+
 ## Revision 141 (core: timerfd)
 
 `timerfd_create` was a stray call in system-call mode. Event loops wait on timers through it, with `epoll`: Boost.Asio's reactor, systemd's sd-event and the libraries built like them. Such a program could not run in system-call mode at all.

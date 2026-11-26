@@ -435,8 +435,8 @@ pub fn timeoutOption(level: u64, name: u64) ?Direction {
 }
 
 pub const TimeoutValue = union(enum) {
-    /// Nanoseconds of virtual time; 0 for a timeout already over; null
-    /// for none.
+    /// Nanoseconds by the node's own clock (`after`); 0 for a timeout
+    /// already over; null for none.
     set: ?u64,
     err: E,
 };
@@ -476,7 +476,14 @@ pub fn writeTimeout(timeout: ?u64, value_ptr: u64, len_ptr: u64) u64 {
 
 /// When a wait with `timeout` gives up, in virtual time: null for never.
 pub fn deadlineOf(s: *const Sim, timeout: ?u64) ?u64 {
-    return s.now_ns +| (timeout orelse return null);
+    return after(s, timeout orelse return null);
+}
+
+/// The simulator's time when `ns` have passed on the current node's
+/// clock, which runs at its own pace under clock drift (`Sim.globalDelta`,
+/// as a sleep's): a timeout ends when the program's clock says it has.
+pub fn after(s: *const Sim, ns: u64) u64 {
+    return s.now_ns +| s.globalDelta(ns);
 }
 
 /// The earlier of two deadlines, either of which may be none.
@@ -525,7 +532,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             if (a[3] != 0) {
                 const ts: *align(1) const [2]i64 = @ptrFromInt(a[3]);
                 if (ts[0] < 0 or ts[1] < 0 or ts[1] >= std.time.ns_per_s) break :blk fail(.INVAL);
-                deadline = s.now_ns +| (@as(u64, @intCast(ts[0])) *| std.time.ns_per_s +| @as(u64, @intCast(ts[1])));
+                deadline = after(s, @as(u64, @intCast(ts[0])) *| std.time.ns_per_s +| @as(u64, @intCast(ts[1])));
             }
             break :blk epollWait(s, slot, a[1], a[2], deadline);
         },
@@ -554,7 +561,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
 fn msDeadline(s: *Sim, timeout_ms: u64) ?u64 {
     const ms: i32 = @bitCast(@as(u32, @truncate(timeout_ms)));
     if (ms < 0) return null;
-    return s.now_ns + @as(u64, @intCast(ms)) * std.time.ns_per_ms;
+    return after(s, @as(u64, @intCast(ms)) * std.time.ns_per_ms);
 }
 
 // --- pipes ---------------------------------------------------------------------

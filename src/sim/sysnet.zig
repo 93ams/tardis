@@ -32,7 +32,7 @@
 //! descriptor flags.
 //!
 //! A timeout set with `SO_RCVTIMEO` or `SO_SNDTIMEO` expires in virtual
-//! time, as Linux's: a blocking read, `recvfrom`, `recvmsg` or `accept`
+//! time, by the node's own clock under drift, as Linux's: a blocking read, `recvfrom`, `recvmsg` or `accept`
 //! that waits that long fails with `EAGAIN`, and a blocking stream write
 //! returns what it sent, or `EAGAIN` if nothing. A `writev` or `sendmsg`
 //! on a stream waits up to the timeout for each of its buffers, where
