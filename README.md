@@ -237,9 +237,9 @@ C++ program, on musl and on glibc, as part of `zig build test`.
 What to know before relying on it:
 
 - IPv4 and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
-  `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select` is a
-  sleep when it names no descriptor and a stray call when it does; `fork` is
-  a stray call. Descriptors are numbered as Linux numbers them, lowest
+  `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select` and
+  `pselect6` wait on descriptors (revision 157), and sleep when they name
+  none; `fork` is a stray call. Descriptors are numbered as Linux numbers them, lowest
   free first, and `dup2`, `dup3` and `close_range` are answered (revision
   156).
 - Edge-triggered `epoll` reports every edge Linux does and some it does

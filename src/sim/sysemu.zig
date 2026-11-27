@@ -28,7 +28,7 @@
 //! `ioctl` (only to say that a file is not a terminal),
 //! `chmod`, `fchmod`, `fchown`, `getuid` and its three relatives, `clock_gettime`,
 //! `clock_getres`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`,
-//! `select` and `pselect6` with no descriptor in any set (a sleep; below),
+//! `select` and `pselect6` (a sleep with no descriptor, a wait on them with some; below),
 //! `sysinfo` (below), `getrandom`, and `futex` (waits and wakes, below).
 //!
 //! Not modelled, and answered as a single-user, single-process system
@@ -77,8 +77,7 @@
 //! the same position and flags (`dups`, below), as they do a socket
 //! (`sysnet.zig`) and a pipe, an eventfd, a timerfd or an epoll set (`sysfd.zig`).
 //! `mmap` of a simulated file, shared or private, is emulated (below,
-//! "file mappings"). `O_TMPFILE` and a `select` that
-//! names a descriptor are not emulated: they are stray, as is `dup` of the root descriptor
+//! "file mappings"). `O_TMPFILE` is not emulated: it is stray, as is `dup` of the root descriptor
 //! or of the random device, any
 //! path under `/proc`, `/sys` or `/dev` (but `/dev/urandom`, and five
 //! files a runtime reads to learn about the machine, which are answered
@@ -350,11 +349,15 @@ const Number = struct {
 
 const Table = struct {
     gen: u32 = 1,
+    /// The highest number given in this run: how far Linux's table would
+    /// have grown (`maxFds`).
+    high: u32 = 0,
     entries: [numbers_max]Number = @splat(.{}),
 
     fn newRun(t: *Table) void {
         t.gen +%= 1;
         if (t.gen == 0) t.gen = 1;
+        t.high = 0;
     }
 
     /// The node crashed: its process is gone. What it had open is closed
@@ -365,8 +368,18 @@ const Table = struct {
             if (e.gen != t.gen) continue;
             if (n <= 2) e.gen = 0 else e.closed = true;
         }
+        t.high = 0;
     }
 };
+
+/// How many descriptors Linux's table for the process would have room
+/// for (`fdt->max_fds`): 64 at first, then, as a higher number is given,
+/// the next power of two above it, 128 at least (`expand_files`).
+fn maxFds(s: *Sim) usize {
+    const t = tableOf(s, false) orelse return 64;
+    if (t.high < 64) return 64;
+    return @min(numbers_max, @max(128, std.math.ceilPowerOfTwoAssert(usize, @as(usize, t.high) + 1)));
+}
 
 /// One per node, made when the node's program is first given a number,
 /// and kept from run to run.
@@ -418,6 +431,7 @@ fn setNumber(s: *Sim, n: usize, entry: Number) void {
     var e = entry;
     e.gen = t.gen;
     t.entries[n] = e;
+    if (!e.closed and n > t.high) t.high = @intCast(n);
 }
 
 /// The lowest number from `min` up that is free: never given (but the
@@ -534,7 +548,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         const one = freeNumber(s, min);
         const room = if (makes == 2) (if (one) |x| freeNumber(s, x + 1) != null else false) else one != null;
         if (!room) {
-                return fail(.MFILE);
+            return fail(.MFILE);
         }
     }
     const rc = inner(s, number, &b) orelse {
@@ -2612,18 +2626,30 @@ fn sleep(s: *Sim, clock_id: u32, flags: u32, req_ptr: u64, rem_ptr: u64) u64 {
 /// `FD_SETSIZE`: the descriptors a C library's `fd_set` holds.
 const fd_setsize = 1024;
 
-/// `select` and `pselect6` with no descriptor in any set: a sleep, the
-/// portable one (`select(0, NULL, NULL, NULL, &tv)`; glibc's `select` is
-/// `pselect6`). As on Linux: a `struct timeval`'s microseconds are carried
-/// into its seconds before it is checked (more than a second of them, or
-/// fewer than none); the sets given come back empty, and the time left
-/// (none) is written back. Interrupted, it writes back none left, as
-/// `nanosleep` here does. Stray: a descriptor in a set (a simulated one is
-/// far above `FD_SETSIZE`, past what a C library's set holds; a real one
-/// is not the simulation's), a set over more than `FD_SETSIZE`
-/// descriptors (one a program sized itself could name a simulated one),
-/// no timeout (a wait for a signal), and `pselect6` with a signal mask to
-/// wait under.
+/// `select` and `pselect6` (glibc's `select` is `pselect6`). With no
+/// descriptor in any set it is a sleep, the portable one (`select(0, NULL,
+/// NULL, NULL, &tv)`, revision 151). With descriptors (revision 157, now
+/// that their numbers are below `FD_SETSIZE`), it waits as `poll` does, in
+/// virtual time, until one is ready or the time is up, and leaves in each
+/// set those that are: readable at `POLLIN`, `POLLHUP` or `POLLERR`,
+/// writable at `POLLOUT` or `POLLERR`, exceptional at `POLLPRI`, as Linux's
+/// `POLLIN_SET`, `POLLOUT_SET` and `POLLEX_SET` have them; it returns how
+/// many bits are left. As on Linux:
+/// - a `struct timeval`'s microseconds are carried into its seconds before
+///   it is checked (more than a second of them, or fewer than none);
+/// - a set is read and written in whole longs, up to `n` bits and no
+///   further than the process's table reaches (`max_fds`: 64, then a power
+///   of two from 128 as higher numbers are given), so bits past it are not
+///   looked at;
+/// - a closed descriptor in a set is `EBADF` (a number from 3 up never
+///   given is closed, revision 156);
+/// - the time left, by the node's monotonic clock, is written back whatever
+///   the outcome (`EBADF` and `EINTR` too), in the form it was carried
+///   to, unless the time asked was none (`poll_select_finish`).
+/// Stray: a standard descriptor that is still the test's (`select` on
+/// standard input), an epoll set in a set (as in `poll`, also one a number
+/// becomes while the call waits), no timeout with no descriptor (a wait
+/// for a signal), and `pselect6` with a signal mask to wait under.
 fn selectSleep(s: *Sim, nfds: u64, sets: [3]u64, timeout_ptr: u64, comptime unit: enum { timeval, timespec }, sigmask_ptr: u64) ?u64 {
     const n: i32 = @bitCast(@as(u32, @truncate(nfds)));
     if (n < 0) return fail(.INVAL);
@@ -2632,35 +2658,122 @@ fn selectSleep(s: *Sim, nfds: u64, sets: [3]u64, timeout_ptr: u64, comptime unit
         const data: *align(1) const [2]u64 = @ptrFromInt(sigmask_ptr);
         if (data[0] != 0) return null;
     }
-    // Linux reads and writes a set in whole longs, and looks at the bits
-    // below `n` only (up to the descriptors a process may have).
-    const bits: usize = @min(@as(usize, @intCast(n)), fd_setsize);
-    const bytes = (bits + 63) / 64 * 8;
-    for (sets) |p| {
+    const bits: usize = @min(@as(usize, @intCast(n)), maxFds(s));
+    const longs = (bits + 63) / 64;
+    var want: [3][fd_setsize / 64]u64 = @splat(@splat(0));
+    var any = false;
+    for (sets, 0..) |p, k| {
         if (p == 0) continue;
-        if (n > fd_setsize) return null;
-        const set = @as([*]const u8, @ptrFromInt(p))[0..bytes];
-        for (0..bits) |i| if (set[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0) return null;
+        const set: [*]align(1) const u64 = @ptrFromInt(p);
+        for (0..longs) |w| {
+            var word = set[w];
+            if (w == longs - 1 and bits % 64 != 0) word &= (@as(u64, 1) << @intCast(bits % 64)) - 1;
+            want[k][w] = word;
+            any = any or word != 0;
+        }
     }
-    if (timeout_ptr == 0) return null;
-    const t: *align(1) [2]i64 = @ptrFromInt(timeout_ptr);
-    // Seconds and nanoseconds; a timeval's microseconds carried as C's
-    // division carries them (`kern_select`), then checked as a timespec.
-    const sec: i64, const nsec: i64 = switch (unit) {
-        .timeval => .{ t[0] +| @divTrunc(t[1], std.time.us_per_s), @rem(t[1], std.time.us_per_s) * std.time.ns_per_us },
-        .timespec => .{ t[0], t[1] },
+    var ns: ?u64 = null;
+    if (timeout_ptr != 0) {
+        const t: *align(1) const [2]i64 = @ptrFromInt(timeout_ptr);
+        // Seconds and nanoseconds; a timeval's microseconds carried as C's
+        // division carries them (`kern_select`), then checked as a timespec.
+        const sec: i64, const nsec: i64 = switch (unit) {
+            .timeval => .{ t[0] +| @divTrunc(t[1], std.time.us_per_s), @rem(t[1], std.time.us_per_s) * std.time.ns_per_us },
+            .timespec => .{ t[0], t[1] },
+        };
+        if (sec < 0 or nsec < 0 or nsec >= std.time.ns_per_s) return fail(.INVAL);
+        ns = @as(u64, @intCast(sec)) *| std.time.ns_per_s +| @as(u64, @intCast(nsec));
+    }
+    const left: Left = .{ .ptr = timeout_ptr, .asked = ns orelse 0, .begun = clockNs(s, clock_monotonic).? };
+    if (any) for (0..bits) |i| {
+        if (!named(&want, i)) continue;
+        switch (lookup(s, @intCast(i))) {
+            .closed => {
+                left.write(s, unit);
+                return fail(.BADF);
+            },
+            .unknown => return null,
+            .internal => |x| if (sysfd.isEpoll(resolve(s, x))) return null,
+        }
     };
-    if (sec < 0 or nsec < 0 or nsec >= std.time.ns_per_s) return fail(.INVAL);
-    const ns: u64 = @as(u64, @intCast(sec)) *| std.time.ns_per_s +| @as(u64, @intCast(nsec));
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = @min(ns, std.math.maxInt(i64)) }, .clock = .awake } };
-    timeout.sleep(s.io()) catch {
-        t.* = .{ 0, 0 };
-        return fail(.INTR);
-    };
-    for (sets) |p| if (p != 0) @memset(@as([*]u8, @ptrFromInt(p))[0..bytes], 0);
-    t.* = .{ 0, 0 };
-    return 0;
+    if (!any) {
+        const wait_ns = ns orelse return null;
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = @min(wait_ns, std.math.maxInt(i64)) }, .clock = .awake } };
+        timeout.sleep(s.io()) catch {
+            left.write(s, unit);
+            return fail(.INTR);
+        };
+        for (sets) |p| if (p != 0) @memset(@as([*]u8, @ptrFromInt(p))[0 .. longs * 8], 0);
+        left.write(s, unit);
+        return 0;
+    }
+    const deadline: ?u64 = if (ns) |x| sysfd.after(s, x) else null;
+    s.yieldPoint();
+    while (true) {
+        var got: [3][fd_setsize / 64]u64 = @splat(@splat(0));
+        var count: u64 = 0;
+        for (0..bits) |i| {
+            if (!named(&want, i)) continue;
+            // A number closed meanwhile and given to an epoll set.
+            if (sysfd.isEpoll(internalOf(s, @intCast(i)))) return null;
+            const mask = descriptorMask(s, @intCast(i));
+            const ready = [3]bool{ mask & select_in != 0, mask & select_out != 0, mask & select_ex != 0 };
+            const bit = @as(u64, 1) << @intCast(i % 64);
+            for (0..3) |k| if (want[k][i / 64] & bit != 0 and ready[k]) {
+                got[k][i / 64] |= bit;
+                count += 1;
+            };
+        }
+        const over = if (deadline) |d| s.now_ns >= d else false;
+        if (count > 0 or over) {
+            for (sets, 0..) |p, k| if (p != 0) {
+                const set: [*]align(1) u64 = @ptrFromInt(p);
+                for (0..longs) |w| set[w] = got[k][w];
+            };
+            left.write(s, unit);
+            return count;
+        }
+        var until = deadline;
+        if (s.net.nextEventAfter(s.now_ns)) |t| until = if (until) |d| @min(d, t) else t;
+        if (sysfd.nextTimerAfter(s)) |t| until = if (until) |d| @min(d, t) else t;
+        s.waitNetwork(until) catch {
+            left.write(s, unit);
+            return fail(.INTR);
+        };
+    }
 }
+
+/// `POLLIN_SET`, `POLLOUT_SET`, `POLLEX_SET`.
+const select_in: u16 = 0x1 | 0x40 | 0x80 | 0x10 | 0x8;
+const select_out: u16 = 0x4 | 0x100 | 0x200 | 0x8;
+const select_ex: u16 = 0x2;
+
+fn named(want: *const [3][fd_setsize / 64]u64, i: usize) bool {
+    const bit = @as(u64, 1) << @intCast(i % 64);
+    return (want[0][i / 64] | want[1][i / 64] | want[2][i / 64]) & bit != 0;
+}
+
+/// The time a `select` has left, written back to its timeout.
+const Left = struct {
+    /// The timeout's address; 0 for none.
+    ptr: u64,
+    /// As carried (`kern_select`); none (0) is not written back.
+    asked: u64,
+    /// The node's monotonic clock as the call began.
+    begun: i128,
+
+    fn write(l: Left, s: *Sim, comptime unit: anytype) void {
+        if (l.ptr == 0 or l.asked == 0) return;
+        const spent = clockNs(s, clock_monotonic).? - l.begun;
+        const rest: u64 = if (spent >= l.asked) 0 else l.asked - @as(u64, @intCast(@max(spent, 0)));
+        const sec: i64 = @intCast(rest / std.time.ns_per_s);
+        const frac = rest % std.time.ns_per_s;
+        @as(*align(1) [2]i64, @ptrFromInt(l.ptr)).* = switch (unit) {
+            .timeval => .{ sec, @intCast(frac / std.time.ns_per_us) },
+            .timespec => .{ sec, @intCast(frac) },
+        };
+    }
+};
 
 /// The memory `sysinfo` says the machine has, all of it free: a fixed
 /// answer, the same on every node and in every run.

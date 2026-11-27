@@ -5,6 +5,51 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 157 (core: select and pselect6 wait on descriptors in system-call mode)
+
+A `select` naming a descriptor was a stray in system-call mode, because simulated descriptors were numbered far past what a set holds. Since revision 156 they are numbered as Linux numbers them, below 1024, so `select` and `pselect6` can wait on them.
+
+**What it is** (`src/sim/sysemu.zig`, `selectSleep`).
+- With descriptors in its sets, `select` waits as `poll` does, in virtual time, until one is ready or the time is up. It leaves in each set those that are ready and returns how many bits are left:
+  - readable at `POLLIN`, `POLLHUP` or `POLLERR`;
+  - writable at `POLLOUT` or `POLLERR`;
+  - exceptional at `POLLPRI`.
+  These are Linux's `POLLIN_SET`, `POLLOUT_SET` and `POLLEX_SET`.
+- As on Linux:
+  - a set is read and written in whole longs, up to `nfds` bits and no further than the process's table reaches (`max_fds`: 64, then the next power of two from 128 as higher numbers are given);
+  - a closed descriptor is `EBADF`;
+  - the time left is written back, by the node's monotonic clock;
+  - with no timeout it waits as long as it takes.
+- Still stray:
+  - a standard descriptor that is still the test's (`select` on standard input);
+  - an epoll set in a set, as in `poll`;
+  - no timeout with no descriptor (a wait for a signal);
+  - a signal mask to wait under.
+- A set sized past the table, which was a stray, now has its bits there ignored and left as they were, as Linux's.
+
+**Tested** (`src/tests/sysmode_test.zig`), on a pipe, a file and a UDP socket:
+- a write end writable at once, with no time passing;
+- a wait of 7 ms in virtual time until another task writes, with 993 ms left written back;
+- `pselect6` timing out with its sets emptied and no time left;
+- no timeout;
+- the end of a pipe readable;
+- `EBADF` for a closed descriptor;
+- a bit at `nfds` not looked at;
+- a file always ready, and a datagram readable once it has arrived;
+- a set past the table left alone;
+- `EBADF` with the time left written back in its carried form, a time of none not written back, and a descriptor closed while the call waits (not ready, the wait goes on).
+
+**Review.** A fresh reviewer confirmed the sets, counts, `max_fds` and error order against `fs/select.c`. It found the time left wrong in three cases, now as Linux's `poll_select_finish`:
+- none was written when interrupted, where Linux writes what is left;
+- nothing was written with `EBADF`;
+- a time of none was written back.
+
+Also fixed: an epoll set a number becomes during the wait is now a stray, as in `poll`, and the doc comment no longer lists strays that cannot happen.
+
+Verified: Linux (WSL2, kernel 6.18), all 41 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (84 of 84). Not run: release builds and `-Dsec`.
+
+**Limits.** A `select` that waits on the test's standard input, or under a signal mask, is still a stray.
+
 ## Revision 156 (core: descriptor numbers as Linux gives them, dup2, dup3 and close_range in system-call mode)
 
 In system-call mode a program saw the simulator's own descriptor numbers, from `0x1000_0000` up. Linux gives the lowest number free. A program can tell the difference:

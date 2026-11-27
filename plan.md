@@ -814,6 +814,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 156: descriptor numbers as Linux gives them, dup2, dup3 and close_range in system-call mode.** Each node's process numbers its descriptors from a table, lowest free first, up to Linux's default 1024; `dup2`, `dup3` and `close_range` as Linux's; standard input and output become the program's once it closes or replaces them; standard error stays the test's.
 
+**Revision 157: select and pselect6 wait on descriptors in system-call mode.** With descriptors numbered below 1024 (revision 156), `select` and `pselect6` wait on them as `poll` does, in virtual time, with Linux's sets, `max_fds`, `EBADF` and time left.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

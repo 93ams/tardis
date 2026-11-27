@@ -5417,19 +5417,26 @@ fn pselectsUnderMask(env: *Env) !void {
     _ = sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), @intFromPtr(&data));
 }
 
-/// Found by review: a set the program sized for more than `FD_SETSIZE`,
-/// with nothing in its first 1024 bits.
+/// A set the program sized for more than `FD_SETSIZE`: Linux looks no
+/// further than its table reaches (64 numbers here), and writes back no
+/// further (revision 157; until then a stray).
 fn selectsPastSetSize(env: *Env) !void {
     _ = env;
     var big: [32]u64 = @splat(0); // 2048 bits
     big[20] = 1; // descriptor 1280
     var tv: [2]i64 = .{ 0, 1000 };
-    _ = sys6(.select, 2048, @intFromPtr(&big), 0, 0, @intFromPtr(&tv), 0);
+    try testing.expectEqual(@as(isize, 0), sys6(.select, 2048, @intFromPtr(&big), 0, 0, @intFromPtr(&tv), 0));
+    try testing.expectEqual(@as(u64, 1), big[20]);
 }
 
-test "system-call mode: a select that names a descriptor, waits forever or waits under a signal mask is still a stray call" {
+test "system-call mode: a select past the process's table does not look past it" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
-    inline for (.{ selectsDescriptor, selectsForever, pselectsUnderMask, selectsPastSetSize }) |body| {
+    try tardis.check(gpa, selectsPastSetSize, .{ .iterations = 1, .mode = .syscalls });
+}
+
+test "system-call mode: a select on the test's standard input, waiting forever on nothing, or under a signal mask is still a stray call" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    inline for (.{ selectsDescriptor, selectsForever, pselectsUnderMask }) |body| {
         try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
     }
 }
@@ -6074,4 +6081,120 @@ fn duplicatesStandard(env: *Env) !void {
 test "system-call mode: a duplicate of the test's own standard descriptor is a stray call" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try testing.expectError(error.StraySyscall, tardis.check(gpa, duplicatesStandard, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
+}
+
+// --- select waiting on descriptors (revision 157) ------------------------------------
+
+const FdSet1 = [16]u64;
+
+fn fdSet(fds: []const usize) FdSet1 {
+    var set: FdSet1 = @splat(0);
+    for (fds) |fd| set[fd / 64] |= @as(u64, 1) << @intCast(fd % 64);
+    return set;
+}
+
+fn isSet(set: *const FdSet1, fd: usize) bool {
+    return set[fd / 64] & (@as(u64, 1) << @intCast(fd % 64)) != 0;
+}
+
+fn writesPipeLater(fd: usize) void {
+    sleepsMs(7);
+    _ = sys(.write, fd, @intFromPtr("!"), 1, 0);
+}
+
+fn closesLater(fd: usize) void {
+    sleepsMs(5);
+    close(fd);
+}
+
+fn selectsDescriptors(env: *Env) !void {
+    const p = try pipe2(0);
+    const r = fdu(p[0]);
+    const w = fdu(p[1]);
+    // The write end is writable at once; the read end is not readable.
+    var rs = fdSet(&.{r});
+    var ws = fdSet(&.{w});
+    var tv: [2]i64 = .{ 1, 0 };
+    try testing.expectEqual(@as(isize, 1), sys6(.select, w + 1, @intFromPtr(&rs), @intFromPtr(&ws), 0, @intFromPtr(&tv), 0));
+    try testing.expect(!isSet(&rs, r));
+    try testing.expect(isSet(&ws, w));
+    try testing.expectEqual([2]i64{ 1, 0 }, tv); // no time passed
+    // A wait in virtual time, until another task writes: the time left
+    // is written back.
+    var writer = try env.io.concurrent(writesPipeLater, .{w});
+    rs = fdSet(&.{r});
+    tv = .{ 1, 0 };
+    const before = try monotonicNs();
+    try testing.expectEqual(@as(isize, 1), sys6(.select, r + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    try testing.expectEqual(7 * std.time.ns_per_ms, try monotonicNs() - before);
+    try testing.expect(isSet(&rs, r));
+    try testing.expectEqual([2]i64{ 0, 993_000 }, tv);
+    writer.await(env.io);
+    // The time running out: nothing ready, the sets empty.
+    var buf: [4]u8 = undefined;
+    _ = try ok(sys(.read, r, @intFromPtr(&buf), 4, 0));
+    rs = fdSet(&.{r});
+    var es = fdSet(&.{ r, w });
+    var ts: [2]i64 = .{ 0, 3_000_000 };
+    try testing.expectEqual(@as(isize, 0), sys6(.pselect6, w + 1, @intFromPtr(&rs), 0, @intFromPtr(&es), @intFromPtr(&ts), 0));
+    try testing.expectEqual(@as(FdSet1, @splat(0)), rs);
+    try testing.expectEqual(@as(FdSet1, @splat(0)), es);
+    try testing.expectEqual([2]i64{ 0, 0 }, ts);
+    // No timeout: waits as long as it takes.
+    writer = try env.io.concurrent(writesPipeLater, .{w});
+    rs = fdSet(&.{r});
+    try testing.expectEqual(@as(isize, 1), sys6(.select, r + 1, @intFromPtr(&rs), 0, 0, 0, 0));
+    writer.await(env.io);
+    // A descriptor closed while the call waits is not ready: the wait
+    // goes on to its time (found by review).
+    const q = try pipe2(0);
+    var closer = try env.io.concurrent(closesLater, .{fdu(q[0])});
+    rs = fdSet(&.{fdu(q[0])});
+    tv = .{ 0, 20_000 };
+    try testing.expectEqual(@as(isize, 0), sys6(.select, fdu(q[0]) + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    closer.await(env.io);
+    close(fdu(q[1]));
+    // The other end gone: readable, at the end.
+    close(w);
+    rs = fdSet(&.{r});
+    tv = .{ 0, 0 };
+    try testing.expectEqual(@as(isize, 1), sys6(.select, r + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    // A closed descriptor: `EBADF`, and the time left written back in
+    // the form it was carried to (found by review).
+    rs = fdSet(&.{ r, w });
+    tv = .{ 0, 1_500_000 };
+    try testing.expectEqual(errOf(.BADF), sys6(.select, w + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    try testing.expectEqual([2]i64{ 1, 500_000 }, tv);
+    // A time of none is not written back, in whatever form it came.
+    tv = .{ 1, -1_000_000 };
+    rs = fdSet(&.{r});
+    try testing.expectEqual(@as(isize, 1), sys6(.select, r + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    try testing.expectEqual([2]i64{ 1, -1_000_000 }, tv);
+    tv = .{ 0, 0 };
+    // A bit at or past `n` is not looked at.
+    rs = fdSet(&.{ r, w });
+    try testing.expectEqual(@as(isize, 1), sys6(.select, r + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    close(r);
+    // A file is always ready; a socket with a datagram waiting is readable.
+    const f = try open("f", o_creat | o_rdwr);
+    defer close(f);
+    const u = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(u);
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 9707);
+    _ = try ok(sys(.bind, u, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys6(.sendto, u, @intFromPtr("d"), 1, 0, @intFromPtr(&at), @sizeOf(SockaddrIn)));
+    // The datagram takes the network's time to arrive: waited for alone.
+    rs = fdSet(&.{u});
+    tv = .{ 1, 0 };
+    try testing.expectEqual(@as(isize, 1), sys6(.select, u + 1, @intFromPtr(&rs), 0, 0, @intFromPtr(&tv), 0));
+    rs = fdSet(&.{ f, u });
+    ws = fdSet(&.{f});
+    tv = .{ 1, 0 };
+    try testing.expectEqual(@as(isize, 3), sys6(.select, @max(f, u) + 1, @intFromPtr(&rs), @intFromPtr(&ws), 0, @intFromPtr(&tv), 0));
+    try testing.expect(isSet(&rs, f) and isSet(&rs, u) and isSet(&ws, f));
+}
+
+test "system-call mode: select and pselect6 wait on descriptors in virtual time, as Linux's" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, selectsDescriptors, .{ .iterations = 10, .mode = .syscalls });
 }

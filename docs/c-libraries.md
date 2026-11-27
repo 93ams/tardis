@@ -9,8 +9,8 @@ another library.
 
 The README's ["Choosing a mode"](../README.md#choosing-a-mode) has the
 table of what the mode simulates. Read its list of limits first: if the
-library waits on descriptors with `select`, or needs `fork`, stop there
-(a `select` with no descriptor, used as a sleep, is answered).
+library needs `fork`, stop there (`select` is answered, on descriptors
+since revision 157).
 
 ## 1. Build the library into the test
 
