@@ -193,7 +193,7 @@ fn handleOf(s: *Sim, fd: i32) ?*vfs_mod.Handle {
 /// The first descriptor `dup` gives for a file: between the sockets'
 /// numbers and the files'.
 pub const dup_base: i32 = 0x3000_0000;
-const dups_max = 64;
+pub const dups_max = 64;
 
 /// A handle of a node's file system.
 const Held = struct {
@@ -267,6 +267,7 @@ fn duplicate(s: *Sim, fd: i32) ?u64 {
         d.* = .{ .used = true, .node = s.currentNode(), .value = valueOf(fd) };
         return @intCast(dup_base + @as(i32, @intCast(i)));
     }
+    s.limitHit(.sys_duplicates, s.currentNode());
     return fail(.MFILE);
 }
 
@@ -947,12 +948,12 @@ const Backing = struct {
     /// The simulated file's length when the memory file last took it.
     len: u64 = 0,
 };
-const backings_max = 16;
+pub const backings_max = 16;
 threadlocal var backings: [backings_max]Backing = @splat(.{});
 
 /// A shared mapping the code made, for `msync` to find its file by.
 const Mapping = struct { used: bool = false, backing: u8 = 0, addr: u64 = 0, len: u64 = 0 };
-const mappings_max = 64;
+pub const mappings_max = 64;
 threadlocal var mappings: [mappings_max]Mapping = @splat(.{});
 
 fn real(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) u64 {
@@ -1108,7 +1109,10 @@ fn mapFile(s: *Sim, a: *const [6]u64) ?u64 {
     const b = backingOf(node, h.inode) orelse blk: {
         const slot = for (&backings) |*b| {
             if (!b.used) break b;
-        } else return null;
+        } else {
+            s.limitHit(.sys_mapped_files, node);
+            return null;
+        };
         const memfd = real(319, @intFromPtr("tardis-map"), 1, 0, 0, 0, 0); // memfd_create, MFD_CLOEXEC
         if (failed(memfd)) return memfd;
         slot.* = .{ .used = true, .node = node, .inode = h.inode, .memfd = memfd };
@@ -1131,10 +1135,11 @@ fn mapFile(s: *Sim, a: *const [6]u64) ?u64 {
     for (&mappings) |*m| {
         if (m.used and m.addr < rc + a[1] and rc < m.addr + m.len) m.* = .{};
     }
-    if (shared) for (&mappings) |*m| if (!m.used) {
+    if (shared) for (&mappings) |*m| {
+        if (m.used) continue;
         m.* = .{ .used = true, .backing = index, .addr = rc, .len = a[1] };
         break;
-    };
+    } else s.limitHit(.sys_mappings, node);
     return rc;
 }
 
@@ -1200,7 +1205,7 @@ const f_wrlck = 1;
 const f_unlck = 2;
 
 /// Locked ranges, over all nodes.
-const ofd_max = 128;
+pub const ofd_max = 128;
 /// To the end of the file, however long it gets.
 const to_end = std.math.maxInt(u64);
 
@@ -1236,7 +1241,7 @@ threadlocal var ranges: [ofd_max]Range = @splat(.{});
 /// value is reused by the next open once its file is closed, so the
 /// close is noted here, where the waiter finds it.
 const Waiter = struct { used: bool = false, node: u16 = 0, value: u32 = 0, closed: bool = false };
-const waiters_max = 64;
+pub const waiters_max = 64;
 threadlocal var waiters: [waiters_max]Waiter = @splat(.{});
 
 /// Frees the ranges an open file held; true if there were any.
@@ -1317,7 +1322,10 @@ fn ofdLock(s: *Sim, fd: i32, cmd: u32, arg: u64) u64 {
         if (cmd == 37) return fail(.AGAIN);
         const w = for (&waiters) |*w| {
             if (!w.used) break w;
-        } else return fail(.NOLCK);
+        } else {
+            s.limitHit(.sys_lock_waiters, node);
+            return fail(.NOLCK);
+        };
         w.* = .{ .used = true, .node = node, .value = value };
         defer w.* = .{};
         while (conflict(node, value, inode, lo, end, exclusive, false) != null) {
@@ -1328,10 +1336,12 @@ fn ofdLock(s: *Sim, fd: i32, cmd: u32, arg: u64) u64 {
             if (w.closed) return 0;
         }
     }
-    return if (setRange(node, value, inode, lo, end, fl.type)) |e| fail(e) else blk: {
-        s.wakeNetwork();
-        break :blk 0;
-    };
+    if (setRange(node, value, inode, lo, end, fl.type)) |e| {
+        s.limitHit(.sys_lock_ranges, node);
+        return fail(e);
+    }
+    s.wakeNetwork();
+    return 0;
 }
 
 /// This open file's locks over `start`..`end` become `kind` (`f_unlck`
@@ -1435,7 +1445,10 @@ fn flock(s: *Sim, fd: i32, operation: u64) u64 {
             w.* = .{ .used = true, .node = node, .value = value };
             waiter = w;
             break w;
-        } else return fail(.NOLCK);
+        } else {
+            s.limitHit(.sys_lock_waiters, node);
+            return fail(.NOLCK);
+        };
         // Closed by another task meanwhile: Linux's call holds the file
         // it began with, waits on, takes the lock once it is free, and
         // the lock goes with the file as the call ends. Nothing is held.
@@ -1451,6 +1464,7 @@ fn flock(s: *Sim, fd: i32, operation: u64) u64 {
         r.* = .{ .used = true, .node = node, .value = value, .inode = inode, .start = 0, .end = to_end, .write = exclusive, .flock = true };
         return 0;
     };
+    s.limitHit(.sys_lock_ranges, node);
     return fail(.NOLCK);
 }
 

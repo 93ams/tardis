@@ -104,7 +104,7 @@ const E = linux.E;
 
 /// The first socket descriptor.
 pub const fd_base: i32 = 0x2000_0000;
-const slots_max = 256;
+pub const slots_max = 256;
 
 const Kind = enum {
     free,
@@ -185,7 +185,7 @@ threadlocal var next_gen: u32 = 0;
 
 /// The descriptors `dup` made, after the slots' own numbers: the slot
 /// each is a second number for.
-const aliases_max = 64;
+pub const aliases_max = 64;
 threadlocal var aliases: [aliases_max]?u16 = @splat(null);
 
 /// A run begins: no socket is open.
@@ -227,12 +227,13 @@ fn aliased(index: usize) bool {
 }
 
 /// `dup`: another number for the slot.
-fn duplicate(index: usize) u64 {
+fn duplicate(s: *Sim, index: usize) u64 {
     for (&aliases, 0..) |*alias, i| {
         if (alias.* != null) continue;
         alias.* = @intCast(index);
         return fdOf(slots_max + i);
     }
+    s.limitHit(.sys_duplicates, s.currentNode());
     return fail(.MFILE);
 }
 
@@ -252,6 +253,7 @@ fn take(s: *Sim, kind: Kind, mode: Mode) ?usize {
         slot.* = .{ .kind = kind, .mode = mode, .node = s.currentNode(), .gen = next_gen };
         return i;
     }
+    s.limitHit(.sys_sockets, s.currentNode());
     return null;
 }
 
@@ -384,9 +386,9 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             fail(.NOTCONN),
         54 => setsockopt(slot, a[1], a[2], a[3], a[4]),
         55 => getsockopt(s, slot, a[1], a[2], a[3], a[4]),
-        32 => duplicate(indexOf(fd).?),
+        32 => duplicate(s, indexOf(fd).?),
         72 => switch (@as(u32, @truncate(a[1]))) {
-            0, 1030 => duplicate(indexOf(fd).?), // F_DUPFD, F_DUPFD_CLOEXEC
+            0, 1030 => duplicate(s, indexOf(fd).?), // F_DUPFD, F_DUPFD_CLOEXEC
             else => |cmd| fcntl(slot, cmd, a[2]),
         },
         // ioctl: FIONBIO, as `fcntl`'s O_NONBLOCK (Rust's `set_nonblocking`).

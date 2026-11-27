@@ -421,6 +421,20 @@ and the report of a failed run names every limit that run reached:
 tardis: Options.limits.vfs.file_pages_max (256) reached on node 0: a file cannot grow past this many 4 KiB pages: a write or a truncate failed with FileTooBig. It is a limit of the simulation, not of the system it stands for: raise it if the code needs more
 ```
 
+System-call mode has tables of its own, of fixed sizes a test cannot
+change: 128 descriptors of pipes, socket pairs, eventfds, timerfds,
+epoll sets and Unix-domain sockets; 64 pipes; 8 epoll sets of 64 entries;
+16 Unix-domain sockets not connected, each listener holding 8
+connections; 256 IPv4 sockets; 64 duplicates of files and 64 of sockets;
+128 locked ranges and 64 tasks waiting for a lock; 16 files mapped into
+memory and 64 shared mappings; 64 threads the code started. Each is the
+run's, over all its nodes. One that is full is named the same way, as a
+fixed limit:
+
+```
+tardis: system-call mode's table of epoll sets (8) is full (the run's, over all nodes; asked for on node 0): `epoll_create` failed with EMFILE. It is a fixed limit of the simulation, not of the system it stands for, and not one a test can raise
+```
+
 An injected fault (`faults.oom_ppm`, `faults.io_error_ppm`) is not a
 limit and is not named so.
 

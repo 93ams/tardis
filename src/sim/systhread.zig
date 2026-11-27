@@ -62,7 +62,7 @@ const sysemu = @import("sysemu.zig");
 
 const E = linux.E;
 
-const threads_max = 64;
+pub const threads_max = 64;
 /// Thread numbers start here: above any the kernel gives (`pid_max` is at
 /// most 2^22).
 const tid_base: i32 = 0x3000_0000;
@@ -218,7 +218,10 @@ fn clone(s: *Sim, a: *const [6]u64) ?u64 {
     flushUnmaps(s.current);
     const t = for (&threads) |*t| {
         if (!t.used) break t;
-    } else return fail(.AGAIN);
+    } else {
+        s.limitHit(.sys_threads, s.currentNode());
+        return fail(.AGAIN);
+    };
     t.* = .{ .used = true, .node = s.currentNode(), .tid = next_tid };
     next_tid += 1;
     @memcpy(&t.entry.gregs, frame[0..18]);
@@ -227,6 +230,9 @@ fn clone(s: *Sim, a: *const [6]u64) ?u64 {
     t.entry.fs = a[4];
     if (!syscalls.registerThreadBase(t.entry.fs)) {
         t.used = false;
+        // Full, or no thread pointer to home (which `homing` above rules
+        // out): the table is what ran out.
+        if (t.entry.fs > 1) s.limitHit(.sys_thread_bases, s.currentNode());
         return fail(.AGAIN);
     }
     const index: u32 = @intCast((@intFromPtr(t) - @intFromPtr(&threads)) / @sizeOf(Thread));

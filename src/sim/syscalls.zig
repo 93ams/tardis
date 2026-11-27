@@ -447,7 +447,7 @@ const write_fs = 8;
 /// finds the simulator's thread-local state (`Homed`). The process's, and
 /// not thread-local, for that reason. A base is 0 for a free place and 1
 /// while one is being filled.
-const thread_bases_max = 256;
+pub const thread_bases_max = 256;
 var thread_bases: [thread_bases_max]std.atomic.Value(usize) = @splat(.init(0));
 var thread_homes: [thread_bases_max]std.atomic.Value(usize) = @splat(.init(0));
 var thread_bases_used: std.atomic.Value(u32) = .init(0);

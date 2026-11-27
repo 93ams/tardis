@@ -798,6 +798,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 147: a limit that is reached says so.** An operation that fails on a limit of `Options.limits` (the file system's, the network's sockets, the heap's budget, tasks) is noted in the trace, named once per check on standard error, and named in a failed run's report (`Sim.limitHit`, docs/guide.md §4).
 
+**Revision 148: system-call mode's own tables, named when full.** Fourteen `Sim.Limit` values for system-call mode's fixed tables (descriptors, pipes, epoll sets and entries, Unix-domain sockets and backlogs, IPv4 sockets, duplicates, lock ranges and waiters, mapped files and mappings, threads and thread pointers), named as revision 147's limits are, with their own wording: not one a test can raise.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

@@ -2562,8 +2562,36 @@ pub const Limit = enum(u5) {
     vfs_dentries_max,
     vfs_handles_max,
     net_sockets_max,
+    // System-call mode's own tables: fixed sizes, not `Options.limits`.
+    sys_descriptors,
+    sys_pipes,
+    sys_epoll_sets,
+    sys_epoll_entries,
+    sys_unix_sockets,
+    sys_unix_backlog,
+    sys_sockets,
+    sys_duplicates,
+    sys_lock_ranges,
+    sys_lock_waiters,
+    sys_mapped_files,
+    sys_mappings,
+    sys_threads,
+    sys_thread_bases,
 
-    /// Its place in `Options.limits`, and what failing on it looks like.
+    /// One of system-call mode's tables, whose size is fixed: a test
+    /// cannot raise it. (The `Options.limits` variants are the first;
+    /// a new one goes before `sys_descriptors`.)
+    fn fixed(l: Limit) bool {
+        return @backingInt(l) >= @backingInt(Limit.sys_descriptors);
+    }
+
+    comptime {
+        // One variant names both tables of duplicates.
+        std.debug.assert(sysnet.aliases_max == sysemu.dups_max);
+    }
+
+    /// Its place in `Options.limits` (or, for a fixed table, what it holds),
+    /// and what failing on it looks like.
     fn describe(l: Limit) struct { []const u8, []const u8 } {
         return switch (l) {
             .tasks_max => .{ "tasks_max", "no task could be started (`io.concurrent`, a group's `concurrent` and `Env.spawnOn` fail with ConcurrencyUnavailable, starting a process with SystemResources; `io.async` runs the function in its caller)" },
@@ -2574,6 +2602,20 @@ pub const Limit = enum(u5) {
             .vfs_dentries_max => .{ "vfs.dentries_max", "no name could be added to a directory: it failed with NoSpaceLeft" },
             .vfs_handles_max => .{ "vfs.handles_max", "no file could be opened: it failed with ProcessFdQuotaExceeded" },
             .net_sockets_max => .{ "net.sockets_max", "no socket could be made (the limit is the whole network's, not a node's): it failed with SystemResources" },
+            .sys_descriptors => .{ "pipe, socket pair, eventfd, timerfd, epoll and Unix-domain socket descriptors", "no more could be made: the call failed with EMFILE" },
+            .sys_pipes => .{ "pipes (two to a socket pair or a connection)", "no pipe could be made: the call failed with EMFILE" },
+            .sys_epoll_sets => .{ "epoll sets", "`epoll_create` failed with EMFILE" },
+            .sys_epoll_entries => .{ "descriptors in one epoll set", "`epoll_ctl` failed with ENOSPC" },
+            .sys_unix_sockets => .{ "Unix-domain sockets not connected", "`socket` failed with EMFILE" },
+            .sys_unix_backlog => .{ "connections a Unix-domain listener holds unaccepted", "a `connect` waited, or failed with EAGAIN, where the listener's backlog had room" },
+            .sys_sockets => .{ "IPv4 sockets", "`socket` or `accept` failed with EMFILE" },
+            .sys_duplicates => .{ "duplicates (`dup`) of files, and of sockets", "`dup` failed with EMFILE" },
+            .sys_lock_ranges => .{ "locked ranges (`flock` and byte-range locks)", "a lock failed with ENOLCK" },
+            .sys_lock_waiters => .{ "tasks waiting for a lock", "a lock that would wait failed with ENOLCK" },
+            .sys_mapped_files => .{ "files mapped into memory at once", "the `mmap` was a stray call" },
+            .sys_mappings => .{ "shared mappings remembered for `msync`", "a mapping was made, but an `msync` of it will not find its file" },
+            .sys_threads => .{ "threads the code started (`clone`)", "`clone` failed with EAGAIN (`pthread_create` with EAGAIN, Rust's `thread::spawn` panics)" },
+            .sys_thread_bases => .{ "thread pointers of started threads, over every simulator of the process", "`clone` failed with EAGAIN" },
         };
     }
 
@@ -2587,6 +2629,20 @@ pub const Limit = enum(u5) {
             .vfs_dentries_max => limits.vfs.dentries_max,
             .vfs_handles_max => limits.vfs.handles_max,
             .net_sockets_max => limits.net.sockets_max,
+            .sys_descriptors => sysfd.slots_max,
+            .sys_pipes => sysfd.pipes_max,
+            .sys_epoll_sets => sysfd.epolls_max,
+            .sys_epoll_entries => sysfd.interest_max,
+            .sys_unix_sockets => sysfd.unix_max,
+            .sys_unix_backlog => sysfd.backlog_cap,
+            .sys_sockets => sysnet.slots_max,
+            .sys_duplicates => sysemu.dups_max,
+            .sys_lock_ranges => sysemu.ofd_max,
+            .sys_lock_waiters => sysemu.waiters_max,
+            .sys_mapped_files => sysemu.backings_max,
+            .sys_mappings => sysemu.mappings_max,
+            .sys_threads => systhread.threads_max,
+            .sys_thread_bases => syscalls.thread_bases_max,
         };
     }
 };
@@ -2611,6 +2667,12 @@ pub fn limitHit(s: *Sim, limit: Limit, node: NodeId) void {
 
 fn printLimit(s: *const Sim, limit: Limit, node: NodeId) void {
     const name, const what = limit.describe();
+    if (limit.fixed()) {
+        // The table is the whole run's, over all its nodes; `node` is the
+        // one that asked.
+        std.debug.print("tardis: system-call mode's table of {s} ({d}) is full (the run's, over all nodes; asked for on node {d}): {s}. It is a fixed limit of the simulation, not of the system it stands for, and not one a test can raise\n", .{ name, limit.value(s.config.limits), node, what });
+        return;
+    }
     std.debug.print("tardis: Options.limits.{s} ({d}) reached on node {d}: {s}. It is a limit of the simulation, not of the system it stands for: raise it if the code needs more\n", .{ name, limit.value(s.config.limits), node, what });
 }
 
@@ -2620,6 +2682,10 @@ pub fn printLimitsHit(s: *const Sim) void {
     for (std.enums.values(Limit)) |l| {
         if (s.limits_hit & (@as(u32, 1) << @backingInt(l)) == 0) continue;
         const name, _ = l.describe();
+        if (l.fixed()) {
+            std.debug.print("tardis: this run filled system-call mode's table of {s} ({d}), a fixed limit of the simulation\n", .{ name, l.value(s.config.limits) });
+            continue;
+        }
         std.debug.print("tardis: this run reached Options.limits.{s} ({d}), a limit of the simulation\n", .{ name, l.value(s.config.limits) });
     }
 }

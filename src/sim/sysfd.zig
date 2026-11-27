@@ -130,10 +130,10 @@ const E = linux.E;
 
 /// The first descriptor.
 pub const fd_base: i32 = 0x1000_0000;
-const slots_max = 128;
-const pipes_max = 64;
-const epolls_max = 8;
-const interest_max = 64;
+pub const slots_max = 128;
+pub const pipes_max = 64;
+pub const epolls_max = 8;
+pub const interest_max = 64;
 
 pub const pipe_bytes = 65536;
 /// POSIX `PIPE_BUF`: a write of up to this many bytes is not split.
@@ -336,6 +336,7 @@ fn take(s: *Sim, kind: Kind) ?usize {
         slot.* = .{ .kind = kind, .node = s.currentNode(), .gen = next_gen, .description = next_gen };
         return i;
     }
+    s.limitHit(.sys_descriptors, s.currentNode());
     return null;
 }
 
@@ -627,17 +628,18 @@ fn pipeBytes(index: usize) ?[]u8 {
 }
 
 /// The first pipe not in use, from `from` on.
-fn freePipe(from: usize) ?usize {
+fn freePipe(s: *Sim, from: usize) ?usize {
     for (pipes[from..], from..) |*p, i| {
         if (!p.used) return i;
     }
+    s.limitHit(.sys_pipes, s.currentNode());
     return null;
 }
 
 fn pipe(s: *Sim, out_ptr: u64, flags: u32) ?u64 {
     if (flags & ~@as(u32, o_nonblock | o_cloexec) != 0) return null; // `O_DIRECT`: packets
     if (out_ptr == 0) return fail(.FAULT);
-    const index = freePipe(0) orelse return fail(.MFILE);
+    const index = freePipe(s, 0) orelse return fail(.MFILE);
     _ = pipeBytes(index) orelse return fail(.NFILE);
     const r = take(s, .pipe_read) orelse return fail(.MFILE);
     const w = take(s, .pipe_write) orelse {
@@ -749,8 +751,8 @@ fn socketpair(s: *Sim, domain: u32, type_and_flags: u32, protocol: u32, out_ptr:
     if (type_and_flags & ~@as(u32, o_nonblock | o_cloexec) != sock_stream) return null; // datagrams, packets
     if (protocol != 0 and protocol != af_unix) return fail(.PROTONOSUPPORT);
     if (out_ptr == 0) return fail(.FAULT);
-    const first = freePipe(0) orelse return fail(.MFILE);
-    const second = freePipe(first + 1) orelse return fail(.MFILE);
+    const first = freePipe(s, 0) orelse return fail(.MFILE);
+    const second = freePipe(s, first + 1) orelse return fail(.MFILE);
     _ = pipeBytes(second) orelse return fail(.NFILE);
     const a = take(s, .pair) orelse return fail(.MFILE);
     const b = take(s, .pair) orelse {
@@ -901,10 +903,10 @@ fn peerCredentials(slot: *const Slot, value_ptr: u64, len_ptr: u64) u64 {
 
 // --- named Unix-domain sockets ----------------------------------------------------
 
-const unix_max = 16;
+pub const unix_max = 16;
 /// Connections a listener holds before it accepts them (Linux's limit is
 /// the backlog, up to `somaxconn`).
-const backlog_cap = 8;
+pub const backlog_cap = 8;
 const sun_path_max = 108;
 
 /// A Unix-domain socket's address: a path (no terminating zero kept), an
@@ -964,7 +966,10 @@ pub fn unixSocket(s: *Sim, type_and_flags: u32, protocol: u32) ?u64 {
     if (protocol != 0 and protocol != af_unix) return fail(.PROTONOSUPPORT);
     const index = for (&unixes, 0..) |*u, n| {
         if (u.holders == 0) break n;
-    } else return fail(.MFILE);
+    } else {
+        s.limitHit(.sys_unix_sockets, s.currentNode());
+        return fail(.MFILE);
+    };
     const i = take(s, .unix) orelse return fail(.MFILE);
     slots[i].object = @intCast(index);
     slots[i].nonblock = type_and_flags & o_nonblock != 0;
@@ -1144,12 +1149,14 @@ fn unixConnect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) ?u64 {
         const l = &unixes[slots[at].object];
         if (l.shut) return fail(.CONNREFUSED);
         if (l.len < backlog_cap and l.len <= l.backlog) break at;
+        // Linux's queue would have room: only this table is full.
+        if (l.len <= l.backlog) s.limitHit(.sys_unix_backlog, s.currentNode());
         if (slot.nonblock) return fail(.AGAIN);
         if (deadline) |d| if (s.now_ns >= d) return fail(.AGAIN);
         if (!wait(s, deadline)) return fail(.INTR);
     };
-    const to_server = freePipe(0) orelse return fail(.MFILE);
-    const to_client = freePipe(to_server + 1) orelse return fail(.MFILE);
+    const to_server = freePipe(s, 0) orelse return fail(.MFILE);
+    const to_client = freePipe(s, to_server + 1) orelse return fail(.MFILE);
     _ = pipeBytes(to_client) orelse return fail(.NFILE);
     // Every descriptor of the client becomes one of the connection.
     var holders: u8 = 0;
@@ -1262,7 +1269,11 @@ fn eventfd(s: *Sim, initial: u64, flags: u32) ?u64 {
     if (flags & ~@as(u32, efd_semaphore | o_nonblock | o_cloexec) != 0) return fail(.INVAL);
     const index = for (&counters, 0..) |*c, n| {
         if (c.holders == 0) break n;
-    } else return fail(.MFILE);
+    } else {
+        // As many as descriptors: they are what is full.
+        s.limitHit(.sys_descriptors, s.currentNode());
+        return fail(.MFILE);
+    };
     const i = take(s, .eventfd) orelse return fail(.MFILE);
     slots[i].object = @intCast(index);
     counters[index] = .{ .holders = 1, .value = @as(u32, @truncate(initial)) };
@@ -1318,7 +1329,11 @@ fn timerfdCreate(s: *Sim, clock: u32, flags: u32) ?u64 {
     if (clock == 8 or clock == 9) return fail(.PERM);
     const index = for (&timers, 0..) |*t, n| {
         if (t.holders == 0) break n;
-    } else return fail(.MFILE);
+    } else {
+        // As many as descriptors: they are what is full.
+        s.limitHit(.sys_descriptors, s.currentNode());
+        return fail(.MFILE);
+    };
     const i = take(s, .timerfd) orelse return fail(.MFILE);
     slots[i].object = @intCast(index);
     slots[i].nonblock = flags & o_nonblock != 0;
@@ -1674,7 +1689,10 @@ fn epollCreate(s: *Sim, flags: u32) ?u64 {
     if (flags & ~@as(u32, o_cloexec) != 0) return fail(.INVAL);
     const index = for (&epolls, 0..) |*e, i| {
         if (!e.used) break i;
-    } else return fail(.MFILE);
+    } else {
+        s.limitHit(.sys_epoll_sets, s.currentNode());
+        return fail(.MFILE);
+    };
     const i = take(s, .epoll) orelse return fail(.MFILE);
     slots[i].object = @intCast(index);
     epolls[index] = .{ .used = true, .holders = 1 };
@@ -1704,7 +1722,10 @@ fn epollCtl(s: *Sim, slot: *Slot, op: u32, fd: i32, event_ptr: u64) ?u64 {
             const entry: Entry = .{ .fd = fd, .events = ev.events & ~epoll_ignored, .data = ev.data };
             if (op == 1) {
                 if (at != null) return fail(.EXIST);
-                if (e.len == interest_max) return fail(.NOSPC);
+                if (e.len == interest_max) {
+                    s.limitHit(.sys_epoll_entries, s.currentNode());
+                    return fail(.NOSPC);
+                }
                 e.entries[e.len] = entry;
                 e.len += 1;
             } else {

@@ -4920,3 +4920,117 @@ test "system-call mode: MSG_PEEK on a TCP stream and on datagrams leaves what it
     // Datagrams are neither lost nor doubled here: the test counts them.
     try tardis.check(gpa, peeks, .{ .iterations = 30, .mode = .syscalls, .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0 } });
 }
+
+// --- system-call mode's own tables, named when full (revision 148) ------------------
+
+const SimLimit = tardis.Sim.Limit;
+
+fn limitNamed(env: *Env, l: SimLimit) bool {
+    return env.sim.limits_hit & (@as(u32, 1) << @backingInt(l)) != 0;
+}
+
+/// Opens with `make` until it fails; checks the failure is `err`, and
+/// closes what it opened. How many it opened.
+fn fillTable(opened: []usize, err: linux.E, make: anytype, args: anytype) !usize {
+    var n: usize = 0;
+    defer for (opened[0..n]) |fd| close(fd);
+    while (n < opened.len) {
+        const rc = @call(.auto, make, args);
+        if (rc < 0) {
+            try testing.expectEqual(errOf(err), rc);
+            return n;
+        }
+        opened[n] = @intCast(rc);
+        n += 1;
+    }
+    return error.TableNeverFull;
+}
+
+fn socketpairOrError() isize {
+    var fds: [2]i32 = undefined;
+    const rc = sys(.socketpair, 1, 1, 0, @intFromPtr(&fds));
+    if (rc < 0) return rc;
+    // One number for both: the other end is closed here.
+    _ = sys(.close, fdu(fds[1]), 0, 0, 0);
+    return fds[0];
+}
+
+fn fillsTables(env: *Env) !void {
+    try testing.expectEqual(@as(u32, 0), env.sim.limits_hit);
+    var opened: [300]usize = undefined;
+
+    // Descriptors of pipes, pairs, eventfds and the rest: 128.
+    try testing.expectEqual(@as(usize, 128), try fillTable(&opened, .MFILE, sys, .{ .eventfd2, 0, 0, 0, 0 }));
+    try testing.expect(limitNamed(env, .sys_descriptors));
+    // Pipes, two to a pair: 32 pairs, each kept by one end.
+    try testing.expectEqual(@as(usize, 32), try fillTable(&opened, .MFILE, socketpairOrError, .{}));
+    try testing.expect(limitNamed(env, .sys_pipes));
+    // Epoll sets: 8.
+    try testing.expectEqual(@as(usize, 8), try fillTable(&opened, .MFILE, sys, .{ .epoll_create1, 0, 0, 0, 0 }));
+    try testing.expect(limitNamed(env, .sys_epoll_sets));
+    // Unix-domain sockets not connected: 16.
+    try testing.expectEqual(@as(usize, 16), try fillTable(&opened, .MFILE, sys, .{ .socket, 1, 1, 0, 0 }));
+    try testing.expect(limitNamed(env, .sys_unix_sockets));
+    // IPv4 sockets: 256.
+    try testing.expectEqual(@as(usize, 256), try fillTable(&opened, .MFILE, sys, .{ .socket, 2, 1, 0, 0 }));
+    try testing.expect(limitNamed(env, .sys_sockets));
+    // Duplicates of a file: 64.
+    const f = try open("dups", o_creat | o_rdwr);
+    defer close(f);
+    try testing.expectEqual(@as(usize, 64), try fillTable(&opened, .MFILE, sys, .{ .dup, f, 0, 0, 0 }));
+    try testing.expect(limitNamed(env, .sys_duplicates));
+    // Locked ranges: 128, every other byte.
+    var range: [32]u8 = @splat(0); // struct flock, F_RDLCK
+    var locked: usize = 0;
+    while (locked < 200) : (locked += 1) {
+        std.mem.writeInt(i64, range[8..16], @intCast(2 * locked), .little); // l_start
+        std.mem.writeInt(i64, range[16..24], 1, .little); // l_len
+        const rc = sys(.fcntl, f, 37, @intFromPtr(&range), 0); // F_OFD_SETLK
+        if (rc < 0) {
+            try testing.expectEqual(errOf(.NOLCK), rc);
+            break;
+        }
+    }
+    try testing.expectEqual(@as(usize, 128), locked);
+    try testing.expect(limitNamed(env, .sys_lock_ranges));
+    // Nothing else.
+    const filled = [_]SimLimit{ .sys_descriptors, .sys_pipes, .sys_epoll_sets, .sys_unix_sockets, .sys_sockets, .sys_duplicates, .sys_lock_ranges };
+    var mask: u32 = 0;
+    for (filled) |l| mask |= @as(u32, 1) << @backingInt(l);
+    try testing.expectEqual(mask, env.sim.limits_hit);
+}
+
+test "system-call mode: a table of its own that is full is named as a fixed limit of the simulation" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, fillsTables, .{ .iterations = 3, .mode = .syscalls, .report = false });
+}
+
+var threads_go: std.atomic.Value(bool) = .init(false);
+
+fn waitsToGo() void {
+    while (!threads_go.load(.acquire)) sleepsMs(1);
+}
+
+/// Threads started until one cannot be: with `tasks_max` above the
+/// thread table, it is the table that runs out, and is named.
+fn fillsThreads(env: *Env) !void {
+    threads_go.store(false, .release);
+    var started: [100]std.Thread = undefined;
+    var n: usize = 0;
+    defer {
+        threads_go.store(true, .release);
+        for (started[0..n]) |t| t.join();
+    }
+    while (n < started.len) : (n += 1) {
+        started[n] = std.Thread.spawn(.{}, waitsToGo, .{}) catch break;
+    }
+    try testing.expectEqual(@as(usize, 64), n);
+    try testing.expect(limitNamed(env, .sys_threads));
+}
+
+test "system-call mode: a full table of threads is named" {
+    if (!supported or !tardis.syscallModeAvailable() or !tardis.syscallThreadsAvailable()) return error.SkipZigTest;
+    var limits: tardis.Limits = .{};
+    limits.tasks_max = 200;
+    try tardis.check(gpa, fillsThreads, .{ .iterations = 2, .mode = .syscalls, .report = false, .limits = limits });
+}
