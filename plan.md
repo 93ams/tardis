@@ -790,6 +790,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 143: a crash at a file operation the simulator draws.** `env.crashAt`: a node crashes as a drawn (or set) file operation of one of its tasks begins, in that task; the body is spared (`Sim.crashFromTask`, docs/guide.md §5).
 
+**Revision 144: MSG_PEEK on IPv4 sockets.** In system-call mode `MSG_PEEK` to `recvfrom` and `recvmsg` on an IPv4 stream or datagram socket is a look that leaves what it sees (`src/sim/sysnet.zig`, `Sim.streamPeek`, the model's `peekStream` and `peekDatagram`); Rust's `peek` and `peek_from` are tested. Not done: the security layer sees the bytes at the read only.
+
 **Revision 145: named Unix-domain sockets.** System-call mode answers Unix-domain stream sockets on a path or an abstract name (`src/sim/sysfd.zig`): `bind`, `listen`, `accept`, `connect`, names, `shutdown`, `SO_PEERCRED`, the socket's file in the simulated file system, as Rust's `UnixListener` and local database connections use. Not done: datagram sockets of the domain, passing descriptors.
 
 

@@ -2663,12 +2663,13 @@ fn longGatheredDatagram(env: *Env) !void {
 fn peeksAtSocketMessage(env: *Env) !void {
     _ = env;
     const a = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(a);
     const at = sockaddr(.{ 127, 0, 0, 1 }, 9301);
     _ = try ok(sys(.bind, a, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
     var buf: [4]u8 = undefined;
     const into = [_]Iovec2{vec(&buf)};
     var msg: Msghdr = .{ .iov = @intFromPtr(&into), .iovlen = 1 };
-    _ = sys(.recvmsg, a, @intFromPtr(&msg), 2 | 0x40, 0); // MSG_PEEK
+    try testing.expectEqual(errOf(.AGAIN), sys(.recvmsg, a, @intFromPtr(&msg), 2 | 0x40, 0)); // MSG_PEEK, MSG_DONTWAIT
 }
 
 fn sendsMore(env: *Env) !void {
@@ -2689,11 +2690,14 @@ fn peeksAtMessage(env: *Env) !void {
     _ = sys(.recvmsg, pair[0], @intFromPtr(&msg), 2, 0); // MSG_PEEK
 }
 
-test "system-call mode: a message with a descriptor in it, a long datagram in pieces and a look at a message are still stray calls" {
+test "system-call mode: a message with a descriptor in it, a long datagram in pieces and a look at a pair's message are still stray calls" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
-    inline for (.{ passesThroughPair, passesThroughSocket, longGatheredDatagram, peeksAtMessage, peeksAtSocketMessage, sendsMore }) |body| {
+    inline for (.{ passesThroughPair, passesThroughSocket, longGatheredDatagram, peeksAtMessage, sendsMore }) |body| {
         try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
     }
+    // A look at an IPv4 socket's message is answered (revision 144): with
+    // nothing there, and asked not to wait, `EAGAIN`.
+    try tardis.check(gpa, peeksAtSocketMessage, .{ .iterations = 1, .mode = .syscalls });
 }
 
 // --- hard links and open-file-description locks (revision 122) -----------------------
@@ -4812,4 +4816,107 @@ fn unixSocketsMore(env: *Env) !void {
 test "system-call mode: Unix-domain sockets: connect, shutdown, names and files in the cases Linux has" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, unixSocketsMore, .{ .iterations = 20, .mode = .syscalls });
+}
+
+// --- MSG_PEEK on IPv4 sockets ------------------------------------------------------
+
+const msg_peek_flag = 0x2;
+const msg_dontwait_flag = 0x40;
+
+fn recvFlags(fd: usize, buf: []u8, flags: usize) isize {
+    return sys6(.recvfrom, fd, @intFromPtr(buf.ptr), buf.len, flags, 0, 0);
+}
+
+var peek_conn: std.atomic.Value(usize) = .init(0);
+
+fn acceptsAndWrites(listener: usize) void {
+    const c = ok(sys(.accept, listener, 0, 0, 0)) catch return;
+    peek_conn.store(c, .seq_cst);
+    writeAll(c, "hello") catch return;
+    sleepsMs(10);
+    writeAll(c, "later") catch return;
+}
+
+fn peeks(env: *Env) !void {
+    // A stream: a look leaves the bytes for the read.
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(listener);
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7500);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 4, 0, 0));
+    peek_conn.store(0, .seq_cst);
+    var server = try env.io.concurrent(acceptsAndWrites, .{listener});
+    const client = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(client);
+    _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    var buf: [16]u8 = undefined;
+    // Blocking: it waits for the bytes.
+    var n = try ok(recvFlags(client, buf[0..3], msg_peek_flag));
+    try testing.expectEqualStrings("hel", buf[0..n]);
+    // Another look sees the same bytes again, and perhaps more: a write
+    // may arrive in pieces. (A look does not wait while bytes are there,
+    // so a loop of looks for more would never let the rest arrive.)
+    n = try ok(recvFlags(client, &buf, msg_peek_flag));
+    try testing.expect(n >= 3 and n <= 5);
+    try testing.expectEqualStrings("hello"[0..n], buf[0..n]);
+    try readAll(client, buf[0..5]);
+    try testing.expectEqualStrings("hello", buf[0..5]);
+    // Nothing now: a look that does not wait says so; one that waits
+    // waits for the next bytes, and leaves them too.
+    try testing.expectEqual(errOf(.AGAIN), recvFlags(client, &buf, msg_peek_flag | msg_dontwait_flag));
+    n = try ok(recvFlags(client, &buf, msg_peek_flag));
+    try testing.expect(n > 0 and n <= 5);
+    try testing.expectEqualStrings("later"[0..n], buf[0..n]);
+    try readAll(client, buf[0..5]);
+    try testing.expectEqualStrings("later", buf[0..5]);
+    server.await(env.io);
+    // The end: a look sees it, as a read does.
+    close(peek_conn.load(.seq_cst));
+    try testing.expectEqual(@as(isize, 0), recvFlags(client, &buf, msg_peek_flag));
+    try testing.expectEqual(@as(isize, 0), sys(.read, client, @intFromPtr(&buf), buf.len, 0));
+
+    // Datagrams: a look sees the first, with its sender, and leaves it.
+    const a = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(a);
+    const b = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(b);
+    const b_at = sockaddr(.{ 127, 0, 0, 1 }, 9500);
+    _ = try ok(sys(.bind, b, @intFromPtr(&b_at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys6(.sendto, a, @intFromPtr("one"), 3, 0, @intFromPtr(&b_at), @sizeOf(SockaddrIn)));
+    var from: SockaddrIn = undefined;
+    var from_len: u32 = @sizeOf(SockaddrIn);
+    n = try ok(sys6(.recvfrom, b, @intFromPtr(&buf), buf.len, msg_peek_flag, @intFromPtr(&from), @intFromPtr(&from_len)));
+    try testing.expectEqualStrings("one", buf[0..n]);
+    var a_name: SockaddrIn = undefined;
+    var a_len: u32 = @sizeOf(SockaddrIn);
+    _ = try ok(sys(.getsockname, a, @intFromPtr(&a_name), @intFromPtr(&a_len), 0));
+    try testing.expectEqual(a_name.port_be, from.port_be);
+    n = try ok(recvFlags(b, buf[0..2], msg_peek_flag)); // cut to the buffer
+    try testing.expectEqualStrings("on", buf[0..n]);
+    n = try ok(recvFlags(b, &buf, 0));
+    try testing.expectEqualStrings("one", buf[0..n]);
+    try testing.expectEqual(errOf(.AGAIN), recvFlags(b, &buf, msg_peek_flag | msg_dontwait_flag));
+
+    // Connected to `a`: a datagram from elsewhere is passed over by a look
+    // as by a read.
+    var a_loop = a_name;
+    a_loop.addr = .{ 127, 0, 0, 1 };
+    _ = try ok(sys(.connect, b, @intFromPtr(&a_loop), @sizeOf(SockaddrIn), 0));
+    const other = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(other);
+    _ = try ok(sys6(.sendto, other, @intFromPtr("stray"), 5, 0, @intFromPtr(&b_at), @sizeOf(SockaddrIn)));
+    _ = try ok(sys6(.sendto, a, @intFromPtr("two"), 3, 0, @intFromPtr(&b_at), @sizeOf(SockaddrIn)));
+    n = try ok(recvFlags(b, &buf, msg_peek_flag));
+    try testing.expectEqualStrings("two", buf[0..n]);
+    n = try ok(recvFlags(b, &buf, 0));
+    try testing.expectEqualStrings("two", buf[0..n]);
+    // Nothing is left: the datagram from elsewhere is gone whichever came
+    // first.
+    try testing.expectEqual(errOf(.AGAIN), recvFlags(b, &buf, msg_peek_flag | msg_dontwait_flag));
+}
+
+test "system-call mode: MSG_PEEK on a TCP stream and on datagrams leaves what it sees to be read" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    // Datagrams are neither lost nor doubled here: the test counts them.
+    try tardis.check(gpa, peeks, .{ .iterations = 30, .mode = .syscalls, .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0 } });
 }

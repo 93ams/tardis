@@ -3976,6 +3976,17 @@ pub fn wakeNetwork(s: *Sim) void {
     s.netWakeAll();
 }
 
+/// System-call mode's `MSG_PEEK` on a connected stream: copies what has
+/// arrived into `out` and leaves it to be read. Null when nothing has
+/// arrived (the caller waits, or lets a read answer an end or a fault).
+pub fn streamPeek(s: *Sim, handle: ionet.Socket.Handle, out: []u8) ?usize {
+    const slot = s.streamSlot(handle) orelse return null;
+    const n = s.net.peekStream(slot, out, s.now_ns);
+    if (n == 0) return null;
+    s.record(.net_read, slot, n, 0, "peek");
+    return n;
+}
+
 /// System-call mode's `poll`: a connected stream's readiness.
 pub fn streamReadable(s: *Sim, handle: ionet.Socket.Handle) bool {
     const slot = s.streamSlot(handle) orelse return true;
@@ -4849,16 +4860,21 @@ fn netReceiveStep(s: *Sim, op: Io.Operation.NetReceive) ?Io.Operation.NetReceive
     while (count < op.message_buffer.len) {
         const out = op.data_buffer[used..];
         if (count > 0 and out.len == 0) break;
-        const dg = s.net.recvDatagram(slot, out, s.now_ns) orelse break;
+        // A look (`ReceiveFlags.peek`, and system-call mode's `MSG_PEEK`):
+        // the datagram stays, and the bytes reach the security layer once,
+        // when it is read.
+        const dg = (if (op.flags.peek) s.net.peekDatagram(slot, out, s.now_ns) else s.net.recvDatagram(slot, out, s.now_ns)) orelse break;
         const m = &op.message_buffer[count];
         m.from = ip4(if (dg.loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(dg.src_node), dg.src_port);
         m.data = out[0..dg.len];
-        if (s.sec) |a| a.provider.ingress(a.ctx, s.socketSink(.datagram, slot, dg.src_node), m.data);
+        if (!op.flags.peek) if (s.sec) |a| a.provider.ingress(a.ctx, s.socketSink(.datagram, slot, dg.src_node), m.data);
         m.control = m.control[0..0];
         m.flags = .{ .eor = false, .trunc = dg.truncated, .ctrunc = false, .oob = false, .errqueue = false };
-        s.record(.net_receive, slot, dg.len, dg.src_node, "");
+        s.record(.net_receive, slot, dg.len, dg.src_node, if (op.flags.peek) "peek" else "");
         used += dg.len;
         count += 1;
+        // A look sees the first datagram, and only it.
+        if (op.flags.peek) break;
     }
     if (count == 0) return null;
     return .{ null, count };

@@ -564,6 +564,24 @@ pub const Net = struct {
         return .{ .would_block = net.nextEvent(slot) };
     }
 
+    /// Copies up to `out.len` of a stream's readable bytes and leaves them
+    /// to be read (`MSG_PEEK`): how many, 0 when none has arrived.
+    pub fn peekStream(net: *Net, slot: u16, out: []u8, now_ns: u64) usize {
+        net.settle(slot, now_ns);
+        const s = &net.sockets[slot];
+        // Shut down for reading, a read says the end (`recv`): so does a
+        // look.
+        if (s.shut_recv) return 0;
+        const n: usize = @min(out.len, s.rx_ready);
+        const cap: u32 = @intCast(s.rx.len);
+        var at = s.rx_head;
+        for (out[0..n]) |*b| {
+            b.* = s.rx[at];
+            at = (at + 1) % cap;
+        }
+        return n;
+    }
+
     fn ringRead(net: *Net, slot: u16, out: []u8) void {
         const s = &net.sockets[slot];
         assert(out.len <= s.rx_ready);
@@ -855,6 +873,15 @@ pub const Net = struct {
     /// Takes the earliest deliverable datagram, copying up to `out.len`
     /// bytes. Null if none is deliverable yet.
     pub fn recvDatagram(net: *Net, slot: u16, out: []u8, now_ns: u64) ?Datagram {
+        return net.datagram(slot, out, now_ns, true);
+    }
+
+    /// The same, leaving the datagram queued (`MSG_PEEK`).
+    pub fn peekDatagram(net: *Net, slot: u16, out: []u8, now_ns: u64) ?Datagram {
+        return net.datagram(slot, out, now_ns, false);
+    }
+
+    fn datagram(net: *Net, slot: u16, out: []u8, now_ns: u64, take: bool) ?Datagram {
         const s = &net.sockets[slot];
         assert(s.kind == .dgram);
         var pick: ?usize = null;
@@ -868,6 +895,7 @@ pub const Net = struct {
         const seg = s.segs[i];
         const n = @min(out.len, seg.len);
         @memcpy(out[0..n], s.rx[offset..][0..n]);
+        if (!take) return .{ .len = n, .truncated = n < seg.len, .src_node = seg.src_node, .src_port = seg.src_port, .loopback = seg.loopback };
         std.mem.copyForwards(u8, s.rx[offset .. s.rx_len - seg.len], s.rx[offset + seg.len .. s.rx_len]);
         s.rx_len -= seg.len;
         std.mem.copyForwards(Segment, s.segs[i .. s.seg_len - 1], s.segs[i + 1 .. s.seg_len]);

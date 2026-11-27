@@ -69,11 +69,22 @@
 //! data: a `sendmsg` that carries any is stray, and a `recvmsg` is told
 //! there was none (`msg_controllen` 0).
 //!
+//! `MSG_PEEK` (revision 144) to `recvfrom`, `recv` and `recvmsg`: a look
+//! at what has arrived, left to be read. On a stream it gives the bytes
+//! there now, and waits for some when there are none (an end or a fault
+//! is the read's to say, and takes nothing); on a datagram socket, the
+//! first datagram, with its sender, cut to the buffer. A connected
+//! datagram socket passes over one from elsewhere, as a read does. The
+//! security layer sees the bytes when they are read, not when looked at:
+//! bytes a program acts on after a look and before the read are not yet
+//! marked as come from the network, and its race detector has no order
+//! from their sender until the read.
+//!
 //! `epoll` is in `sysfd.zig`. Not emulated (stray): `select` and
-//! `pselect6`; `sendmmsg`, `recvmmsg`, `MSG_PEEK`,
+//! `pselect6`; `sendmmsg`, `recvmmsg`,
 //! `MSG_OOB`, `MSG_WAITALL`, `MSG_MORE` and every flag but
-//! `MSG_DONTWAIT` and `MSG_NOSIGNAL` (and `MSG_CMSG_CLOEXEC` to
-//! `recvmsg`); a datagram sent from several buffers that is longer than
+//! `MSG_DONTWAIT`, `MSG_NOSIGNAL` and `MSG_PEEK` (and `MSG_CMSG_CLOEXEC`
+//! to `recvmsg`); a datagram sent from several buffers that is longer than
 //! `gather_max` bytes; a datagram read into several buffers with more
 //! than 64 KiB of room when `limits.rx_buffer_bytes` is above that;
 //! families other than IPv4, IPv6, Unix-domain and netlink (IPv6 and
@@ -338,6 +349,7 @@ const sock_nonblock = 0o4000;
 const sock_cloexec = 0o2000000;
 const msg_nosignal = 0x4000;
 const msg_dontwait = 0x40;
+const msg_peek = 0x2;
 const o_nonblock = 0o4000;
 
 /// Entry point from `sysemu.emulate`: the value for `rax`, or null for a
@@ -653,9 +665,10 @@ fn userBytes(ptr: u64, len: u64) ?[]u8 {
 /// `truncated`, when asked for, is set for a datagram longer than the
 /// buffer.
 fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u64, from_len_ptr: u64, truncated: ?*bool) ?u64 {
-    if (flags & ~@as(u32, msg_nosignal | msg_dontwait) != 0) return null; // peek, waitall, oob
+    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek) != 0) return null; // wait for all, out-of-band
     const buf = userBytes(buf_ptr, len) orelse return fail(.FAULT);
     const nonblock = slot.nonblock or flags & msg_dontwait != 0;
+    const peek = flags & msg_peek != 0;
     const deadline = sysfd.deadlineOf(s, slot.recv_timeout);
     const io = s.io();
     switch (slot.kind) {
@@ -666,6 +679,20 @@ fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u
             if (buf.len == 0) return 0;
             if (nonblock and !s.streamReadable(slot.handle)) return fail(.AGAIN);
             if (!nonblock) if (deadline) |d| if (waitReady(s, slot, d, streamReadable)) |e| return fail(e);
+            // A look: what has arrived, left to be read. With nothing, it
+            // waits for something; an end or a fault is the read's to say
+            // (it takes no bytes).
+            if (peek) while (true) {
+                if (s.streamPeek(slot.handle, buf)) |n| {
+                    if (from_ptr != 0) if (writeAddress(from_ptr, from_len_ptr, slot.peer.?)) |e| return fail(e);
+                    return n;
+                }
+                if (s.streamReadable(slot.handle)) break;
+                const gen = slot.gen;
+                s.waitNetwork(sysfd.earliest(s.net.nextEventAfter(s.now_ns), deadline)) catch return fail(.INTR);
+                if (slot.gen != gen or slot.kind != .stream) return fail(.BADF);
+                if (deadline) |d| if (s.now_ns >= d and !s.streamReadable(slot.handle)) return fail(.AGAIN);
+            };
             var data = [_][]u8{buf};
             const r = io.operate(.{ .net_read = .{ .socket_handle = slot.handle, .data = &data } }) catch return fail(.INTR);
             const got = r.net_read catch |err| {
@@ -701,16 +728,21 @@ fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u
                 .socket_handle = slot.handle,
                 .message_buffer = &message,
                 .data_buffer = buf,
-                .flags = .{},
+                .flags = .{ .peek = peek },
             } }) catch return fail(.INTR);
             const err, const count = r.net_receive;
             if (err) |e| return fail(errnoOf(e));
             if (count == 0) return fail(.AGAIN);
             // A connected datagram socket receives only from its peer,
             // once the datagrams that arrived before `connect` are read.
+            // A look leaves the datagram, so one from elsewhere is dropped
+            // here as a read would have skipped it.
             if (slot.unfiltered > 0) {
-                slot.unfiltered -= 1;
-            } else if (slot.peer) |p| if (!icmpMatches(p, message[0].from)) continue;
+                if (!peek) slot.unfiltered -= 1;
+            } else if (slot.peer) |p| if (!icmpMatches(p, message[0].from)) {
+                if (peek) s.dropDatagramsNotFrom(slot.handle, p);
+                continue;
+            };
             if (writeAddress(from_ptr, from_len_ptr, message[0].from)) |e| return fail(e);
             if (truncated) |t| t.* = message[0].flags.trunc;
             return message[0].data.len;
@@ -944,7 +976,7 @@ fn receiveVectors(s: *Sim, slot: *Slot, iov: []align(1) const Iovec, flags: u32,
         if (at == rc) break;
         const n: usize = @intCast(@min(v.len, rc - at));
         if (n == 0) continue;
-        // The datagram is taken and lost, as on Linux.
+        // The datagram is taken (unless looked at) and lost, as on Linux.
         if (v.base == 0) return fail(.FAULT);
         @memcpy(@as([*]u8, @ptrFromInt(v.base))[0..n], whole[at..][0..n]);
         at += n;
@@ -1031,7 +1063,7 @@ fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     if (msg_ptr == 0) return fail(.FAULT);
     const msg: *align(1) Msghdr = @ptrFromInt(msg_ptr);
     if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
-    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_cmsg_cloexec) != 0) return null;
+    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek | msg_cmsg_cloexec) != 0) return null;
     const iov = switch (iovecs(msg.iov, msg.iovlen, .MSGSIZE)) {
         .ok => |v| v,
         .err => |e| return fail(e),

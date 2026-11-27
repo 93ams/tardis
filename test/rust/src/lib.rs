@@ -286,6 +286,40 @@ pub extern "C" fn rust_tcp() -> i32 {
     0
 }
 
+/// `TcpStream::peek` and `UdpSocket::peek_from`: a look leaves the bytes
+/// to be read.
+#[no_mangle]
+pub extern "C" fn rust_peek() -> i32 {
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:7600") else { return 1 };
+    let server = std::thread::spawn(move || {
+        let Ok((mut c, _)) = listener.accept() else { return false };
+        c.write_all(b"abc").is_ok()
+    });
+    let Ok(mut c) = std::net::TcpStream::connect("127.0.0.1:7600") else { return 2 };
+    let mut buf = [0u8; 8];
+    let Ok(n) = c.peek(&mut buf) else { return 3 };
+    if n == 0 || buf[..n] != b"abc"[..n] {
+        return 4;
+    }
+    let mut all = [0u8; 3];
+    if c.read_exact(&mut all).is_err() || &all != b"abc" || !server.join().unwrap_or(false) {
+        return 5;
+    }
+    let Ok(rx) = std::net::UdpSocket::bind("127.0.0.1:7601") else { return 6 };
+    let Ok(tx) = std::net::UdpSocket::bind("127.0.0.1:0") else { return 7 };
+    if tx.send_to(b"dgram", "127.0.0.1:7601").is_err() {
+        return 8;
+    }
+    let (Ok((n, from)), Ok(here)) = (rx.peek_from(&mut buf), tx.local_addr()) else { return 9 };
+    if &buf[..n] != b"dgram" || from != here {
+        return 10;
+    }
+    match rx.recv_from(&mut buf) {
+        Ok((5, _)) if &buf[..5] == b"dgram" => 0,
+        _ => 11,
+    }
+}
+
 /// A server on a Unix-domain socket and its clients, each in a thread:
 /// `UnixListener` on a path and on an abstract name, `UnixStream::connect`,
 /// and the names each end sees.

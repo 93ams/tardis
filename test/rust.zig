@@ -271,6 +271,21 @@ test "rust: UnixListener and UnixStream::connect, on a path and on an abstract n
     try tardis.check(testing.allocator, unixListener, options);
 }
 
+extern fn rust_peek() c_int;
+
+fn peeks(env: *Env) !void {
+    _ = env;
+    try testing.expectEqual(@as(c_int, 0), rust_peek());
+}
+
+test "rust: TcpStream::peek and UdpSocket::peek_from leave what they see to be read" {
+    if (skip()) return error.SkipZigTest;
+    // The datagram is counted once: none lost.
+    var no_loss = options;
+    no_loss.faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0 };
+    try tardis.check(testing.allocator, peeks, no_loss);
+}
+
 extern fn rust_resolve() c_int;
 
 /// The simulated filesystem starts empty: the program's host names are
