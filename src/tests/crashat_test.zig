@@ -193,3 +193,66 @@ fn crashesAfterSetup(env: *Env) !void {
 test "crashAt: a crash armed in setup comes in every run (no warm snapshot holds it)" {
     try tardis.check(testing.allocator, crashesAfterSetup, .{ .iterations = 40, .setup = armsInSetup });
 }
+
+fn holdsMemoryAcrossTheCrash(env: *Env) !void {
+    // The body's own memory, on node 0's heap: the crash of node 0 must not
+    // take it back while the body holds it.
+    const buf = try env.allocator.alloc(u8, 64);
+    defer env.allocator.free(buf);
+    @memset(buf, 'Q');
+    env.crashAt(.{ .after_file_ops = 2 });
+    var group: Io.Group = .init;
+    try group.concurrent(env.io, workload, .{env});
+    try group.await(env.io);
+    try env.always("crashed", env.crashCount() == 1);
+    const again = try env.allocator.alloc(u8, 64);
+    defer env.allocator.free(again);
+    @memset(again, 'Z');
+    try env.always("a new block is not the one the body holds", again.ptr != buf.ptr);
+    try env.always("and the body's is as it left it", std.mem.allEqual(u8, buf, 'Q'));
+}
+
+test "crashAt: a crash of the body's node leaves the body's memory alone" {
+    try tardis.check(testing.allocator, holdsMemoryAcrossTheCrash, .{ .iterations = 10, .faults = .{ .short_io_ppm = 0 } });
+}
+
+/// A dropped task's memory, from a heap the body lives on.
+fn allocatesThenWrites(env: *Env) Io.Cancelable!void {
+    _ = env.allocator.alloc(u8, 32) catch return;
+    workload(env) catch {};
+}
+
+fn droppedTaskHoldsMemory(env: *Env) !void {
+    env.crashAt(.{ .after_file_ops = 1 });
+    var group: Io.Group = .init;
+    try group.concurrent(env.io, allocatesThenWrites, .{env});
+    try group.await(env.io);
+    try env.always("crashed", env.crashCount() == 1);
+}
+
+test "crashAt: what a dropped task held on the body's heap is not a leak" {
+    try tardis.check(testing.allocator, droppedTaskHoldsMemory, .{ .iterations = 5, .faults = .{ .short_io_ppm = 0 } });
+}
+
+var other_node_done = false;
+
+fn otherNodeWork(env: *Env) !void {
+    // A task of node 1: `env.dir` is that node's file system.
+    var f = try env.dir.createFile(env.io, "log", .{});
+    defer f.close(env.io);
+    var i: u32 = 0;
+    while (i < 5) : (i += 1) try f.writePositionalAll(env.io, "rec!", i * 4);
+    other_node_done = true;
+}
+
+fn crashesAnotherNode(env: *Env) !void {
+    other_node_done = false;
+    env.crashAt(.{ .after_file_ops = 2, .node = 1 });
+    try env.spawnOn(1, otherNodeWork, .{env});
+    while (!other_node_done and env.crashCount() == 0) try env.io.sleep(.fromMilliseconds(1), .awake);
+    try env.always("node 1 crashed in the middle of its work", env.crashCount() == 1 and !other_node_done);
+}
+
+test "crashAt: .node crashes another node, as a spawnOn task of it works" {
+    try tardis.check(testing.allocator, crashesAnotherNode, .{ .iterations = 5, .nodes = 2, .faults = .{ .short_io_ppm = 0 } });
+}

@@ -223,6 +223,9 @@ const Task = struct {
     node: NodeId,
     /// Spawned by `spawnOn` (or by such a task): exempt from task leak checks.
     daemon: bool,
+    /// The harness's own work (chaos's nemesis, and tasks it starts other
+    /// than by `spawnOn`): an armed crash does not count its operations.
+    harness: bool = false,
     /// `Schedule.pct`: the highest among the runnable tasks runs.
     prio: u32 = 0,
     /// `Schedule.pct`: when (`pct_clock`) the task last ran, or became
@@ -363,6 +366,9 @@ limits_hit: u32 = 0,
 /// The limits named on standard error so far by this simulator: once each,
 /// not once per run.
 limits_printed: u32,
+/// Every limit a run of this simulator reached, for the simulator that
+/// reports a campaign run on workers (`noteLimits`).
+limits_reached: u32,
 /// While allocations are tracked (`trackAllocations`): the nodes whose
 /// live allocations a leak check found, one bit each, for the report
 /// printed after the run.
@@ -527,6 +533,7 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     s.procs = @splat(.{});
     s.daemon_error = null;
     s.limits_printed = 0;
+    s.limits_reached = 0;
     s.daemons_spawned = 0;
     s.stats = .{};
     s.chaos_active = false;
@@ -872,6 +879,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     const t = &s.tasks[id];
     t.node = 0;
     t.daemon = false;
+    t.harness = false;
     t.block = .none;
     t.cancelable_block = false;
     t.deadline_ns = null;
@@ -1940,6 +1948,7 @@ fn spawn(s: *Sim, start: Start, context: []const u8, group: ?*Io.Group, result_l
     const t = &s.tasks[id];
     t.node = s.tasks[s.current].node;
     t.daemon = s.tasks[s.current].daemon;
+    t.harness = s.tasks[s.current].harness;
     const parent = &s.tasks[s.current];
     t.keys = parent.keys.child(parent.children);
     t.children = 0;
@@ -2181,7 +2190,15 @@ fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void
     sysfd.dropNode(node);
     systhread.dropNode(node);
     s.nodes[node].heap.checkQuarantine();
-    s.nodes[node].heap.reset();
+    // The body lives on through a crash of its own node (`crashAt`, or
+    // `crashNode` of it): its blocks share the heap with the dropped
+    // tasks', so nothing is wiped, or a block the body holds would be
+    // handed out again; the heap is not leak-checked for the rest of the run.
+    if (s.tasks[s.control].node == node) {
+        s.nodes[node].heap.crash_kept = true;
+    } else {
+        s.nodes[node].heap.reset();
+    }
     const freed = s.net.crashNode(node, s.now_ns, &s.decider, s.config.net);
     s.record(.net_fault, node, freed, 0, "node crash");
     s.netWakeAll();
@@ -2210,6 +2227,8 @@ pub fn spawnDaemon(s: *Sim, node: NodeId, start: *const fn (context: *const anyo
     const id = s.spawn(.{ .daemon = start }, context, null, 0) orelse return error.ConcurrencyUnavailable;
     s.tasks[id].node = node;
     s.tasks[id].daemon = true;
+    // Work of the node, even when the nemesis restarts it.
+    s.tasks[id].harness = false;
     s.daemons_spawned += 1;
     s.record(.node_spawn, node, id, 0, "");
 }
@@ -2457,7 +2476,8 @@ pub fn trackingAllocations(s: *const Sim) bool {
 /// counted. A node with a live daemon is skipped entirely, since its
 /// daemons own that node's handles, sockets and heap legitimately; every
 /// other node (and node 0's heap, which backs `env.allocator`) must be clean.
-/// A crashed node's heap is wiped, so a crash does not strand allocations.
+/// A crashed node's heap is wiped, so a crash does not strand allocations;
+/// one the body lived on through is kept, and not counted (`crash_kept`).
 pub fn leaks(s: *Sim, exclude: TaskId) LeakReport {
     var r: LeakReport = .{ .tasks = 0, .handles = 0, .allocations = 0 };
     var daemon_nodes: u128 = 0;
@@ -2474,7 +2494,7 @@ pub fn leaks(s: *Sim, exclude: TaskId) LeakReport {
         if (daemon_nodes & (@as(u128, 1) << @intCast(i)) != 0) continue;
         r.nodes |= @as(u128, 1) << @intCast(i);
         r.handles += node.vfs.openHandleCount() + s.pipes.openEndsOn(@intCast(i));
-        r.allocations += node.heap.live_count;
+        if (!node.heap.crash_kept) r.allocations += node.heap.live_count;
         r.sockets += s.net.openCountOn(@intCast(i));
     }
     return r;
@@ -2515,8 +2535,9 @@ pub fn crashArmed(s: *const Sim) bool {
 fn crashCountdown(s: *Sim) void {
     const c = &(s.crash_at orelse return);
     if (s.current == 0 or s.current == s.control) return;
-    // Nor a daemon's (chaos's nemesis, `spawnOn`): the work is what crashes.
-    if (s.tasks[s.current].daemon) return;
+    // Nor the harness's (chaos's nemesis): the work is what crashes, on
+    // the body's tasks or on `spawnOn`'s.
+    if (s.tasks[s.current].harness) return;
     if (s.tasks[s.current].node != c.node) return;
     if (c.left > 0) {
         c.left -= 1;
@@ -2656,6 +2677,7 @@ pub fn limitHit(s: *Sim, limit: Limit, node: NodeId) void {
     const bit = @as(u32, 1) << @backingInt(limit);
     if (s.limits_hit & bit != 0) return;
     s.limits_hit |= bit;
+    s.limits_reached |= bit;
     // In the trace, so a run and its repeat agree; not a step of its own
     // for exploration, which the failed operation already is.
     s.trace.record(s.now_ns, s.current, .note, node, @backingInt(limit), limit.value(s.config.limits), "limit reached");
@@ -2665,15 +2687,32 @@ pub fn limitHit(s: *Sim, limit: Limit, node: NodeId) void {
     }
 }
 
-fn printLimit(s: *const Sim, limit: Limit, node: NodeId) void {
+/// Limits a run on another simulator reached (a worker's, a forked
+/// child's, which do not print): named here, once each, as `limitHit`
+/// names this simulator's own.
+pub fn noteLimits(s: *Sim, mask: u32) void {
+    s.limits_reached |= mask;
+    if (!s.config.report) return;
+    for (std.enums.values(Limit)) |l| {
+        const bit = @as(u32, 1) << @backingInt(l);
+        if (mask & bit == 0 or s.limits_printed & bit != 0) continue;
+        s.limits_printed |= bit;
+        s.printLimit(l, null);
+    }
+}
+
+/// `node` null: reached on another simulator, whose node is not known.
+fn printLimit(s: *const Sim, limit: Limit, node: ?NodeId) void {
     const name, const what = limit.describe();
+    var buf: [32]u8 = undefined;
+    const where = if (node) |n| std.fmt.bufPrint(&buf, "on node {d}", .{n}) catch unreachable else "in a run on another thread or process";
     if (limit.fixed()) {
         // The table is the whole run's, over all its nodes; `node` is the
         // one that asked.
-        std.debug.print("tardis: system-call mode's table of {s} ({d}) is full (the run's, over all nodes; asked for on node {d}): {s}. It is a fixed limit of the simulation, not of the system it stands for, and not one a test can raise\n", .{ name, limit.value(s.config.limits), node, what });
+        std.debug.print("tardis: system-call mode's table of {s} ({d}) is full (the run's, over all nodes; asked for {s}): {s}. It is a fixed limit of the simulation, not of the system it stands for, and not one a test can raise\n", .{ name, limit.value(s.config.limits), where, what });
         return;
     }
-    std.debug.print("tardis: Options.limits.{s} ({d}) reached on node {d}: {s}. It is a limit of the simulation, not of the system it stands for: raise it if the code needs more\n", .{ name, limit.value(s.config.limits), node, what });
+    std.debug.print("tardis: Options.limits.{s} ({d}) reached {s}: {s}. It is a limit of the simulation, not of the system it stands for: raise it if the code needs more\n", .{ name, limit.value(s.config.limits), where, what });
 }
 
 /// For the report of a failed run: the limits it reached, if any.

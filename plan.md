@@ -802,6 +802,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 149: sendmmsg, recvmmsg and MSG_WAITALL in system-call mode.** `sendmmsg` and `recvmmsg` are `sendmsg` and `recvmsg` message by message, as Linux has them (`sysemu.messages`); `MSG_WAITALL` on TCP streams, pairs and Unix-domain sockets waits for the whole buffer under one `SO_RCVTIMEO`, and an error met after some bytes is the next read's.
 
+**Revision 150: a review of revisions 131 to 148 together.** A crash of the body's node keeps its heap; `crashAt` of another node counts `spawnOn` tasks; limits workers reached are named; the loop form's `finish` fails on a write after free; the leak report's run is no longer one of the shrink's for an interrupt.
+
 **Revision 151: select as a sleep, and sysinfo, in system-call mode.** `select` and `pselect6` with no descriptor in any set are a virtual-time sleep as Linux has them (a descriptor in a set is still a stray: simulated descriptors are above `FD_SETSIZE`); `sysinfo` gives the node's uptime and a fixed 8 GiB machine.
 
 

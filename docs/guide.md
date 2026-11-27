@@ -502,9 +502,13 @@ operation that still fails. Wait for the work with a `std.Io.Group`: its
 `await` returns once its tasks are dropped. Not with an `io.async`
 future: one the crash dropped is never filled in, so a body already
 waiting in its `await` deadlocks, and one that awaits it afterwards
-panics in a safe build. The body's operations are not counted, nor a
-daemon's (chaos's nemesis among them), though the crash drops the
-node's daemons too. In system-call mode the code's own file system calls
+panics in a safe build. The body's operations are not counted, nor
+chaos's nemesis's; a `spawnOn` task's are, which is how a crash of
+another node (`.node = n`) comes, and the crash drops the node's
+daemons too. A crash of the body's own node keeps that node's heap,
+`env.allocator`: the body's memory is in it, so the dropped tasks'
+blocks stay allocated (and count toward `heap_bytes_max`), and that
+heap is not leak-checked for the rest of the run. In system-call mode the code's own file system calls
 count, and the crash can come inside one. If the work makes fewer
 operations than were drawn nothing crashes (`env.crashArmed()` is then
 still true); an armed crash stays armed across `crashAndReboot`. The

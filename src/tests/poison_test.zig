@@ -76,3 +76,18 @@ test "a write after the free is found when the block is given back for reuse" {
     if (tardis.security_by_default) return error.SkipZigTest;
     try testing.expectError(error.WriteAfterFree, tardis.check(testing.allocator, writesAfterFreeThenFreesMore, .{ .iterations = 2, .report = false }));
 }
+
+test "loop form: a write after the free found when the loop is left fails finish" {
+    // A security layer fills freed blocks itself, and this is not done.
+    if (tardis.security_by_default) return error.SkipZigTest;
+    var s = try tardis.sim(testing.allocator, .{ .iterations = 4, .report = false });
+    defer s.deinit();
+    while (s.step()) |env| {
+        const block = try env.allocator.alloc(u8, 64);
+        env.allocator.free(block);
+        @as(*volatile u8, &block[10]).* = 1;
+        // Left before `step` checks the run: `finish` does.
+        break;
+    }
+    try testing.expectError(error.WriteAfterFree, s.finish());
+}

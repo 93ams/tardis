@@ -35,6 +35,18 @@ Tested on Linux (WSL2, static musl, Debug): all 41 test binaries pass; Rust 18 o
 
 **Limits.** A `select` that waits on descriptors is still a stray: a program that uses one for that needs `poll`. `sysinfo`'s machine is fixed; no test can choose its memory.
 
+## Revision 150 (core: a review of revisions 131 to 148 together)
+
+A fresh reviewer read revisions 131 to 148 as a whole, for faults between features each review had seen alone. Found, confirmed with tests, and fixed:
+
+- **`env.crashAt` of node 0 took back the body's memory.** The crash wiped the node's heap, and node 0's is `env.allocator`, which the body holds memory in while it waits for the work: its next allocation got a block it still held, a leak before the crash went unreported, a free of an older block failed an assertion, and a write to a block handed out twice was reported as a write after free. A crash of the body's own node (`crashAt`, or `crashNode` of it) now keeps the heap: the dropped tasks' blocks stay allocated (and count toward `heap_bytes_max`), and that heap is not leak-checked for the rest of the run (`SutAllocator.crash_kept`).
+- **`crashAt(.{ .node = n })` never came for a node other than 0.** Daemons' operations were not counted, and a task gets onto another node only by `spawnOn`, as a daemon. Now only chaos's nemesis is left out (`Task.harness`); a `spawnOn` task's operations count, and the work the nemesis restarts by `spawnOn` counts too.
+- **With `workers` above 1 (or a fork server, or guided exploration on several threads), a limit a passing campaign reached was never named:** the workers do not print. Each simulator now keeps every limit its runs reached (`Sim.limits_reached`), the campaign hands the workers' (and a forked child's, in its message) to the simulator that reports, and that one names each once (`Sim.noteLimits`).
+- **The loop form let a write after free found at the end of the last iteration pass** when the loop was left with `break`: `finish` now fails with it, as `step` does.
+- **An interrupt in the run a leak report makes said it came while shrinking:** the shrink's interrupt line is now taken down first.
+
+Checked and found right: the bits of `Sim.Limit` in a `u32`; per-run state reset in every path (cold, warm, loop form, shrink, determinism and leak re-runs); task-local copies across a crash from a task; the leak report's re-run tracing alike; the interrupt handler's buffers; `TARDIS_ONLY` before anything else; `limitHit` from a daemon or the control task. Tests: in `crashat_test.zig`, the body's memory across a crash of its node, a dropped task's memory not a leak, and `.node = 1` crashing a `spawnOn` task; in `poison_test.zig`, the loop form's `finish`.
+
 ## Revision 149 (core: sendmmsg, recvmmsg and MSG_WAITALL in system-call mode)
 
 `sendmmsg` and `recvmmsg` were strays, and so was `MSG_WAITALL`, a flag C programs pass to `recv` to read a whole record in one call. glibc's resolver sends its two questions with `sendmmsg`, and UDP servers batch with `recvmmsg`.

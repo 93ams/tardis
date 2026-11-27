@@ -102,6 +102,10 @@ pub const SutAllocator = struct {
     /// An allocation the table could not hold: the report says so.
     track_lost: u64 = 0,
     track_order: u64 = 0,
+    /// A crash of this node dropped tasks while the body lived on: their
+    /// blocks stay with the body's, which they cannot be told from, and
+    /// the heap is not leak-checked until the next `reset`.
+    crash_kept: bool = false,
 
     pub fn init(backing: Allocator, decider: *decide.Decider, budget_bytes: u64) error{OutOfMemory}!SutAllocator {
         return .{
@@ -159,6 +163,7 @@ pub const SutAllocator = struct {
         s.live_count = 0;
         s.quarantine_len = 0;
         s.quarantine_next = 0;
+        s.crash_kept = false;
         if (s.sec) |a| a.provider.heap_reset(a.ctx, s.sec_node);
     }
 

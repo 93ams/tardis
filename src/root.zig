@@ -752,7 +752,8 @@ pub const Env = struct {
     /// Arms a crash of `at.node` at a file operation (open, read, write,
     /// sync, or a metadata change, through `env.io`, or a file system call
     /// in system-call mode) of a task of that node other than the body and
-    /// the daemons: the crash comes as that operation begins, in the task
+    /// chaos's nemesis (a `spawnOn` task counts: it is how work gets onto
+    /// another node): the crash comes as that operation begins, in the task
     /// making it, which never returns from it. Every task of the node is
     /// dropped as in `crashNode`, daemons too, the body excepted, and the
     /// node reboots; `crashCount` counts it. Run the workload on a task,
@@ -762,7 +763,10 @@ pub const Env = struct {
     /// for ever (`error.Deadlock`), and one that awaits it afterwards
     /// panics in a safe build. If too few operations come, nothing crashes
     /// (`crashArmed` says so); the armed crash stays armed across a
-    /// `crashAndReboot`, and a second call replaces it.
+    /// `crashAndReboot`, and a second call replaces it. A crash of the
+    /// body's node keeps its heap (`env.allocator`): the body's memory is
+    /// in it, among the dropped tasks', which stay allocated and are not
+    /// leak-checked for the rest of the run.
     pub fn crashAt(env: *Env, at: CrashAt) void {
         env.sim.armCrash(at.node, at.after_file_ops, at.within, at.mode);
     }
@@ -1133,6 +1137,8 @@ pub const Nemesis = struct {
 
 fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
     const s = env.sim;
+    // Not the work: an armed crash (`Env.crashAt`) does not count its steps.
+    s.tasks[s.current].harness = true;
     const nodes: u64 = s.nodes.len;
     while (true) {
         const d = s.decider.range(.fault, n.interval_min_ns, @max(n.interval_min_ns, n.interval_max_ns));
@@ -1656,6 +1662,9 @@ fn shrinkAndReport(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!vo
     _ = runCandidate(s, body, seed, persona, .{ .keep = sh.keep(), .forced = sh.forcedResult(), .recorder = &rec }, target, finding, options.leak_check);
     reportShrunk(s, &sh, persona, seed, &report, print);
     report.timed_out = budget.cut;
+    // Shrinking is over: an interrupt in the leak report's run is not one
+    // of it.
+    budget.end();
     if (leaked) {
         s.config.report = print;
         reportLeakedAllocations(s, body, seed, persona, sh.keep(), sh.forcedResult());
@@ -2665,7 +2674,7 @@ fn ParallelWorker(comptime body: fn (*Env) anyerror!void) type {
         /// stopping once it passes the lowest failure any worker has seen.
         /// Every iteration below that failure is still run by someone, so
         /// the lowest failing iteration is the same whatever the timing.
-        fn run(gpa: Allocator, options: Options, w: u32, shared: *ParallelShared, out: []oracle.Entry, out_len: *usize, found: *FoundRuns, runs: *[2]u32) void {
+        fn run(gpa: Allocator, options: Options, w: u32, shared: *ParallelShared, out: []oracle.Entry, out_len: *usize, found: *FoundRuns, runs: *[3]u32) void {
             var config = simConfig(options);
             config.report = false;
             const ws = Sim.create(gpa, config) catch {
@@ -2700,7 +2709,7 @@ fn ParallelWorker(comptime body: fn (*Env) anyerror!void) type {
             const n = ws.catalog.len;
             @memcpy(out[0..n], ws.catalog.entries[0..n]);
             out_len.* = n;
-            runs.* = .{ ws.runs_several, ws.runs_interleaved };
+            runs.* = .{ ws.runs_several, ws.runs_interleaved, ws.limits_reached };
         }
     };
 }
@@ -2719,9 +2728,9 @@ fn runParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, 
     const founds = try gpa.alloc(FoundRuns, workers);
     defer gpa.free(founds);
     @memset(founds, .{});
-    const runs = try gpa.alloc([2]u32, workers);
+    const runs = try gpa.alloc([3]u32, workers);
     defer gpa.free(runs);
-    @memset(runs, .{ 0, 0 });
+    @memset(runs, .{ 0, 0, 0 });
     const threads = try gpa.alloc(std.Thread, workers);
     defer gpa.free(threads);
     var spawned: usize = 0;
@@ -2741,6 +2750,7 @@ fn runParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, 
         for (entries) |e| s.catalog.merge(e);
         s.runs_several += runs[w][0];
         s.runs_interleaved += runs[w][1];
+        s.noteLimits(runs[w][2]);
     }
     if (options.keep_going) |log| {
         var all: FoundRuns = .{};
@@ -2968,6 +2978,7 @@ fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!
         for (ws.catalog.entries[0..ws.catalog.len]) |e| s.catalog.merge(e);
         s.runs_several += ws.runs_several;
         s.runs_interleaved += ws.runs_interleaved;
+        s.noteLimits(ws.limits_reached);
     }
     g.report(options, null);
 }
@@ -2993,6 +3004,8 @@ const ForkMessage = extern struct {
     trace_hash: u64,
     /// Bytes from the security layer (`fork_export`), after the catalog.
     sec_len: u32 = 0,
+    /// The limits the run reached (`Sim.noteLimits`).
+    limits_hit: u32 = 0,
 };
 
 const WireEntry = extern struct {
@@ -3126,6 +3139,7 @@ fn ForkServer(comptime body: fn (*Env) anyerror!void) type {
                         .catalog_len = @intCast(s.catalog.len),
                         .trace_hash = decide.mix(s.trace.hash, outcome_word),
                         .sec_len = @intCast(sec_len),
+                        .limits_hit = s.limits_hit,
                     };
                     forkserver.writeAll(fd, std.mem.asBytes(&msg));
                     for (s.catalog.entries[0..s.catalog.len]) |e| {
@@ -3144,6 +3158,7 @@ fn ForkServer(comptime body: fn (*Env) anyerror!void) type {
                         return null;
                     }
                     const msg = std.mem.bytesToValue(ForkMessage, c.buf[0..@sizeOf(ForkMessage)]);
+                    s.noteLimits(msg.limits_hit);
                     // Assertion names are string literals: same address in
                     // the child and here.
                     var off: usize = @sizeOf(ForkMessage);
@@ -3768,6 +3783,10 @@ pub const Simulation = struct {
     pub fn finish(self: *Simulation) !void {
         if (self.in_progress) {
             self.s.endRunChecks();
+            // A write after free found at the iteration's end fails it, as
+            // in `step`.
+            const freed_written = self.s.daemon_error != null and self.s.daemon_error.? == error.WriteAfterFree;
+            if (freed_written and self.target == null) self.target = error.WriteAfterFree;
             self.s.endRun();
             self.s.overlay = null;
             self.s.recorder = null;
