@@ -405,7 +405,24 @@ reset).
 **Bounds.** `Options.limits` is a `tardis.Limits`: `tasks_max` (64),
 `fiber_stack_bytes` (256 KiB), `heap_bytes_max` (64 MiB for
 `env.allocator`), `fuzz_slice_len_max` (1024), `trace_ring_len` (64) and
-the filesystem and network table sizes.
+the filesystem and network table sizes: `vfs.pages_max` (2,048 pages of
+4 KiB, the disk), `vfs.file_pages_max` (256 pages, 1 MiB, the largest
+file), `vfs.inodes_max` (256), `vfs.dentries_max` (1,024),
+`vfs.handles_max` (128 open files), and `net.sockets_max` (64).
+
+An operation that fails on one of these fails as the real system would
+when it runs out (`FileTooBig`, `NoSpaceLeft`, `ProcessFdQuotaExceeded`,
+`SystemResources`, `OutOfMemory`, `ConcurrencyUnavailable`), and so its
+failure could pass for the code's own. So a run that reaches a limit gets
+a note in its trace, the first time a check reaches it a line names it,
+and the report of a failed run names every limit that run reached:
+
+```
+tardis: Options.limits.vfs.file_pages_max (256) reached on node 0: a file cannot grow past this many 4 KiB pages: a write or a truncate failed with FileTooBig. It is a limit of the simulation, not of the system it stands for: raise it if the code needs more
+```
+
+An injected fault (`faults.oom_ppm`, `faults.io_error_ppm`) is not a
+limit and is not named so.
 
 ## 5. Crashes and durability
 

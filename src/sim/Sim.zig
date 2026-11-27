@@ -358,6 +358,11 @@ daemon_error: ?anyerror,
 /// A crash armed by `Env.crashAt`: the node, the file operations still to
 /// go before it, and how it crashes.
 crash_at: ?CrashArm = null,
+/// The limits reached in this run, one bit per `Limit` (`limitHit`).
+limits_hit: u32 = 0,
+/// The limits named on standard error so far by this simulator: once each,
+/// not once per run.
+limits_printed: u32,
 /// While allocations are tracked (`trackAllocations`): the nodes whose
 /// live allocations a leak check found, one bit each, for the report
 /// printed after the run.
@@ -497,6 +502,7 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
         heap.poison = config.poison_freed;
         heap.node = @intCast(i);
         heap.freed_written = .{ .ctx = s, .f = freedWrittenThunk };
+        heap.budget_hit = .{ .ctx = s, .f = heapLimitThunk };
         n.* = .{
             .vfs = try .init(gpa, limits.vfs, .linux_ext4),
             .drift_ppm = 0,
@@ -506,9 +512,11 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
         };
         nodes_ready += 1;
     }
+    for (s.nodes) |*n| n.vfs.limit_hook = .{ .ctx = s, .f = vfsLimitThunk };
     s.vfs = &s.nodes[0].vfs;
     s.net = try .init(gpa, limits.net, config.nodes);
     errdefer s.net.deinit();
+    s.net.limit_hook = .{ .ctx = s, .f = netLimitThunk };
     s.hosts = try gpa.alloc(Host, limits.hosts_max);
     errdefer gpa.free(s.hosts);
     s.hosts_len = 0;
@@ -518,6 +526,7 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     s.programs_len = 0;
     s.procs = @splat(.{});
     s.daemon_error = null;
+    s.limits_printed = 0;
     s.daemons_spawned = 0;
     s.stats = .{};
     s.chaos_active = false;
@@ -660,6 +669,7 @@ fn fromUserdata(userdata: ?*anyopaque) *Sim {
 pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     tls_sim = s;
     s.crash_at = null;
+    s.limits_hit = 0;
     // The variables of the thread that runs it.
     s.task_copies.beginRun();
     s.seed = seed;
@@ -1111,8 +1121,8 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     if (s.tasks[me].children != 0 or s.tasks[me].stores_len != 0 or s.daemons_spawned != 0) return false;
     if (s.daemon_error != null or s.deadlocked or s.chaos_active or s.heal_at_ns != 0) return false;
     if (s.boot_count != 1 or s.crash_count != 0) return false;
-    // Nor is a crash setup armed (`Env.crashAt`).
-    if (s.crash_at != null) return false;
+    // Nor is a crash setup armed (`Env.crashAt`), nor a limit it reached.
+    if (s.crash_at != null or s.limits_hit != 0) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
     // Programs registered by setup, processes and pipes are not in a snapshot.
     if (s.programs_len != 0 or !s.pipes.pristine()) return false;
@@ -1922,7 +1932,10 @@ fn fitsBuffer(len: usize, alignment: std.mem.Alignment) bool {
 const Trampoline = fiber.Trampoline(&fiberMain);
 
 fn spawn(s: *Sim, start: Start, context: []const u8, group: ?*Io.Group, result_len: usize) ?TaskId {
-    const id = s.allocTask() orelse return null;
+    const id = s.allocTask() orelse {
+        s.limitHit(.tasks_max, s.tasks[s.current].node);
+        return null;
+    };
     s.resetTask(id);
     const t = &s.tasks[id];
     t.node = s.tasks[s.current].node;
@@ -2537,6 +2550,102 @@ fn crashFromTask(s: *Sim, node: NodeId, mode: CrashMode) noreturn {
     s.freeTask(id);
     s.reschedule();
     unreachable; // a dropped task is never resumed
+}
+
+/// A limit of `Options.limits` that an operation can fail on.
+pub const Limit = enum(u5) {
+    tasks_max,
+    heap_bytes_max,
+    vfs_pages_max,
+    vfs_file_pages_max,
+    vfs_inodes_max,
+    vfs_dentries_max,
+    vfs_handles_max,
+    net_sockets_max,
+
+    /// Its place in `Options.limits`, and what failing on it looks like.
+    fn describe(l: Limit) struct { []const u8, []const u8 } {
+        return switch (l) {
+            .tasks_max => .{ "tasks_max", "no task could be started (`io.concurrent`, a group's `concurrent` and `Env.spawnOn` fail with ConcurrencyUnavailable, starting a process with SystemResources; `io.async` runs the function in its caller)" },
+            .heap_bytes_max => .{ "heap_bytes_max", "an allocation through `env.allocator` failed with OutOfMemory" },
+            .vfs_pages_max => .{ "vfs.pages_max", "the disk is full: a write failed with NoSpaceLeft" },
+            .vfs_file_pages_max => .{ "vfs.file_pages_max", "a file cannot grow past this many 4 KiB pages: a write or a truncate failed with FileTooBig" },
+            .vfs_inodes_max => .{ "vfs.inodes_max", "no file could be made: it failed with NoSpaceLeft" },
+            .vfs_dentries_max => .{ "vfs.dentries_max", "no name could be added to a directory: it failed with NoSpaceLeft" },
+            .vfs_handles_max => .{ "vfs.handles_max", "no file could be opened: it failed with ProcessFdQuotaExceeded" },
+            .net_sockets_max => .{ "net.sockets_max", "no socket could be made (the limit is the whole network's, not a node's): it failed with SystemResources" },
+        };
+    }
+
+    fn value(l: Limit, limits: Limits) u64 {
+        return switch (l) {
+            .tasks_max => limits.tasks_max,
+            .heap_bytes_max => limits.heap_bytes_max,
+            .vfs_pages_max => limits.vfs.pages_max,
+            .vfs_file_pages_max => limits.vfs.file_pages_max,
+            .vfs_inodes_max => limits.vfs.inodes_max,
+            .vfs_dentries_max => limits.vfs.dentries_max,
+            .vfs_handles_max => limits.vfs.handles_max,
+            .net_sockets_max => limits.net.sockets_max,
+        };
+    }
+};
+
+/// An operation failed because a limit of the simulation was reached, not
+/// because of anything the run drew, so that a failure it causes does not
+/// look like the code's own: the trace notes it once per run, standard
+/// error names it the first time this simulator reaches it, and the report
+/// of a failed run names every limit the run reached (`printLimitsHit`).
+pub fn limitHit(s: *Sim, limit: Limit, node: NodeId) void {
+    const bit = @as(u32, 1) << @backingInt(limit);
+    if (s.limits_hit & bit != 0) return;
+    s.limits_hit |= bit;
+    // In the trace, so a run and its repeat agree; not a step of its own
+    // for exploration, which the failed operation already is.
+    s.trace.record(s.now_ns, s.current, .note, node, @backingInt(limit), limit.value(s.config.limits), "limit reached");
+    if (s.config.report and s.limits_printed & bit == 0) {
+        s.limits_printed |= bit;
+        s.printLimit(limit, node);
+    }
+}
+
+fn printLimit(s: *const Sim, limit: Limit, node: NodeId) void {
+    const name, const what = limit.describe();
+    std.debug.print("tardis: Options.limits.{s} ({d}) reached on node {d}: {s}. It is a limit of the simulation, not of the system it stands for: raise it if the code needs more\n", .{ name, limit.value(s.config.limits), node, what });
+}
+
+/// For the report of a failed run: the limits it reached, if any.
+pub fn printLimitsHit(s: *const Sim) void {
+    if (s.limits_hit == 0) return;
+    for (std.enums.values(Limit)) |l| {
+        if (s.limits_hit & (@as(u32, 1) << @backingInt(l)) == 0) continue;
+        const name, _ = l.describe();
+        std.debug.print("tardis: this run reached Options.limits.{s} ({d}), a limit of the simulation\n", .{ name, l.value(s.config.limits) });
+    }
+}
+
+fn vfsLimitThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.LimitKind) void {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    const node: NodeId = for (s.nodes, 0..) |*n, i| {
+        if (&n.vfs == v) break @intCast(i);
+    } else 0;
+    s.limitHit(switch (kind) {
+        .pages_max => .vfs_pages_max,
+        .file_pages_max => .vfs_file_pages_max,
+        .inodes_max => .vfs_inodes_max,
+        .dentries_max => .vfs_dentries_max,
+        .handles_max => .vfs_handles_max,
+    }, node);
+}
+
+fn netLimitThunk(ctx: *anyopaque, node: NodeId) void {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    s.limitHit(.net_sockets_max, node);
+}
+
+fn heapLimitThunk(ctx: *anyopaque, node: u8) void {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    s.limitHit(.heap_bytes_max, node);
 }
 
 fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {

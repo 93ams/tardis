@@ -243,9 +243,20 @@ pub const CrashReport = struct {
 /// Special handle value for the root directory; valid across crashes.
 pub const root_handle_value: u32 = 0x3FFF_FFFF;
 
+/// Which of `Limits` an operation failed on.
+pub const LimitKind = enum { pages_max, file_pages_max, inodes_max, dentries_max, handles_max };
+
+/// Told when an operation fails because a limit is reached, not because
+/// of anything the model of the file system decides (`Sim.limitHit`).
+pub const LimitHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, v: *const Vfs, kind: LimitKind) void,
+};
+
 pub const Vfs = struct {
     gpa: Allocator,
     limits: Limits,
+    limit_hook: ?LimitHook,
     persona: Persona,
     now_ns: u64,
     epoch: u16,
@@ -302,6 +313,7 @@ pub const Vfs = struct {
         var v: Vfs = undefined;
         v.gpa = gpa;
         v.limits = limits;
+        v.limit_hook = null;
         v.persona = persona;
         v.now_ns = 0;
         v.epoch = 0;
@@ -405,8 +417,16 @@ pub const Vfs = struct {
     // ------------------------------------------------------------------
     // Pages
 
+    /// A limit is reached: whoever set the hook hears of it.
+    fn hit(v: *const Vfs, kind: LimitKind) void {
+        if (v.limit_hook) |h| h.f(h.ctx, v, kind);
+    }
+
     fn pageAlloc(v: *Vfs) Error!u32 {
-        if (v.free_pages_len == 0) return error.NoSpaceLeft;
+        if (v.free_pages_len == 0) {
+            v.hit(.pages_max);
+            return error.NoSpaceLeft;
+        }
         v.free_pages_len -= 1;
         const p = v.free_pages[v.free_pages_len];
         assert(v.page_refs[p] == 0);
@@ -719,6 +739,7 @@ pub const Vfs = struct {
             };
             return @intCast(idx);
         }
+        v.hit(.inodes_max);
         return error.NoSpaceLeft;
     }
 
@@ -1123,7 +1144,10 @@ pub const Vfs = struct {
         for (v.cur_dentries[0..v.cur_hwm], 0..) |*d, idx| {
             if (!d.used) return idx;
         }
-        if (v.cur_hwm == v.cur_dentries.len) return error.NoSpaceLeft;
+        if (v.cur_hwm == v.cur_dentries.len) {
+            v.hit(.dentries_max);
+            return error.NoSpaceLeft;
+        }
         v.cur_hwm += 1;
         return v.cur_hwm - 1;
     }
@@ -1169,7 +1193,10 @@ pub const Vfs = struct {
         if (target.len > path_bytes_max) return error.NameTooLong;
         const pn = try v.resolveParent(dir, path);
         if (v.findCur(pn.parent, pn.name) != null) return error.PathAlreadyExists;
-        if (v.free_pages_len == 0) return error.NoSpaceLeft;
+        if (v.free_pages_len == 0) {
+            v.hit(.pages_max);
+            return error.NoSpaceLeft;
+        }
         const ino = try v.link(pn.parent, pn.name, .symlink);
         const n = v.write(ino, 0, target) catch unreachable; // one page is free
         assert(n == target.len);
@@ -1333,7 +1360,10 @@ pub const Vfs = struct {
 
     pub fn write(v: *Vfs, ino: InodeId, offset: u64, data: []const u8) Error!usize {
         const cap: u64 = @as(u64, v.limits.file_pages_max) * page_bytes;
-        if (offset >= cap and data.len > 0) return error.FileTooBig;
+        if (offset >= cap and data.len > 0) {
+            v.hit(.file_pages_max);
+            return error.FileTooBig;
+        }
         const n: usize = @intCast(@min(data.len, cap - offset));
         var done: usize = 0;
         while (done < n) {
@@ -1360,7 +1390,10 @@ pub const Vfs = struct {
 
     pub fn setLength(v: *Vfs, ino: InodeId, len_bytes: u64) Error!void {
         const cap: u64 = @as(u64, v.limits.file_pages_max) * page_bytes;
-        if (len_bytes > cap) return error.FileTooBig;
+        if (len_bytes > cap) {
+            v.hit(.file_pages_max);
+            return error.FileTooBig;
+        }
         const i = &v.inodes[ino];
         if (len_bytes < i.cur_len_bytes) {
             // Keep the invariant: bytes at or beyond len in cur pages are zero.
@@ -1485,6 +1518,7 @@ pub const Vfs = struct {
             v.inodes[ino].open_count += 1;
             return v.encodeHandle(@intCast(idx));
         }
+        v.hit(.handles_max);
         return error.ProcessFdQuotaExceeded;
     }
 

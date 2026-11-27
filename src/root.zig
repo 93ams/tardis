@@ -1511,6 +1511,7 @@ fn reportFailure(s: *Sim, err: anyerror, iteration: u32, iterations: u32, seed: 
     , .{ iteration + 1, iterations, @tagName(persona), seed, @errorName(err) });
     s.trace.dump(16);
     writeFailureTrace(s, persona, seed, false, true);
+    s.printLimitsHit();
     s.printRefused();
     if (syscalls.dropped_in_call_seed) |earlier| if (earlier != seed) std.debug.print(
         "tardis: an earlier run (seed=0x{x}) dropped a task inside a system call, and a C library's state outlives a run: if this failure does not come back on replay, that run's leftovers are the likely cause\n",
@@ -3908,4 +3909,5 @@ test {
     _ = @import("tests/tasklocal_test.zig");
     _ = @import("tests/crashat_test.zig");
     _ = @import("tests/reseed_test.zig");
+    _ = @import("tests/limits_test.zig");
 }

@@ -151,9 +151,17 @@ pub const SendCheck = union(enum) {
     would_block,
 };
 
+/// Told when a socket cannot be made because `Limits.sockets_max` sockets
+/// are open (`Sim.limitHit`).
+pub const LimitHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, node: NodeId) void,
+};
+
 pub const Net = struct {
     gpa: Allocator,
     limits: Limits,
+    limit_hook: ?LimitHook = null,
     sockets: []Socket,
     /// Every socket's receive buffer, `limits.rx_buffer_bytes` each. Empty
     /// until a run first opens a socket: a test without a network does not
@@ -321,6 +329,7 @@ pub const Net = struct {
             net.used = @max(net.used, @as(u16, @intCast(i + 1)));
             return @intCast(i);
         }
+        if (net.limit_hook) |h| h.f(h.ctx, node);
         return null;
     }
 

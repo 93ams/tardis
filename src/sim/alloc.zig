@@ -33,6 +33,11 @@ pub const quarantine_slots = 4096;
 /// pointer it is not canonical on x86_64 and faults on aarch64.
 pub const freed_fill: u8 = 0xAA;
 
+pub const BudgetHit = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, node: u8) void,
+};
+
 /// Told of a freed block found changed: its length, and the first changed
 /// byte's offset and value.
 pub const FreedWritten = struct {
@@ -87,6 +92,9 @@ pub const SutAllocator = struct {
     /// This heap's node, for the report of a write after free.
     node: u8 = 0,
     freed_written: ?FreedWritten = null,
+    /// Told when an allocation fails because it would pass the budget
+    /// (`Limits.heap_bytes_max`), not because one was injected.
+    budget_hit: ?BudgetHit = null,
     /// The live allocations and their stacks (`track`): on for the run a
     /// leak report makes again, off otherwise.
     live: std.AutoHashMapUnmanaged(usize, Live) = .empty,
@@ -236,7 +244,10 @@ pub const SutAllocator = struct {
     };
 
     fn shouldFail(s: *SutAllocator, len: usize) bool {
-        if (s.live_bytes + len > s.budget_bytes) return true;
+        if (s.live_bytes + len > s.budget_bytes) {
+            if (s.budget_hit) |h| h.f(h.ctx, s.node);
+            return true;
+        }
         if (s.oom_ppm != 0 and s.decider.chance(.alloc, s.oom_ppm)) {
             s.oom_count += 1;
             return true;
