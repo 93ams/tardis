@@ -5,6 +5,14 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 146 (core: a process-wide std.Io.Threaded's randomness drawn from the run's seed)
+
+The eighth request of the SQL engine's second list: code that keeps one blocking `Io` for the whole process (the engine's SQLite-file layer) carried that `std.Io.Threaded`'s random generator from one run to the next, so a run and its repeat drew different names (a super-journal's name differed, and the repeat check failed). Now `env.reseedThreaded(&threaded)`, called at the start of the body, draws the generator from the run's seed (`Csprng.seed_len` bytes from `env.io.random`, set under the `Threaded`'s own lock), and the guide's list of what is not simulated says why such an `Io` breaks a run and what to do. It covers the generator a thread that is not a pool thread of any `std.Io.Threaded` uses, which the thread running a check usually is; the threads of the `Threaded`'s own pool keep theirs, `randomSecure` still asks the system, and with `Options.workers` above 1 the workers share the one generator, so runs repeat only on one worker. Test in `reseed_test.zig`: a body that names a temporary file from a process-wide `Threaded`'s bytes fails the determinism check without the reseed (`NonDeterministic`, or `StraySyscall` under the trap, where the generator's first seeding from the system is a stray call) and passes with it.
+
+**Review.** A fresh reviewer found the draw consistent with replay and shrinking (it is the `.random` stream's, as any `random` call), and the field present in single-threaded builds. It found, and these were fixed: the doc named the wrong condition (std's `random` asks whether the thread is a pool thread of any `Threaded`, not of this one, so a check started from another `Threaded`'s `concurrent` is not covered); and with several workers the write raced with the others' reads (it now takes the `Threaded`'s lock, and the doc says the generator is shared). Not changed: a check on a pool thread is not covered, since that thread's generator is std's own.
+
+**Tested on** Windows (Debug, ReleaseSafe, ReleaseFast, ReleaseSmall and `-Dsec`, 84 of 84 steps each; ReleaseSmall on a second try after a transient failure; revision 144 landed during the run, and Debug was run again on top of it) and Linux x86_64 under WSL2 (40 test binaries, the library suite 367 passed and 3 skipped, plain and with the stray-call trap on).
+
 ## Revision 145 (core: named Unix-domain sockets)
 
 In system-call mode `socket(AF_UNIX, ...)` failed with `EAFNOSUPPORT` (revision 116), so a server and its clients that talk over a socket path could not run: Rust's `UnixListener` and `UnixStream`, local connections in the style of PostgreSQL and Redis, and many test harnesses.

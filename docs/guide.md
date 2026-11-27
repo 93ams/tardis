@@ -852,6 +852,20 @@ simulation.
   reasons and what to do instead.
 - **I/O that does not go through `std.Io`**, in the default mode: a
   direct system call, a C library doing its own I/O.
+- **A `std.Io` the code keeps for the whole process.** A real
+  `std.Io.Threaded` held in a global (one blocking `Io` for a library's
+  files, say) is outside the simulation, and so is what it keeps from one
+  run to the next. Its random generator is seeded from the system once
+  and goes on, so a run and its repeat draw different bytes from it, and
+  `check` fails with `error.NonDeterministic` or a replay does not come
+  back. `env.reseedThreaded(&threaded)` at the start of the body draws its
+  generator from the run's seed instead. It covers the generator a thread
+  that is not a pool thread of any `std.Io.Threaded` uses, as the thread
+  running a check usually is; the threads of `threaded`'s own pool keep
+  theirs, and `randomSecure` still asks the system. With
+  `Options.workers` above 1 the workers share the one generator, so it
+  makes runs repeat only on one worker. Better still, pass the code
+  `env.io` in tests.
 - **Shared memory between tasks.** Tasks switch only at `std.Io` calls,
   so plain memory shared between them never changes under a task that
   makes no call. `tardis.atomic.Value(T)` is a drop-in for

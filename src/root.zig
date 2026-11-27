@@ -772,6 +772,33 @@ pub const Env = struct {
         return env.sim.crashArmed();
     }
 
+    /// Gives a `std.Io.Threaded` the code keeps for the whole process a
+    /// random generator drawn from this run's seed. Such an `Io` (one
+    /// blocking `Io` for a library's files, say) is outside the
+    /// simulation, and its generator, seeded from the system once, goes on
+    /// from one run to the next: a run and its repeat draw different bytes
+    /// from it (temporary names, ids), and `check` fails with
+    /// `error.NonDeterministic`, or a replay does not come back. Call it at
+    /// the start of the body.
+    ///
+    /// It reseeds the generator `threaded.io().random` uses on a thread
+    /// that is not a pool thread of any `std.Io.Threaded`, which the
+    /// thread running a check usually is not (it is when the check itself
+    /// was started from such an `Io`'s `async` or `concurrent`: then it
+    /// does nothing). The threads of `threaded`'s own pool keep theirs,
+    /// and `randomSecure` still asks the system. With `Options.workers`
+    /// above 1 the workers share the one generator, and their runs take
+    /// from it in an order no seed decides: it makes runs repeat only on
+    /// one worker. docs/guide.md §12.
+    pub fn reseedThreaded(env: *Env, threaded: *std.Io.Threaded) void {
+        var seed: [std.Io.Threaded.Csprng.seed_len]u8 = undefined;
+        env.io.random(&seed);
+        // Its own lock, as its `random` takes it to read the generator.
+        std.Io.Threaded.mutexLockUncancelable(&threaded.mutex);
+        defer std.Io.Threaded.mutexUnlock(&threaded.mutex);
+        threaded.csprng.rng = .init(seed);
+    }
+
     /// Crashes so far in this run (`crashAndReboot`, `crashAt` and injected ones).
     pub fn crashCount(env: *const Env) u32 {
         return env.sim.crash_count;
@@ -3880,4 +3907,5 @@ test {
     _ = @import("tests/leak_report_test.zig");
     _ = @import("tests/tasklocal_test.zig");
     _ = @import("tests/crashat_test.zig");
+    _ = @import("tests/reseed_test.zig");
 }

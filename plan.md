@@ -794,6 +794,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 145: named Unix-domain sockets.** System-call mode answers Unix-domain stream sockets on a path or an abstract name (`src/sim/sysfd.zig`): `bind`, `listen`, `accept`, `connect`, names, `shutdown`, `SO_PEERCRED`, the socket's file in the simulated file system, as Rust's `UnixListener` and local database connections use. Not done: datagram sockets of the domain, passing descriptors.
 
+**Revision 146: a process-wide std.Io.Threaded's randomness drawn from the run's seed.** `env.reseedThreaded(&threaded)` at the start of the body; docs/guide.md §12 says why such an `Io` breaks a run.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 
