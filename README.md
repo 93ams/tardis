@@ -237,7 +237,8 @@ C++ program, on musl and on glibc, as part of `zig build test`.
 What to know before relying on it:
 
 - IPv4 and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
-  `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select`, `fork`,
+  `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select` is a
+  sleep when it names no descriptor and a stray call when it does; `fork`,
   `dup2` and `dup3` are stray calls. Simulated descriptor numbers are large, so a
   library that indexes a table by descriptor (libuv, libevent) will not
   work.

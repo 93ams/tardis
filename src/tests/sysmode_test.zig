@@ -5312,3 +5312,124 @@ test "system-call mode: a look that waits for all is still a stray call" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try testing.expectError(error.StraySyscall, tardis.check(gpa, peeksForAll, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
 }
+
+// --- select as a sleep, and sysinfo (revision 151) ---------------------------------
+
+const FdSet = [16]u64; // 1024 bits
+
+fn selectsAndSleeps(env: *Env) !void {
+    _ = env;
+    // `select(0, NULL, NULL, NULL, &tv)`: a sleep in virtual time, and
+    // the time left written back.
+    var tv: [2]i64 = .{ 0, 50_000 };
+    var before = try monotonicNs();
+    try testing.expectEqual(@as(isize, 0), sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    try testing.expect(try monotonicNs() - before >= 50 * std.time.ns_per_ms);
+    try testing.expectEqual([2]i64{ 0, 0 }, tv);
+    // More than a second of microseconds is taken as it is.
+    tv = .{ 0, 1_500_000 };
+    before = try monotonicNs();
+    try testing.expectEqual(@as(isize, 0), sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    try testing.expect(try monotonicNs() - before >= 1500 * std.time.ns_per_ms);
+    // Empty sets, however many descriptors they span, come back empty.
+    var r: FdSet = @splat(0);
+    var e: FdSet = @splat(0);
+    tv = .{ 0, 1000 };
+    try testing.expectEqual(@as(isize, 0), sys6(.select, 1024, @intFromPtr(&r), 0, @intFromPtr(&e), @intFromPtr(&tv), 0));
+    try testing.expectEqual(@as(FdSet, @splat(0)), r);
+    try testing.expectEqual(@as(FdSet, @splat(0)), e);
+    // A bit past `nfds` is not looked at, and is cleared with its long.
+    r[0] = 1 << 5;
+    tv = .{ 0, 1000 };
+    try testing.expectEqual(@as(isize, 0), sys6(.select, 3, @intFromPtr(&r), 0, 0, @intFromPtr(&tv), 0));
+    try testing.expectEqual(@as(u64, 0), r[0]);
+    // `pselect6`, as glibc's `select` makes it: a timespec, no mask.
+    var ts: [2]i64 = .{ 0, 20 * std.time.ns_per_ms };
+    const no_mask: [2]u64 = .{ 0, 8 };
+    before = try monotonicNs();
+    try testing.expectEqual(@as(isize, 0), sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), @intFromPtr(&no_mask)));
+    try testing.expect(try monotonicNs() - before >= 20 * std.time.ns_per_ms);
+    try testing.expectEqual([2]i64{ 0, 0 }, ts);
+    ts = .{ 0, 0 };
+    try testing.expectEqual(@as(isize, 0), sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), 0));
+    // Microseconds are carried into the seconds first, as Linux carries
+    // them (C's division): two seconds less a million microseconds is one
+    // second; one less half a million leaves a part below zero, refused.
+    tv = .{ 2, -1_000_000 };
+    before = try monotonicNs();
+    try testing.expectEqual(@as(isize, 0), sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    const slept = try monotonicNs() - before;
+    try testing.expect(slept >= 1000 * std.time.ns_per_ms and slept < 1100 * std.time.ns_per_ms);
+    tv = .{ 1, -500_000 };
+    try testing.expectEqual(errOf(.INVAL), sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    // A mask that is none: no mask, whatever its length says.
+    const none_any: [2]u64 = .{ 0, 12345 };
+    ts = .{ 0, 1000 };
+    try testing.expectEqual(@as(isize, 0), sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), @intFromPtr(&none_any)));
+    // Times that are none, and a count below zero.
+    tv = .{ -1, 0 };
+    try testing.expectEqual(errOf(.INVAL), sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    tv = .{ 0, -1 };
+    try testing.expectEqual(errOf(.INVAL), sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    ts = .{ 0, std.time.ns_per_s };
+    try testing.expectEqual(errOf(.INVAL), sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), 0));
+    tv = .{ 0, 0 };
+    try testing.expectEqual(errOf(.INVAL), sys6(.select, @as(usize, @bitCast(@as(isize, -1))), 0, 0, 0, @intFromPtr(&tv), 0));
+
+    // `sysinfo`: the node's uptime, fixed memory, one process.
+    var info: [112]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), sys(.sysinfo, @intFromPtr(&info), 0, 0, 0));
+    const up = std.mem.readInt(i64, info[0..8], .little);
+    try testing.expectEqual(@as(u64, 8 << 30), std.mem.readInt(u64, info[32..40], .little) * std.mem.readInt(u32, info[104..108], .little));
+    try testing.expectEqual(std.mem.readInt(u64, info[32..40], .little), std.mem.readInt(u64, info[40..48], .little));
+    try testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, info[64..72], .little)); // no swap
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, info[80..82], .little));
+    tv = .{ 3, 0 };
+    _ = try ok(sys6(.select, 0, 0, 0, 0, @intFromPtr(&tv), 0));
+    _ = try ok(sys(.sysinfo, @intFromPtr(&info), 0, 0, 0));
+    try testing.expect(std.mem.readInt(i64, info[0..8], .little) - up >= 3);
+    try testing.expectEqual(errOf(.FAULT), sys(.sysinfo, 0, 0, 0, 0));
+}
+
+test "system-call mode: select with no descriptor is a sleep in virtual time, and sysinfo answers the same machine everywhere" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, selectsAndSleeps, .{ .iterations = 10, .mode = .syscalls });
+}
+
+fn selectsDescriptor(env: *Env) !void {
+    _ = env;
+    var r: FdSet = @splat(0);
+    r[0] = 1; // standard input
+    var tv: [2]i64 = .{ 0, 1000 };
+    _ = sys6(.select, 1, @intFromPtr(&r), 0, 0, @intFromPtr(&tv), 0);
+}
+
+fn selectsForever(env: *Env) !void {
+    _ = env;
+    _ = sys6(.select, 0, 0, 0, 0, 0, 0);
+}
+
+fn pselectsUnderMask(env: *Env) !void {
+    _ = env;
+    const mask: u64 = 0;
+    const data: [2]u64 = .{ @intFromPtr(&mask), 8 };
+    var ts: [2]i64 = .{ 0, 1000 };
+    _ = sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), @intFromPtr(&data));
+}
+
+/// Found by review: a set the program sized for more than `FD_SETSIZE`,
+/// with nothing in its first 1024 bits.
+fn selectsPastSetSize(env: *Env) !void {
+    _ = env;
+    var big: [32]u64 = @splat(0); // 2048 bits
+    big[20] = 1; // descriptor 1280
+    var tv: [2]i64 = .{ 0, 1000 };
+    _ = sys6(.select, 2048, @intFromPtr(&big), 0, 0, @intFromPtr(&tv), 0);
+}
+
+test "system-call mode: a select that names a descriptor, waits forever or waits under a signal mask is still a stray call" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    inline for (.{ selectsDescriptor, selectsForever, pselectsUnderMask, selectsPastSetSize }) |body| {
+        try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
+    }
+}

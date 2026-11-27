@@ -5,6 +5,36 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 151 (core: select as a sleep, and sysinfo, in system-call mode)
+
+`select(0, NULL, NULL, NULL, &timeout)` is the portable sleep of older C code, and glibc's `select` is `pselect6`; both were strays. So was `sysinfo`, which glibc and musl call for `sysconf(_SC_PHYS_PAGES)` (and glibc's `qsort` before 2.37).
+
+**What it is** (`src/sim/sysemu.zig`, `selectSleep`, `sysinfo`).
+- `select` and `pselect6` with no descriptor in any set sleep in virtual time, as Linux has them:
+  - a `struct timeval`'s microseconds are carried into its seconds by C's division before the time is checked;
+  - the sets given come back empty, in whole longs;
+  - the time left is written back.
+- They stay strays when a set names a descriptor. A simulated descriptor is numbered far above `FD_SETSIZE`, so no C library's set can hold one, and a real one is not the simulation's. Also stray: a set over more than 1024 descriptors, no timeout (a wait for a signal), and `pselect6` with a signal mask to wait under.
+- `sysinfo` gives the node's uptime from its boot clock, rounded up as Linux rounds it, and a fixed machine: 8 GiB of memory, all free (`sysemu.sysinfo_ram`), no swap, no load, one process.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- Sleeps by `select` and `pselect6`, each the time asked in virtual time, with the time left written back as none.
+- More than a second of microseconds, and a negative count of them that carries cleanly; empty sets over 1024 descriptors come back empty; a bit past the count is cleared with its long; a mask pointer that names no mask.
+- `EINVAL` for times that are none and a count below zero.
+- `sysinfo`'s memory, swap and processes, and its uptime moving with a sleep.
+- Strays: a set naming standard input, a set over 2048 descriptors, no timeout, a signal mask.
+
+**Review.** A fresh reviewer found:
+- a set the program sized for more than 1024 descriptors could name one past them and be taken as a sleep (now a stray);
+- microseconds checked before they were carried, where Linux carries them first (now as Linux);
+- uptime rounded down, where Linux rounds it up (now up).
+
+An interrupted sleep writes back no time left, where Linux writes what was left; that is what `nanosleep` here does too, and it is now said.
+
+Tested on Linux (WSL2, static musl, Debug): all 41 test binaries pass; Rust 18 of 18 on musl and on glibc 2.41; Windows, Debug: every step passed (system-call mode is not built there). Not run: the release configurations and `-Dsec`.
+
+**Limits.** A `select` that waits on descriptors is still a stray: a program that uses one for that needs `poll`. `sysinfo`'s machine is fixed; no test can choose its memory.
+
 ## Revision 149 (core: sendmmsg, recvmmsg and MSG_WAITALL in system-call mode)
 
 `sendmmsg` and `recvmmsg` were strays, and so was `MSG_WAITALL`, a flag C programs pass to `recv` to read a whole record in one call. glibc's resolver sends its two questions with `sendmmsg`, and UDP servers batch with `recvmmsg`.

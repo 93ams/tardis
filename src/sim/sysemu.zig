@@ -26,7 +26,8 @@
 //! `ioctl` (only to say that a file is not a terminal),
 //! `chmod`, `fchmod`, `fchown`, `getuid` and its three relatives, `clock_gettime`,
 //! `clock_getres`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`,
-//! `getrandom`, and `futex` (waits and wakes, below).
+//! `select` and `pselect6` with no descriptor in any set (a sleep; below),
+//! `sysinfo` (below), `getrandom`, and `futex` (waits and wakes, below).
 //!
 //! Not modelled, and answered as a single-user, single-process system
 //! would: owners and permission bits (every file is 0644 and every
@@ -68,8 +69,8 @@
 //! the same position and flags (`dups`, below), as they do a socket
 //! (`sysnet.zig`) and a pipe, an eventfd, a timerfd or an epoll set (`sysfd.zig`).
 //! `mmap` of a simulated file, shared or private, is emulated (below,
-//! "file mappings"). `O_TMPFILE`, `dup2`, `dup3` and `select`
-//! are not emulated: they are stray, as is `dup` of the root descriptor
+//! "file mappings"). `O_TMPFILE`, `dup2`, `dup3` and a `select` that
+//! names a descriptor are not emulated: they are stray, as is `dup` of the root descriptor
 //! or of the random device, any
 //! path under `/proc`, `/sys` or `/dev` (but `/dev/urandom`, and five
 //! files a runtime reads to learn about the machine, which are answered
@@ -509,6 +510,9 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
         204 => schedGetaffinity(s, a[1], a[2]),
         202 => futex(s, a),
         35 => sleep(s, 1, 0, a[0], a[1]),
+        23 => selectSleep(s, a[0], .{ a[1], a[2], a[3] }, a[4], .timeval, 0),
+        270 => selectSleep(s, a[0], .{ a[1], a[2], a[3] }, a[4], .timespec, a[5]),
+        99 => sysinfo(s, a[0]),
         230 => sleep(s, @truncate(a[0]), @truncate(a[1]), a[2], a[3]),
         318 => getrandom(s, a[0], a[1]),
         else => null,
@@ -2157,6 +2161,81 @@ fn sleep(s: *Sim, clock_id: u32, flags: u32, req_ptr: u64, rem_ptr: u64) u64 {
         if (!absolute and rem_ptr != 0) @as(*align(1) Timespec, @ptrFromInt(rem_ptr)).* = .{ .sec = 0, .nsec = 0 };
         return fail(.INTR);
     };
+    return 0;
+}
+
+/// `FD_SETSIZE`: the descriptors a C library's `fd_set` holds.
+const fd_setsize = 1024;
+
+/// `select` and `pselect6` with no descriptor in any set: a sleep, the
+/// portable one (`select(0, NULL, NULL, NULL, &tv)`; glibc's `select` is
+/// `pselect6`). As on Linux: a `struct timeval`'s microseconds are carried
+/// into its seconds before it is checked (more than a second of them, or
+/// fewer than none); the sets given come back empty, and the time left
+/// (none) is written back. Interrupted, it writes back none left, as
+/// `nanosleep` here does. Stray: a descriptor in a set (a simulated one is
+/// far above `FD_SETSIZE`, past what a C library's set holds; a real one
+/// is not the simulation's), a set over more than `FD_SETSIZE`
+/// descriptors (one a program sized itself could name a simulated one),
+/// no timeout (a wait for a signal), and `pselect6` with a signal mask to
+/// wait under.
+fn selectSleep(s: *Sim, nfds: u64, sets: [3]u64, timeout_ptr: u64, comptime unit: enum { timeval, timespec }, sigmask_ptr: u64) ?u64 {
+    const n: i32 = @bitCast(@as(u32, @truncate(nfds)));
+    if (n < 0) return fail(.INVAL);
+    if (sigmask_ptr != 0) {
+        // `{ const sigset_t *ss; size_t ss_len; }`: a mask, or none.
+        const data: *align(1) const [2]u64 = @ptrFromInt(sigmask_ptr);
+        if (data[0] != 0) return null;
+    }
+    // Linux reads and writes a set in whole longs, and looks at the bits
+    // below `n` only (up to the descriptors a process may have).
+    const bits: usize = @min(@as(usize, @intCast(n)), fd_setsize);
+    const bytes = (bits + 63) / 64 * 8;
+    for (sets) |p| {
+        if (p == 0) continue;
+        if (n > fd_setsize) return null;
+        const set = @as([*]const u8, @ptrFromInt(p))[0..bytes];
+        for (0..bits) |i| if (set[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0) return null;
+    }
+    if (timeout_ptr == 0) return null;
+    const t: *align(1) [2]i64 = @ptrFromInt(timeout_ptr);
+    // Seconds and nanoseconds; a timeval's microseconds carried as C's
+    // division carries them (`kern_select`), then checked as a timespec.
+    const sec: i64, const nsec: i64 = switch (unit) {
+        .timeval => .{ t[0] +| @divTrunc(t[1], std.time.us_per_s), @rem(t[1], std.time.us_per_s) * std.time.ns_per_us },
+        .timespec => .{ t[0], t[1] },
+    };
+    if (sec < 0 or nsec < 0 or nsec >= std.time.ns_per_s) return fail(.INVAL);
+    const ns: u64 = @as(u64, @intCast(sec)) *| std.time.ns_per_s +| @as(u64, @intCast(nsec));
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = @min(ns, std.math.maxInt(i64)) }, .clock = .awake } };
+    timeout.sleep(s.io()) catch {
+        t.* = .{ 0, 0 };
+        return fail(.INTR);
+    };
+    for (sets) |p| if (p != 0) @memset(@as([*]u8, @ptrFromInt(p))[0..bytes], 0);
+    t.* = .{ 0, 0 };
+    return 0;
+}
+
+/// The memory `sysinfo` says the machine has, all of it free: a fixed
+/// answer, the same on every node and in every run.
+pub const sysinfo_ram: u64 = 8 << 30;
+
+/// `sysinfo`: the time since the node booted (its `CLOCK_BOOTTIME`), in
+/// seconds rounded up as Linux rounds them; `sysinfo_ram` bytes of memory, all free; no swap, no load;
+/// one process. glibc and musl answer `sysconf(_SC_PHYS_PAGES)` and
+/// `_SC_AVPHYS_PAGES` from it (glibc's `qsort` asks before 2.37).
+fn sysinfo(s: *Sim, out_ptr: u64) u64 {
+    if (out_ptr == 0) return fail(.FAULT);
+    const out: *align(1) [112]u8 = @ptrFromInt(out_ptr);
+    out.* = @splat(0);
+    const boot = clockNs(s, 7).?;
+    const up = @divFloor(boot, std.time.ns_per_s) + @intFromBool(@mod(boot, std.time.ns_per_s) != 0);
+    std.mem.writeInt(i64, out[0..8], @intCast(up), .little); // uptime
+    std.mem.writeInt(u64, out[32..40], sysinfo_ram, .little); // totalram
+    std.mem.writeInt(u64, out[40..48], sysinfo_ram, .little); // freeram
+    std.mem.writeInt(u16, out[80..82], 1, .little); // procs
+    std.mem.writeInt(u32, out[104..108], 1, .little); // mem_unit
     return 0;
 }
 
