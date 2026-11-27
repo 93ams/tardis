@@ -2489,7 +2489,7 @@ pub fn armCrash(s: *Sim, node: NodeId, after: ?u32, within: u32, mode: ?CrashMod
     const left: u32 = after orelse @intCast(s.decider.range(.fault, 0, @max(within, 1) - 1));
     const m = mode orelse if (s.decider.boolean(.fault)) CrashMode.power_loss else CrashMode.process_crash;
     s.crash_at = .{ .node = node, .left = left, .mode = m };
-    s.record(.note, node, left, @intFromEnum(m), "crash armed");
+    s.record(.note, node, left, @backingInt(m), "crash armed");
 }
 
 /// Whether a crash armed by `armCrash` has yet to come.
