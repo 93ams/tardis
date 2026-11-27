@@ -294,3 +294,127 @@ test "a hundred nodes: each answers, and a cut link cuts those two and no others
         .limits = .{ .tasks_max = 128, .net = .{ .sockets_max = 128 } },
     });
 }
+
+// ---------------------------------------------------------------------------
+// Corrupted datagrams (`Faults.datagram_corrupt_ppm`)
+
+const sealed_len = 12;
+
+/// Eight bytes of body and a CRC-32 over them: a sealed message.
+fn seal(id: u8) [sealed_len]u8 {
+    var m: [sealed_len]u8 = undefined;
+    @memset(m[0..8], id);
+    std.mem.writeInt(u32, m[8..12], std.hash.Crc32.hash(m[0..8]), .little);
+    return m;
+}
+
+fn intact(m: []const u8) bool {
+    return m.len == sealed_len and std.mem.readInt(u32, m[8..12], .little) == std.hash.Crc32.hash(m[0..8]);
+}
+
+/// Sends twenty sealed messages to itself and counts the ones that came
+/// back changed; with `trusting`, takes each as it came.
+fn receivesSealed(env: *Env, trusting: bool) !void {
+    const io = env.io;
+    const sock = try any(7).bind(io, .{ .mode = .dgram });
+    defer sock.close(io);
+    const self = env.address(0, 7);
+    var i: u8 = 0;
+    while (i < 20) : (i += 1) {
+        const m = seal(i);
+        try sock.send(io, &self, &m);
+    }
+    var bad: u32 = 0;
+    var got: u32 = 0;
+    while (got < 20) : (got += 1) {
+        var buf: [32]u8 = undefined;
+        const msg = try sock.receive(io, &buf);
+        if (trusting) {
+            // A body is eight copies of its id: a message trusted as it
+            // came may not be.
+            try env.always("a message is what was sent", std.mem.allEqual(u8, msg.data[0..8], msg.data[0]));
+            continue;
+        }
+        try env.always("the length is kept", msg.data.len == sealed_len);
+        if (!intact(msg.data)) bad += 1;
+    }
+    if (trusting) return;
+    env.sometimes("a message came changed, and its check found it", bad > 0);
+    env.sometimes("every message came whole", bad == 0);
+}
+
+fn checksSeals(env: *Env) !void {
+    try receivesSealed(env, false);
+}
+
+fn trustsSeals(env: *Env) !void {
+    try receivesSealed(env, true);
+}
+
+test "udp: a corrupted datagram keeps its length, and a check of it finds the change" {
+    try tardis.check(gpa, checksSeals, .{
+        .iterations = 60,
+        .swarm = false,
+        .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0, .datagram_corrupt_ppm = 50_000 },
+    });
+}
+
+test "udp: code that trusts a datagram's bytes fails with corruption on, and the failure replays" {
+    var report: tardis.ShrinkReport = .{};
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, trustsSeals, .{
+        .iterations = 60,
+        .swarm = false,
+        .report = false,
+        .shrink_report = &report,
+        .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0, .datagram_corrupt_ppm = 50_000 },
+    }));
+    try testing.expect(report.shrunk);
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, trustsSeals, .{
+        .replay = report.token(),
+        .swarm = false,
+        .report = false,
+        .shrink = false,
+        .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0, .datagram_corrupt_ppm = 50_000 },
+    }));
+    // Off, the default: the same code passes.
+    try tardis.check(gpa, trustsSeals, .{ .iterations = 30, .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0 } });
+}
+
+var dup_ordered: [2]bool = .{ false, false };
+
+/// Every datagram corrupted and duplicated: each send brings one changed
+/// copy and one whole, in either order.
+fn corruptAndDuplicate(env: *Env) !void {
+    const io = env.io;
+    const sock = try any(7).bind(io, .{ .mode = .dgram });
+    defer sock.close(io);
+    const self = env.address(0, 7);
+    var i: u8 = 0;
+    while (i < 5) : (i += 1) {
+        const m = seal(i);
+        try sock.send(io, &self, &m);
+    }
+    var bad: u32 = 0;
+    var first_bad = false;
+    var got: u32 = 0;
+    while (got < 10) : (got += 1) {
+        var buf: [32]u8 = undefined;
+        const msg = try sock.receive(io, &buf);
+        if (!intact(msg.data)) {
+            bad += 1;
+            if (got == 0) first_bad = true;
+        }
+    }
+    try env.always("one changed copy and one whole per send", bad == 5);
+    dup_ordered[@intFromBool(first_bad)] = true;
+}
+
+test "udp: a corrupted datagram that is also duplicated comes once changed and once whole, either first" {
+    dup_ordered = .{ false, false };
+    try tardis.check(gpa, corruptAndDuplicate, .{
+        .iterations = 40,
+        .swarm = false,
+        .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 1_000_000, .datagram_corrupt_ppm = 1_000_000 },
+    });
+    try testing.expect(dup_ordered[0] and dup_ordered[1]);
+}

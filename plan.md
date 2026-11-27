@@ -539,7 +539,7 @@ Scheduler, fibers, futex, cancellation, groups, clocks and randomness (§4); VFS
 - **Clock faults:** per-node drift drawn from `±FaultOptions.clock_drift_ppm_max` (sleeps and deadlines are in local time), and `env.stepClock` for NTP steps on `.real`.
 - **Faults:** random connection resets (`net_reset_ppm`, swarm class `net_reset`); targeted `connect`, `accept`, `net_read`, `net_write`; short reads and writes on streams.
 - **VTable:** `dirRead`, the lock family.
-- **Datagrams** (`netBindIp`, `operate(.net_send/.net_receive)`): a separate UDP port space; per-datagram latency, so jitter reorders; loss and duplication (`datagram_loss_ppm`, `datagram_duplicate_ppm`, swarm class `datagram_loss`); drops across cut links, to unbound ports and into full buffers; truncation flagged.
+- **Datagrams** (`netBindIp`, `operate(.net_send/.net_receive)`): a separate UDP port space; per-datagram latency, so jitter reorders; loss, duplication and, since revision 152, corruption (`datagram_loss_ppm`, `datagram_duplicate_ppm`, `datagram_corrupt_ppm`, swarm class `datagram_loss`); drops across cut links, to unbound ports and into full buffers; truncation flagged.
 - **Batch** (`batchAwaitAsync`, `batchAwaitConcurrent`, `batchCancel`): each submitted operation is tried without blocking; incomplete ones stay submitted (they have no side effects yet), so cancel has nothing to interrupt. This makes `operateTimeout`, `Socket.receiveTimeout` and friends work.
 - **Retransmit timeout:** a connection whose sent data is held by a partition for `NetOptions.retransmit_timeout_ns` (60 s) fails with `ConnectionTimedOut`; healing first cancels it.
 - **Per-node heaps:** `env.nodeAllocator(n)`, wiped when the node crashes. Leak checks skip only nodes that still run a daemon.
@@ -805,6 +805,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 **Revision 150: a review of revisions 131 to 148 together.** A crash of the body's node keeps its heap; `crashAt` of another node counts `spawnOn` tasks; limits workers reached are named; the loop form's `finish` fails on a write after free; the leak report's run is no longer one of the shrink's for an interrupt.
 
 **Revision 151: select as a sleep, and sysinfo, in system-call mode.** `select` and `pselect6` with no descriptor in any set are a virtual-time sleep as Linux has them (a descriptor in a set is still a stray: simulated descriptors are above `FD_SETSIZE`); `sysinfo` gives the node's uptime and a fixed 8 GiB machine.
+
+**Revision 152: corrupted datagrams.** `FaultOptions.datagram_corrupt_ppm` (off by default) changes a bit, a byte or a run of bytes of a datagram, its length kept, for testing a protocol's own packet checks (QUIC, DTLS); docs/guide.md §4.
 
 **Revision 153: SO_SNDTIMEO ends a blocking connect in system-call mode.** A blocking `connect` gives up at `SO_SNDTIMEO` with `EINPROGRESS`, as Linux's, leaving `ETIMEDOUT` for `SO_ERROR` and `poll` (its attempt ends there; Linux's goes on); a timeout of no time at all makes it non-blocking.
 

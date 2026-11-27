@@ -379,6 +379,9 @@ sec: ?seam.Attached,
 /// Replacement datagram payloads from the security layer (first half) and
 /// replayed ones (second half), each one datagram long.
 sec_scratch: []u8,
+/// A datagram's corrupted copy (`Faults.datagram_corrupt_ppm`): one
+/// datagram long, allocated only when that fault is on.
+corrupt_scratch: []u8,
 fuzz_arena: std.heap.ArenaAllocator,
 
 now_ns: u64,
@@ -556,6 +559,9 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     s.prev_kind = 0;
     s.fuzz_arena = .init(gpa);
     errdefer s.fuzz_arena.deinit();
+    s.corrupt_scratch = &.{};
+    if (config.faults.datagram_corrupt_ppm != 0) s.corrupt_scratch = try gpa.alloc(u8, s.net.datagramCapacity());
+    errdefer gpa.free(s.corrupt_scratch);
     s.sec = null;
     s.sec_scratch = &.{};
     if (config.security) |sec| {
@@ -563,7 +569,13 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
         // them would go unwatched without a word.
         if (config.nodes > sec.provider.nodes_max) std.debug.panic("tardis: {d} nodes, and the security layer attached to this check watches {d} at most", .{ config.nodes, sec.provider.nodes_max });
         s.sec_scratch = try gpa.alloc(u8, 2 * s.net.datagramCapacity());
-        const a: seam.Attached = .{ .provider = sec.provider, .ctx = try sec.provider.create(gpa, sec.params) };
+        // Freed here if the layer cannot be made: the errdefer below frees
+        // it only once `s.sec` is set.
+        const ctx = sec.provider.create(gpa, sec.params) catch |err| {
+            gpa.free(s.sec_scratch);
+            return err;
+        };
+        const a: seam.Attached = .{ .provider = sec.provider, .ctx = ctx };
         s.sec = a;
         for (s.nodes, 0..) |*n, i| {
             n.heap.sec = a;
@@ -638,6 +650,7 @@ pub fn destroy(s: *Sim) void {
     s.task_copies.deinit(gpa);
     gpa.free(s.tasks);
     s.fuzz_arena.deinit();
+    gpa.free(s.corrupt_scratch);
     if (s.sec) |a| {
         a.provider.destroy(gpa, a.ctx);
         gpa.free(s.sec_scratch);
@@ -5021,9 +5034,10 @@ fn processReplace(userdata: ?*anyopaque, options: std.process.ReplaceOptions) st
     return error.OperationUnsupported;
 }
 
-/// Datagrams never block on send. Each may be lost or duplicated (swarm
-/// class `datagram_loss`), and is dropped across a cut link, when nothing
-/// is bound to the destination port, or when the receive buffer is full.
+/// Datagrams never block on send. Each may be lost, duplicated or
+/// corrupted (swarm class `datagram_loss`), and is dropped across a cut
+/// link, when nothing is bound to the destination port, or when the
+/// receive buffer is full.
 fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
     const slot = s.dgramSlot(op.socket_handle) orelse return .{ error.SocketUnconnected, 0 };
     const src = s.net.sockets[slot].node;
@@ -5056,13 +5070,42 @@ fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
         }
         const lose = loss_on and s.decider.chance(.fault, f.datagram_loss_ppm);
         const dup = loss_on and s.decider.chance(.fault, f.datagram_duplicate_ppm);
-        const outcome = s.net.sendDatagram(slot, dst, a.port, payload, lose, dup, s.now_ns, &s.decider, s.config.net, a.bytes[0] == 127);
+        // Nothing is drawn when the fault is off: seeds replay as before.
+        const bad = loss_on and f.datagram_corrupt_ppm != 0 and !lose and payload.len > 0 and
+            s.decider.chance(.fault, f.datagram_corrupt_ppm);
+        const outcome = if (bad) s.sendCorrupted(slot, dst, a.port, payload, dup, a.bytes[0] == 127) else s.net.sendDatagram(slot, dst, a.port, payload, lose, dup, s.now_ns, &s.decider, s.config.net, a.bytes[0] == 127);
         s.stats.datagrams += 1;
         s.stats.net_bytes += m.data_len;
         s.record(.net_send, slot, m.data_len, @backingInt(outcome), @tagName(outcome));
     }
     s.netWakeAll();
     return .{ null, op.messages.len };
+}
+
+/// Sends a copy of `payload` with its bytes changed
+/// (`Faults.datagram_corrupt_ppm`), and, when `dup`, the datagram as it
+/// was too. Each has its own latency, so either may arrive first.
+fn sendCorrupted(s: *Sim, slot: u16, dst: NodeId, port: u16, payload: []const u8, dup: bool, loopback: bool) net_mod.Net.SendOutcome {
+    const copy = s.corrupt_scratch[0..payload.len];
+    @memcpy(copy, payload);
+    const at: usize = @intCast(s.decider.range(.fault, 0, payload.len - 1));
+    const kind = s.decider.uniform(.fault, 3);
+    var n: usize = 1;
+    switch (kind) {
+        // One bit, as a link's error.
+        0 => copy[at] ^= @as(u8, 1) << @intCast(s.decider.uniform(.fault, 8)),
+        // One byte, or a run of up to eight, each to another value, as an
+        // attacker would write.
+        else => {
+            n = if (kind == 1) 1 else @intCast(s.decider.range(.fault, 1, @min(8, payload.len - at)));
+            for (copy[at..][0..n]) |*b| b.* ^= @intCast(s.decider.range(.fault, 1, 255));
+        },
+    }
+    const outcome = s.net.sendDatagram(slot, dst, port, copy, false, false, s.now_ns, &s.decider, s.config.net, loopback);
+    // Noted only for a datagram on its way: one dropped reaches no one.
+    if (outcome == .queued) s.record(.note, s.net.sockets[slot].node, at, n, if (kind == 0) "datagram corrupted: a bit" else "datagram corrupted: bytes");
+    if (dup and outcome == .queued) _ = s.net.sendDatagram(slot, dst, port, payload, false, false, s.now_ns, &s.decider, s.config.net, loopback);
+    return outcome;
 }
 
 fn netReceiveStep(s: *Sim, op: Io.Operation.NetReceive) ?Io.Operation.NetReceive.Result {

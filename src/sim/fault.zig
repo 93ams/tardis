@@ -46,6 +46,17 @@ pub const FaultOptions = struct {
     /// Probability that a datagram is lost, and that it is delivered twice.
     datagram_loss_ppm: Ppm = 20_000,
     datagram_duplicate_ppm: Ppm = 5_000,
+    /// Probability that a datagram not lost is sent with its bytes changed
+    /// (swarm class `datagram_loss`, as loss and duplication): one bit
+    /// flipped, one byte replaced, or a run of up to eight bytes replaced,
+    /// at a drawn place. A UDP checksum (16 bits, and optional over IPv4)
+    /// misses some of what a real link does, and an attacker on the path
+    /// recomputes it. Off by default: code that trusts the checksum, as
+    /// most may, would fail. Turn it on for a protocol that must check or
+    /// authenticate its packets (QUIC, DTLS, a consensus protocol's
+    /// messages). Datagrams only; a stream's bytes are the transport's to
+    /// keep whole.
+    datagram_corrupt_ppm: Ppm = 0,
 };
 
 pub const Targeted = struct {

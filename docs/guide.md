@@ -344,11 +344,25 @@ The simulator injects faults by itself. `Options.faults` is a
 | `clock_drift_ppm_max` | 0 | each node's monotonic clock drifts by up to this |
 | `datagram_loss_ppm` | 20,000 | a datagram is lost |
 | `datagram_duplicate_ppm` | 5,000 | a datagram is delivered twice |
+| `datagram_corrupt_ppm` | 0 | a datagram arrives changed: a bit flipped, a byte, or a run of up to eight bytes, at a drawn place, its length kept |
 
 So by default a test sees short reads and writes, spurious wake-ups,
 latency, datagram loss and duplication, and lossy power cuts. It does not
-see I/O errors, allocation failures or connection resets until you ask
-for them.
+see I/O errors, allocation failures, connection resets or corrupted
+datagrams until you ask for them.
+
+**Corrupted datagrams.** UDP's checksum is 16 bits, optional over IPv4,
+and an attacker on the path recomputes it, so a protocol that must not
+act on a changed packet (QUIC, DTLS, a consensus protocol's messages)
+checks or authenticates it itself. `datagram_corrupt_ppm` tests that
+check: the datagram arrives with its length kept and its bytes changed,
+the trace notes where (`datagram corrupted`), and when it is also
+duplicated the whole one is sent too; each copy has its own latency, so
+either may arrive first. It
+is in swarm class `datagram_loss` with loss and duplication. A stream's
+bytes are not corrupted: TCP's checksum is the same 16 bits, but what
+reaches a TLS or QUIC layer through it is authenticated there, and a
+test of that wants a hostile peer, not noise.
 
 **Turning a fault up.** Set its rate. From
 [`examples/oom_partial.zig`](../examples/oom_partial.zig) and
