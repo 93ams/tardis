@@ -58,8 +58,14 @@
 //! and exclusive gives up the lock first, as Linux's does; `LOCK_MAND` is
 //! ignored, as Linux ignores it. As on Linux, a `flock` lock and a
 //! byte-range lock are never in each other's way. The limits above hold
-//! for both together. `flock` of a socket, a pipe, the root or the random
-//! device is stray, where Linux's succeeds.
+//! for both together. `flock` of a pipe, a socket, an eventfd, a timerfd
+//! or an epoll set (revision 155) is `sysfd.zig`'s. Of the root
+//! descriptor (`root_fd`) it locks the root directory, as a file's locks
+//! its file: in the way of an `open` of `/`, and given up by `close`. Of
+//! an IPv4 socket or the random device it always succeeds: a socket's
+//! inode is its own, and the random device is one open file here however
+//! often it is opened (two `open`s of `/dev/urandom` are two on Linux,
+//! and could conflict).
 //!
 //! `O_TRUNC`
 //! without `O_CREAT` is an open and then a truncation, two steps another
@@ -437,6 +443,21 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
         sysfd.touched(fd);
         return sysnet.emulate(s, number, a);
     }
+    // `flock` of what is not a file: checked here, locked there.
+    if (number == 73 and (sysnet.isSocketFd(fd) or sysfd.isFd(fd) or fd == random_fd)) {
+        if (flockOp(a[1])) |rc| return rc;
+        return switch (descriptorKind(s, fd)) {
+            .closed => fail(.BADF),
+            .real => unreachable,
+            // One open file: the random device is one descriptor however
+            // often opened. An IPv4 socket's inode is its own.
+            .file => 0,
+            .pollable => if (sysfd.isFd(fd)) blk: {
+                sysfd.touched(fd);
+                break :blk sysfd.emulate(s, number, a);
+            } else 0,
+        };
+    }
     if (on_descriptor and sysfd.isFd(fd)) {
         sysfd.touched(fd);
         return sysfd.emulate(s, number, a);
@@ -457,11 +478,9 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
         0, 1, 3, 5, 8, 16, 17, 18, 19, 20, 32, 72, 73, 74, 75, 77, 91, 93, 217, 295, 296 => {
             if (!simulated(fd)) return null;
             if (number == 16) return ioctl(s, fd, @truncate(a[1]));
-            // A duplicate of the random device, or a lock of it, is not
-            // emulated; nor is a lock of the root.
-            const dups_it = number == 32 or number == 73 or (number == 72 and (@as(u32, @truncate(a[1])) == 0 or @as(u32, @truncate(a[1])) == 1030));
+            // A duplicate of the random device is not emulated.
+            const dups_it = number == 32 or (number == 72 and (@as(u32, @truncate(a[1])) == 0 or @as(u32, @truncate(a[1])) == 1030));
             if (fd == random_fd) return if (dups_it) null else randomDevice(s, number, a);
-            if (number == 73 and fd == root_fd) return null;
             return switch (number) {
                 0 => read(s, fd, a[1], a[2], null),
                 1 => write(s, fd, a[1], a[2], null),
@@ -764,7 +783,12 @@ fn vectorsRandom(s: *Sim, iov_ptr: u64, count: u64) u64 {
 }
 
 fn close(s: *Sim, raw: i32) u64 {
-    if (raw == root_fd) return 0; // always open
+    if (raw == root_fd) {
+        // Always open; a `flock` lock of the root goes with the call, as
+        // with the last descriptor of an open file.
+        if (dropLocks(s.currentNode(), valueOf(root_fd))) s.wakeNetwork();
+        return 0;
+    }
     const fd = resolve(s, raw);
     if (handleOf(s, fd) == null) return fail(.BADF);
     const node = s.currentNode();
@@ -1472,21 +1496,28 @@ const lock_nb = 4;
 const lock_un = 8;
 const lock_mand = 32;
 
+/// What Linux's `flock` decides before it looks at the descriptor: a
+/// result, or null to go on.
+fn flockOp(operation: u64) ?u64 {
+    const op: u32 = @truncate(operation);
+    // `LOCK_MAND` is ignored (it once meant mandatory locking).
+    if (op & lock_mand != 0) return 0;
+    const kind = op & ~@as(u32, lock_nb);
+    if (kind != lock_sh and kind != lock_ex and kind != lock_un) return fail(.INVAL);
+    return null;
+}
+
 /// `flock`: a lock of the whole file, shared or exclusive, held by the
 /// open file, as Linux's. A change between shared and exclusive gives up
 /// the lock held first, then takes the other, as Linux's does (so a
 /// change that would wait, asked not to, leaves nothing held).
 fn flock(s: *Sim, fd: i32, operation: u64) u64 {
+    if (flockOp(operation)) |rc| return rc;
     const op: u32 = @truncate(operation);
-    // Linux ignores `LOCK_MAND` (it once meant mandatory locking), before
-    // it looks at the descriptor.
-    if (op & lock_mand != 0) return 0;
     const kind = op & ~@as(u32, lock_nb);
-    if (kind != lock_sh and kind != lock_ex and kind != lock_un) return fail(.INVAL);
-    const h = handleOf(s, fd) orelse return fail(.BADF);
     const node = s.currentNode();
     const value = valueOf(fd);
-    const inode = h.inode;
+    const inode = if (fd == root_fd) vfs_mod.root_inode else (handleOf(s, fd) orelse return fail(.BADF)).inode;
     const exclusive = kind == lock_ex;
     // Set when the call has waited: the waiter it is.
     var waiter: ?*Waiter = null;
@@ -2014,21 +2045,27 @@ fn getdents(s: *Sim, fd: i32, buf_ptr: u64, len: u64) u64 {
 /// deadlock, not a hang.
 ///
 /// Emulated: `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`,
-/// `FUTEX_WAKE_BITSET`, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, private or
+/// `FUTEX_WAKE_BITSET`, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`,
+/// `FUTEX_WAKE_OP` (revision 155; glibc's condition variables used it
+/// before 2.25), private or
 /// not, with `FUTEX_CLOCK_REALTIME`. A bitset is not compared and a
 /// requeue wakes instead of moving: both only add wakeups, which every
-/// futex caller must tolerate. Other operations (priority inheritance,
-/// `FUTEX_WAKE_OP`) are not emulated.
+/// futex caller must tolerate. Priority inheritance is below.
 fn futex(s: *Sim, a: *const [6]u64) ?u64 {
     const futex_private = 128;
     const futex_clock_realtime = 256;
     const op: u32 = @truncate(a[1]);
     const cmd = op & ~@as(u32, futex_private | futex_clock_realtime);
+    // As Linux: the real-time clock is for a wait only, and that is
+    // looked at before anything else.
+    if (op & futex_clock_realtime != 0 and cmd != 0 and cmd != 9 and cmd != 11 and cmd != 13) return fail(.NOSYS);
     if (a[0] % 4 != 0) return fail(.INVAL);
     const val: u32 = @truncate(a[2]);
     if (a[0] == 0) return switch (cmd) {
         0, 9, 4 => fail(.FAULT), // the kernel reads the word: it faults
         1, 10, 3 => 0, // a private wake looks for waiters and finds none
+        // A shared one reads the word for its key, and faults.
+        5 => if (op & futex_private == 0) fail(.FAULT) else wakeOp(s, 0, val, @truncate(a[3]), a[4], @truncate(a[5]), true),
         else => null,
     };
     const ptr: *const u32 = @ptrFromInt(a[0]);
@@ -2047,7 +2084,8 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
             }
             return futexWait(s, ptr, val, clock, deadline);
         },
-        1, 10 => futexWake(s, ptr, val), // FUTEX_WAKE, FUTEX_WAKE_BITSET
+        1, 10 => futexWake(s, ptr, wakeCount(val)), // FUTEX_WAKE, FUTEX_WAKE_BITSET
+        5 => wakeOp(s, a[0], val, @truncate(a[3]), a[4], @truncate(a[5]), op & futex_private != 0),
         3, 4 => { // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE
             if (cmd == 4 and @atomicLoad(u32, ptr, .seq_cst) != @as(u32, @truncate(a[5]))) return fail(.AGAIN);
             // The waiters it would move to the second address are woken.
@@ -2056,6 +2094,61 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
         },
         else => null,
     };
+}
+
+/// How many a wake wakes: Linux counts up to the number as an `int`
+/// and stops once it is reached, so 0, or a count below zero, wakes one.
+fn wakeCount(n: u32) u32 {
+    return if (@as(i32, @bitCast(n)) <= 0) 1 else n;
+}
+
+/// `FUTEX_WAKE_OP`: changes the second word as `encoded` says, wakes up
+/// to `max` waiters on the first, and, if the second's old value passes
+/// `encoded`'s comparison, up to `max2` on the second; the number woken.
+/// As Linux's (`futex_atomic_op_inuser`): an unknown operation is
+/// `ENOSYS` before the word changes (a private futex's even at address
+/// 0), an unknown comparison `ENOSYS` after it has, and a shift by more
+/// than 31 is by its low five bits. Tasks are fibers on one thread, so
+/// the change is atomic as it stands, and both wakes are made before
+/// another task runs, as Linux makes them under both words' locks.
+fn wakeOp(s: *Sim, ptr_raw: u64, max: u32, max2: u32, ptr2_raw: u64, encoded: u32, private: bool) u64 {
+    if (ptr2_raw % 4 != 0) return fail(.INVAL);
+    const op = (encoded >> 28) & 7;
+    // A shared futex's key is read from its word, which faults; a private
+    // one's is its address, and a known operation faults on it.
+    if (ptr2_raw == 0) return fail(if (private and op > 4) .NOSYS else .FAULT);
+    const ptr2: *u32 = @ptrFromInt(ptr2_raw);
+    const shift = (encoded >> 28) & 8 != 0;
+    const cmp = (encoded >> 24) & 15;
+    // Twelve bits each, sign-extended.
+    var oparg: i32 = @as(i32, @bitCast(encoded << 8)) >> 20;
+    const cmparg: i32 = @as(i32, @bitCast(encoded << 20)) >> 20;
+    if (shift) oparg = @bitCast(@as(u32, 1) << @intCast(@as(u32, @bitCast(oparg)) & 31));
+    const old: u32 = ptr2.*;
+    const arg: u32 = @bitCast(oparg);
+    ptr2.* = switch (op) {
+        0 => arg, // FUTEX_OP_SET
+        1 => old +% arg, // FUTEX_OP_ADD
+        2 => old | arg, // FUTEX_OP_OR
+        3 => old & ~arg, // FUTEX_OP_ANDN
+        4 => old ^ arg, // FUTEX_OP_XOR
+        else => return fail(.NOSYS),
+    };
+    const o: i32 = @bitCast(old);
+    const passes = switch (cmp) {
+        0 => o == cmparg,
+        1 => o != cmparg,
+        2 => o < cmparg,
+        3 => o <= cmparg,
+        4 => o > cmparg,
+        5 => o >= cmparg,
+        else => return fail(.NOSYS),
+    };
+    // A first word at 0 (a private futex only) has no waiters.
+    var woken: u64 = if (ptr_raw == 0) 0 else s.futexWakeNoYield(@ptrFromInt(ptr_raw), wakeCount(max));
+    if (passes) woken += s.futexWakeNoYield(ptr2, wakeCount(max2));
+    s.yieldPoint();
+    return woken;
 }
 
 fn futexWait(s: *Sim, ptr: *const u32, val: u32, clock: Io.Clock, deadline: ?i128) u64 {

@@ -95,8 +95,17 @@
 //! `MSG_PEEK` it is not emulated. `sendmmsg` and `recvmmsg` are
 //! `sysemu.zig`'s, made of `sendmsg` and `recvmsg`.
 //!
+//! `MSG_MORE` on a stream (revision 155) sends at once. Linux holds a
+//! short send back (`TCP_NAGLE_CORK`) until a send without the flag, or
+//! until a full segment is queued: the reader reads the same bytes, but a
+//! program that sends with `MSG_MORE` and then waits for an answer, never
+//! sending without it, stalls on Linux and not here.
+//!
 //! `epoll` is in `sysfd.zig`. Not emulated (stray): `select` and
-//! `pselect6`; `MSG_OOB`, `MSG_MORE` and every flag but
+//! `pselect6` naming a descriptor (`sysemu.zig`); `MSG_OOB` (urgent data
+//! is a byte outside the stream, which the network model does not carry);
+//! `MSG_MORE` on a datagram socket (it joins sends into one datagram);
+//! every other flag but
 //! `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_PEEK` and `MSG_WAITALL` (and
 //! `MSG_CMSG_CLOEXEC` to `recvmsg`); a datagram sent from several buffers that is longer than
 //! `gather_max` bytes; a datagram read into several buffers with more
@@ -367,6 +376,7 @@ const msg_nosignal = 0x4000;
 const msg_dontwait = 0x40;
 const msg_peek = 0x2;
 pub const msg_waitall = 0x100;
+pub const msg_more = 0x8000;
 const o_nonblock = 0o4000;
 
 /// Entry point from `sysemu.emulate`: the value for `rax`, or null for a
@@ -860,7 +870,9 @@ fn receiveUntil(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_p
 }
 
 fn send(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, to_ptr: u64, to_len: u64) ?u64 {
-    if (flags & ~@as(u32, msg_nosignal | msg_dontwait) != 0) return null;
+    // `MSG_MORE`: a stream sends at once (the file comment says why).
+    const more: u32 = if (slot.mode == .stream) msg_more else 0;
+    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | more) != 0) return null;
     const buf = userBytes(buf_ptr, len) orelse return fail(.FAULT);
     const nonblock = slot.nonblock or flags & msg_dontwait != 0;
     const io = s.io();

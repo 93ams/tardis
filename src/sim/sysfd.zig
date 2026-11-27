@@ -32,14 +32,17 @@
 //!   (a step is not a `clock_settime`); the alarm clocks fail with
 //!   `EPERM`, as for a program without `CAP_WAKE_ALARM`; `readv` of a
 //!   timer is `EINVAL` unless its first buffer holds 8 bytes;
-//!   `TFD_IOC_SET_TICKS` is stray.
+//!   `ioctl` `TFD_IOC_SET_TICKS` (revision 155; checkpoint and restore
+//!   set a timer's count of expiries with it) sets the count not yet
+//!   read, and wakes a reader, as Linux's.
 //! - `socketpair` of the Unix domain, `SOCK_STREAM` (`SOCK_NONBLOCK`,
 //!   `SOCK_CLOEXEC`): two descriptors, each of which reads what was
 //!   written to the other. It is two pipes, one each way, of 64 KiB
 //!   (Linux's holds about 208 KiB), with no all-or-nothing rule. On it,
 //!   beside what is listed below: `recvfrom` (`MSG_DONTWAIT`, `MSG_PEEK`,
 //!   `MSG_WAITALL`; not a look that waits for all),
-//!   `sendto` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `recvmsg` and `sendmsg`
+//!   `sendto` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_MORE`, which changes
+//!   nothing on this kind of socket), `recvmsg` and `sendmsg`
 //!   (the same flags but `MSG_PEEK`, and no ancillary data; `sendmmsg`
 //!   and `recvmmsg` are `sysemu.zig`'s), `shutdown`, `getsockname`
 //!   and `getpeername` (unnamed), `setsockopt` (`SO_RCVTIMEO` and
@@ -57,6 +60,9 @@
 //!   and timerfds,
 //!   level-triggered, edge-triggered (`EPOLLET`) and `EPOLLONESHOT`.
 //! - On these descriptors: `read`, `write`, `readv`, `writev`, `close`,
+//!   `flock` (revision 155: on the inode, as Linux has it, which the two
+//!   ends of a pipe share and every eventfd, timerfd and epoll set of a
+//!   node shares; a socket's never waits),
 //!   `fstat` (the kind only), `fcntl` for the flags, `ioctl` `FIONBIO`
 //!   and, for a pipe or a pair, `FIONREAD`. On a pipe, an eventfd, a
 //!   timerfd or an epoll set the calls a pair has beside these fail with
@@ -186,6 +192,8 @@ const Pipe = struct {
     /// `shutdown` on a pair of sockets, by either end: nothing more is
     /// written to it, and a read of it when empty returns 0.
     shut: bool = false,
+    /// Which pipe it is: its index is used again once it is freed.
+    serial: u32 = 0,
 };
 
 /// An eventfd's counter, and how many descriptors it has.
@@ -205,6 +213,9 @@ const Timer = struct {
     interval_ns: u64 = 0,
     /// Expiries not yet read.
     ticks: u64 = 0,
+    /// Expiries since the last read or setting, whatever `TFD_IOC_SET_TICKS`
+    /// did to `ticks` meanwhile.
+    since: u64 = 0,
     /// Expiries ever: an edge-triggered `epoll` entry hears of each one.
     expiries: u64 = 0,
     /// The clock it was made on (`CLOCK_MONOTONIC` and the rest).
@@ -222,6 +233,7 @@ const Timer = struct {
         if (now < next) return now;
         if (t.interval_ns == 0) {
             t.ticks +|= 1;
+            t.since +|= 1;
             t.expiries +%= 1;
             t.next = null;
             return now;
@@ -229,6 +241,7 @@ const Timer = struct {
         const behind: u64 = @intCast(@min(now - next, std.math.maxInt(u64)));
         const n = behind / t.interval_ns + 1;
         t.ticks +|= n;
+        t.since +|= n;
         t.expiries +%= n;
         t.next = next + @as(i128, n) * t.interval_ns;
         return now;
@@ -298,6 +311,7 @@ pub fn reset() void {
     counters = @splat(.{});
     timers = @splat(.{});
     unixes = @splat(.{});
+    locks = @splat(.{});
     autobinds = 0;
     for (&epolls) |*e| e.* = .{};
     epoll_count = 0;
@@ -606,12 +620,94 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         },
         5 => fstat(slot, a[1]),
         8, 17, 18 => fail(.SPIPE), // lseek, pread64, pwrite64
-        16 => ioctl(slot, @truncate(a[1]), a[2]),
+        16 => ioctl(s, slot, @truncate(a[1]), a[2]),
         32 => duplicate(s, slot),
         72 => fcntl(s, slot, @truncate(a[1]), a[2]),
         74, 75, 77 => fail(.INVAL), // fsync, fdatasync, ftruncate
+        73 => flock(s, slot, @truncate(a[1])),
         else => null,
     };
+}
+
+// --- flock ---------------------------------------------------------------------
+
+/// A `flock` lock one open file description holds on one of these.
+const Lock = struct {
+    /// The open file description (`Slot.description`); 0 for none.
+    description: u32 = 0,
+    node: u16 = 0,
+    /// What it is a lock of: a pipe's serial (`Pipe.serial`, never 0),
+    /// or 0 for the inode that every eventfd, timerfd and epoll set of a
+    /// node shares.
+    inode: u32 = 0,
+    exclusive: bool = false,
+
+    /// The lock goes with the last descriptor of its open file.
+    fn live(l: Lock) bool {
+        if (l.description == 0) return false;
+        for (&slots) |*slot| {
+            if (slot.kind != .free and slot.description == l.description) return true;
+        }
+        return false;
+    }
+};
+
+/// At most one per open file description, so as many as there are slots.
+threadlocal var locks: [slots_max]Lock = @splat(.{});
+
+pub const lock_sh = 1;
+pub const lock_ex = 2;
+pub const lock_nb = 4;
+pub const lock_un = 8;
+
+/// `flock` of one of these: a lock of the whole inode, shared or
+/// exclusive, held by the open file, as Linux's. Linux locks the inode,
+/// and what shares one decides who is in whose way: the two ends of a
+/// pipe share theirs, every eventfd, timerfd and epoll set of a machine
+/// shares one (`anon_inode_getfile`), and a socket has its own, which only
+/// its own open file reaches, so its locks never wait. `sysemu.flock` has
+/// checked the operation.
+fn flock(s: *Sim, slot: *Slot, op: u32) u64 {
+    const kind = op & ~@as(u32, lock_nb);
+    const inode: ?u32 = switch (slot.kind) {
+        .pipe_read, .pipe_write => pipes[slot.object].serial,
+        .eventfd, .timerfd, .epoll => 0,
+        // A socket: no other open file shares its inode.
+        .pair, .unix => null,
+        .free => unreachable,
+    };
+    const node = slot.node;
+    const description = slot.description;
+    const exclusive = kind == lock_ex;
+    while (true) {
+        // What this open file holds now: one lock at most.
+        for (&locks) |*l| {
+            if (l.description != description or !l.live()) continue;
+            if (kind != lock_un and l.exclusive == exclusive) return 0;
+            l.* = .{};
+            s.wakeNetwork();
+            break;
+        }
+        if (kind == lock_un) return 0;
+        const on = inode orelse return 0;
+        const in_way = for (&locks) |*l| {
+            if (l.description == description or l.node != node or l.inode != on or !l.live()) continue;
+            if (exclusive or l.exclusive) break true;
+        } else false;
+        if (!in_way) {
+            // Its last descriptor closed while it waited: Linux's call holds
+            // the file it began with and takes the lock, which goes as the
+            // call ends. A duplicate still open keeps the lock.
+            if (!(Lock{ .description = description }).live()) return 0;
+            for (&locks) |*l| if (!l.live()) {
+                l.* = .{ .description = description, .node = node, .inode = on, .exclusive = exclusive };
+                return 0;
+            };
+            unreachable; // one per open file, and each has a slot
+        }
+        if (op & lock_nb != 0) return fail(.AGAIN);
+        if (!wait(s, null)) return fail(.INTR);
+    }
 }
 
 fn msDeadline(s: *Sim, timeout_ms: u64) ?u64 {
@@ -648,7 +744,8 @@ fn pipe(s: *Sim, out_ptr: u64, flags: u32) ?u64 {
         slots[r] = .{};
         return fail(.MFILE);
     };
-    pipes[index] = .{ .used = true, .readers = 1, .writers = 1 };
+    next_gen +%= 1;
+    pipes[index] = .{ .used = true, .readers = 1, .writers = 1, .serial = next_gen };
     for ([2]usize{ r, w }) |i| {
         slots[i].object = @intCast(index);
         slots[i].nonblock = flags & o_nonblock != 0;
@@ -820,7 +917,8 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
         49 => return if (slot.name.len == 0) null else fail(.INVAL),
         44 => { // sendto
             const flags: u32 = @truncate(a[3]);
-            if (flags & ~@as(u32, msg_dontwait | msg_nosignal) != 0) return null; // out-of-band, more
+            // `MSG_MORE` changes nothing on a Unix-domain stream.
+            if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_more) != 0) return null; // out-of-band
             if (a[4] != 0) return fail(.ISCONN);
             const buf = userBytes(a[1], a[2]) orelse return fail(.FAULT);
             return pipeWrite(s, slot, slot.out, buf, false, flags & msg_dontwait != 0);
@@ -842,7 +940,7 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             const flags: u32 = @truncate(a[2]);
             if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
             if (msg.controllen != 0) return if (msg.control == 0) fail(.FAULT) else null; // a descriptor or credentials to pass
-            if (flags & ~@as(u32, msg_dontwait | msg_nosignal) != 0) return null;
+            if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_more) != 0) return null;
             if (msg.name != 0 and msg.namelen != 0) return fail(.ISCONN);
             if (msg.iovlen > 1024) return fail(.MSGSIZE);
             return vectors(s, slot, msg.iov, msg.iovlen, .write, flags & msg_dontwait != 0);
@@ -1414,6 +1512,7 @@ fn timerfdSettime(s: *Sim, slot: *Slot, flags: u32, new_ptr: u64, old_ptr: u64) 
     const now = t.settle(s);
     if (old_ptr != 0) writeSpec(t, now, old_ptr);
     t.ticks = 0;
+    t.since = 0;
     t.interval_ns = interval;
     t.next = if (value == 0) null else if (flags & tfd_timer_abstime == 0) now + value else @as(i128, value);
     // An absolute time already past: the expiries it missed count at
@@ -1448,6 +1547,7 @@ fn timerRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
     }
     std.mem.writeInt(u64, buf[0..8], t.ticks, .little);
     t.ticks = 0;
+    t.since = 0;
     touchedTimer(slot.object);
     return 8;
 }
@@ -1623,8 +1723,24 @@ fn fcntl(s: *Sim, slot: *Slot, cmd: u32, arg: u64) ?u64 {
     };
 }
 
-fn ioctl(slot: *Slot, request: u32, arg: u64) ?u64 {
+fn ioctl(s: *Sim, slot: *Slot, request: u32, arg: u64) ?u64 {
     switch (request) {
+        0x40085400 => { // TFD_IOC_SET_TICKS
+            if (slot.kind != .timerfd) return null;
+            if (arg == 0) return fail(.FAULT);
+            const ticks = @as(*align(1) const u64, @ptrFromInt(arg)).*;
+            if (ticks == 0) return fail(.INVAL);
+            const t = &timers[slot.object];
+            // Linux's timer counts its first expiry since the last read as
+            // it fires and stops; the count set replaces that one, and the
+            // read adds the periods since, which the timer here counted
+            // as they passed (`since`).
+            _ = t.settle(s);
+            t.ticks = ticks +| (t.since -| 1);
+            touchedTimer(slot.object);
+            s.wakeNetwork();
+            return 0;
+        },
         0x5421 => { // FIONBIO
             if (arg == 0) return fail(.FAULT);
             setNonblock(slot, @as(*align(1) const i32, @ptrFromInt(arg)).* != 0);

@@ -5510,3 +5510,286 @@ test "system-call mode: SO_SNDTIMEO ends a blocking connect that is not answered
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, connectsWithTimeout, .{ .iterations = 10, .mode = .syscalls, .nodes = 2 });
 }
+
+// --- flock beyond files, FUTEX_WAKE_OP, TFD_IOC_SET_TICKS, MSG_MORE (revision 155) -----
+
+fn locksPipeEndLater(fd: usize) void {
+    _ = flock(fd, lock_ex);
+    sleepsMs(10);
+    _ = flock(fd, lock_un);
+}
+
+/// `flock` of what is not a file, as Linux has it: the lock is on the
+/// inode, which a pipe's two ends share, and every eventfd, timerfd and
+/// epoll set shares; a socket's is its own.
+fn flocksObjects(env: *Env) !void {
+    const p = try pipe2(0);
+    const r = fdu(p[0]);
+    const w = fdu(p[1]);
+    _ = try ok(flock(r, lock_ex | lock_nb));
+    try testing.expectEqual(errOf(.AGAIN), flock(w, lock_sh | lock_nb));
+    // A duplicate is the same open file: no conflict, a change of kind.
+    const d = try ok(sys(.dup, r, 0, 0, 0));
+    _ = try ok(flock(d, lock_sh | lock_nb));
+    _ = try ok(flock(w, lock_sh | lock_nb));
+    try testing.expectEqual(errOf(.AGAIN), flock(r, lock_ex | lock_nb));
+    // The write end's lock goes with its last descriptor.
+    close(w);
+    _ = try ok(flock(d, lock_ex | lock_nb));
+    try testing.expectEqual(errOf(.BADF), flock(w, lock_sh));
+    try testing.expectEqual(errOf(.INVAL), flock(r, 0));
+    close(d);
+    close(r);
+
+    // A wait in virtual time, until the other end lets go.
+    const q = try pipe2(0);
+    var holder = try env.io.concurrent(locksPipeEndLater, .{fdu(q[1])});
+    sleepsMs(1);
+    const before = try monotonicNs();
+    _ = try ok(flock(fdu(q[0]), lock_sh));
+    try testing.expectEqual(9 * std.time.ns_per_ms, try monotonicNs() - before);
+    holder.await(env.io);
+    close(fdu(q[0]));
+    close(fdu(q[1]));
+
+    // An eventfd, a timerfd and an epoll set share one inode.
+    const e = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    defer close(e);
+    const t = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    defer close(t);
+    const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    defer close(ep);
+    _ = try ok(flock(e, lock_ex | lock_nb));
+    try testing.expectEqual(errOf(.AGAIN), flock(t, lock_sh | lock_nb));
+    try testing.expectEqual(errOf(.AGAIN), flock(ep, lock_ex | lock_nb));
+    _ = try ok(flock(e, lock_un));
+    _ = try ok(flock(t, lock_sh | lock_nb));
+    _ = try ok(flock(ep, lock_sh | lock_nb));
+
+    // A socket's inode is its own: the two ends of a pair, and an IPv4
+    // socket, are never in each other's way. The random device is one
+    // open file here. The root descriptor locks the root directory, in
+    // the way of `/` opened, and its `close` gives the lock up (found by
+    // review).
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    _ = try ok(flock(pair[0], lock_ex | lock_nb));
+    _ = try ok(flock(pair[1], lock_ex | lock_nb));
+    const sock = try ok(sys(.socket, 2, 1, 0, 0));
+    _ = try ok(flock(sock, lock_ex | lock_nb));
+    _ = try ok(flock(sock, lock_un));
+    close(sock);
+    try testing.expectEqual(errOf(.BADF), flock(sock, lock_ex));
+    const root = try open("/", o_rdonly | o_directory);
+    defer close(root);
+    const root_fd: usize = @intCast(tardis.syscall_root_fd);
+    _ = try ok(flock(root_fd, lock_ex | lock_nb));
+    try testing.expectEqual(errOf(.AGAIN), flock(root, lock_sh | lock_nb));
+    close(root_fd);
+    _ = try ok(flock(root, lock_ex | lock_nb));
+    try testing.expectEqual(errOf(.AGAIN), flock(root_fd, lock_sh | lock_nb));
+    _ = try ok(flock(root, lock_un));
+    const random = try open("/dev/urandom", o_rdonly);
+    defer close(random);
+    _ = try ok(flock(random, lock_sh));
+    try testing.expectEqual(errOf(.INVAL), flock(random, lock_sh | lock_ex));
+}
+
+var waited_lock: isize = -1;
+
+fn waitsForPipeLock(fd: usize) void {
+    waited_lock = flock(fd, lock_ex);
+}
+
+/// Found by review: a call that waits through a descriptor closed meanwhile
+/// takes the lock for its open file, which a duplicate keeps.
+fn flocksThroughClosedDescriptor(env: *Env) !void {
+    const p = try pipe2(0);
+    const r = fdu(p[0]);
+    const w = fdu(p[1]);
+    defer close(w);
+    const d = try ok(sys(.dup, r, 0, 0, 0));
+    _ = try ok(flock(w, lock_ex));
+    waited_lock = -1;
+    var waiter = try env.io.concurrent(waitsForPipeLock, .{r});
+    sleepsMs(1);
+    close(r);
+    _ = try ok(flock(w, lock_un));
+    waiter.await(env.io);
+    try testing.expectEqual(@as(isize, 0), waited_lock);
+    try testing.expectEqual(errOf(.AGAIN), flock(w, lock_sh | lock_nb));
+    close(d);
+    _ = try ok(flock(w, lock_sh | lock_nb));
+}
+
+test "system-call mode: flock of a pipe, a socket, an eventfd, a timerfd, an epoll set, the root and the random device, as Linux locks their inodes" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, flocksObjects, .{ .iterations = 20, .mode = .syscalls });
+    try tardis.check(gpa, flocksThroughClosedDescriptor, .{ .iterations = 20, .mode = .syscalls });
+}
+
+const futex_wait_private = 128;
+const futex_wake_op_private = 5 | 128;
+
+fn futexOp(op: u32, cmp: u32, oparg: u32, cmparg: u32) usize {
+    return (op << 28) | (cmp << 24) | ((oparg & 0xfff) << 12) | (cmparg & 0xfff);
+}
+
+var woke: u32 = 0;
+
+fn waitsOnWord(word: *u32, val: u32) void {
+    if (sys6(.futex, @intFromPtr(word), futex_wait_private, val, 0, 0, 0) == 0) woke += 1;
+}
+
+fn wakeOp(one: *u32, two: *u32, encoded: usize) isize {
+    return sys6(.futex, @intFromPtr(one), futex_wake_op_private, 1, 1, @intFromPtr(two), encoded);
+}
+
+fn wakesOp(env: *Env) !void {
+    var one: u32 = 0;
+    var two: u32 = 5;
+    // With no waiters: the second word changes, no one is woken.
+    try testing.expectEqual(@as(isize, 0), wakeOp(&one, &two, futexOp(0, 0, 7, 5)));
+    try testing.expectEqual(@as(u32, 7), two);
+    // Each operation, and the shift.
+    _ = try ok(wakeOp(&one, &two, futexOp(1, 0, 3, 0))); // ADD
+    try testing.expectEqual(@as(u32, 10), two);
+    _ = try ok(wakeOp(&one, &two, futexOp(2, 0, 0x21, 0))); // OR
+    try testing.expectEqual(@as(u32, 0x2B), two);
+    _ = try ok(wakeOp(&one, &two, futexOp(3, 0, 0x3, 0))); // ANDN
+    try testing.expectEqual(@as(u32, 0x28), two);
+    _ = try ok(wakeOp(&one, &two, futexOp(4, 0, 0xFF, 0))); // XOR
+    try testing.expectEqual(@as(u32, 0xD7), two);
+    _ = try ok(wakeOp(&one, &two, futexOp(8, 0, 4, 0))); // SET, shifted: 1 << 4
+    try testing.expectEqual(@as(u32, 16), two);
+    // A negative argument, sign-extended: ADD -1.
+    _ = try ok(wakeOp(&one, &two, futexOp(1, 0, 0xFFF, 0)));
+    try testing.expectEqual(@as(u32, 15), two);
+
+    // Waiters on both words: the second's are woken when its old value
+    // passes the comparison, not otherwise.
+    woke = 0;
+    var a = try env.io.concurrent(waitsOnWord, .{ &one, 0 });
+    var b = try env.io.concurrent(waitsOnWord, .{ &two, 15 });
+    sleepsMs(1);
+    // Old value 15 > 20 fails: only the first word's waiter.
+    try testing.expectEqual(@as(isize, 1), wakeOp(&one, &two, futexOp(0, 4, 15, 20)));
+    a.await(env.io);
+    try testing.expectEqual(@as(u32, 1), woke);
+    // Old value 15 < 20 passes.
+    try testing.expectEqual(@as(isize, 1), wakeOp(&one, &two, futexOp(0, 2, 15, 20)));
+    b.await(env.io);
+    try testing.expectEqual(@as(u32, 2), woke);
+    // Waiters on both, woken by one call.
+    woke = 0;
+    one = 0;
+    two = 3;
+    a = try env.io.concurrent(waitsOnWord, .{ &one, 0 });
+    b = try env.io.concurrent(waitsOnWord, .{ &two, 3 });
+    sleepsMs(1);
+    try testing.expectEqual(@as(isize, 2), wakeOp(&one, &two, futexOp(0, 0, 4, 3)));
+    a.await(env.io);
+    b.await(env.io);
+    try testing.expectEqual(@as(u32, 2), woke);
+    // A count of 0 wakes one, as Linux's counting does (found by review).
+    woke = 0;
+    a = try env.io.concurrent(waitsOnWord, .{ &one, 0 });
+    sleepsMs(1);
+    try testing.expectEqual(@as(isize, 1), sys6(.futex, @intFromPtr(&one), 1 | 128, 0, 0, 0, 0)); // FUTEX_WAKE, 0
+    a.await(env.io);
+    try testing.expectEqual(@as(u32, 1), woke);
+    // The real-time clock is for a wait only.
+    try testing.expectEqual(errOf(.NOSYS), sys6(.futex, @intFromPtr(&one), futex_wake_op_private | 256, 1, 1, @intFromPtr(&two), futexOp(0, 0, 0, 0)));
+
+    // Linux's errors: an unknown operation leaves the word, an unknown
+    // comparison has changed it; a second word out of line.
+    two = 1;
+    try testing.expectEqual(errOf(.NOSYS), wakeOp(&one, &two, futexOp(5, 0, 9, 0)));
+    try testing.expectEqual(@as(u32, 1), two);
+    try testing.expectEqual(errOf(.NOSYS), wakeOp(&one, &two, futexOp(0, 6, 9, 0)));
+    try testing.expectEqual(@as(u32, 9), two);
+    try testing.expectEqual(errOf(.INVAL), sys6(.futex, @intFromPtr(&one), futex_wake_op_private, 1, 1, @intFromPtr(&two) + 1, futexOp(0, 0, 9, 0)));
+}
+
+test "system-call mode: FUTEX_WAKE_OP changes the second word and wakes on both as its comparison says" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    // The counts woken are what is tested: no spurious wakeups.
+    try tardis.check(gpa, wakesOp, .{ .iterations = 20, .mode = .syscalls, .faults = .{ .spurious_wakeup_ppm = 0 } });
+}
+
+fn setsTicksLater(fd: usize) void {
+    sleepsMs(5);
+    const ticks: u64 = 4;
+    _ = sys(.ioctl, fd, 0x40085400, @intFromPtr(&ticks), 0);
+}
+
+fn setsTicks(env: *Env) !void {
+    const t = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    defer close(t);
+    var ticks: u64 = 3;
+    _ = try ok(sys(.ioctl, t, 0x40085400, @intFromPtr(&ticks), 0)); // TFD_IOC_SET_TICKS
+    var got: u64 = 0;
+    try testing.expectEqual(@as(isize, 8), sys(.read, t, @intFromPtr(&got), 8, 0));
+    try testing.expectEqual(@as(u64, 3), got);
+    ticks = 0;
+    try testing.expectEqual(errOf(.INVAL), sys(.ioctl, t, 0x40085400, @intFromPtr(&ticks), 0));
+    try testing.expectEqual(errOf(.FAULT), sys(.ioctl, t, 0x40085400, 0, 0));
+    // A reader of a disarmed timer waits until the count is set.
+    var setter = try env.io.concurrent(setsTicksLater, .{t});
+    try testing.expectEqual(@as(isize, 8), sys(.read, t, @intFromPtr(&got), 8, 0));
+    try testing.expectEqual(@as(u64, 4), got);
+    setter.await(env.io);
+    // A periodic timer five periods past: the count set replaces the
+    // first expiry, and the read adds the four after it, as Linux's
+    // (found by review).
+    const every = spec(10 * ms_ns, 10 * ms_ns);
+    _ = try ok(sys(.timerfd_settime, t, 0, @intFromPtr(&every), 0));
+    sleepsMs(55);
+    ticks = 4;
+    _ = try ok(sys(.ioctl, t, 0x40085400, @intFromPtr(&ticks), 0));
+    try testing.expectEqual(@as(isize, 8), sys(.read, t, @intFromPtr(&got), 8, 0));
+    try testing.expectEqual(@as(u64, 8), got);
+}
+
+test "system-call mode: TFD_IOC_SET_TICKS sets a timer's count of expiries and wakes its reader" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, setsTicks, .{ .iterations = 10, .mode = .syscalls });
+}
+
+fn sendsMoreOnStreams(env: *Env) !void {
+    _ = env;
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(listener);
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 9555);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 4, 0, 0));
+    const client = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(client);
+    _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    const server = try ok(sys(.accept, listener, 0, 0, 0));
+    defer close(server);
+    // MSG_MORE: the bytes still arrive, in order, whole.
+    try testing.expectEqual(@as(isize, 2), sys6(.sendto, client, @intFromPtr("ab"), 2, 0x8000, 0, 0));
+    const out = [_]Iovec2{vec("cd")};
+    const msg: Msghdr = .{ .iov = @intFromPtr(&out), .iovlen = 1 };
+    try testing.expectEqual(@as(isize, 2), sys(.sendmsg, client, @intFromPtr(&msg), 0x8000, 0));
+    try testing.expectEqual(@as(isize, 2), sys6(.sendto, client, @intFromPtr("ef"), 2, 0, 0, 0));
+    var buf: [6]u8 = undefined;
+    try testing.expectEqual(@as(isize, 6), sys6(.recvfrom, server, @intFromPtr(&buf), 6, 0x100, 0, 0)); // MSG_WAITALL
+    try testing.expectEqualStrings("abcdef", &buf);
+    // And on a pair, where it changes nothing.
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    try testing.expectEqual(@as(isize, 2), sys6(.sendto, pair[0], @intFromPtr("gh"), 2, 0x8000, 0, 0));
+    try testing.expectEqual(@as(isize, 2), sys(.sendmsg, pair[0], @intFromPtr(&msg), 0x8000, 0));
+    var two: [4]u8 = undefined;
+    try testing.expectEqual(@as(isize, 4), sys6(.recvfrom, pair[1], @intFromPtr(&two), 4, 0x100, 0, 0));
+    try testing.expectEqualStrings("ghcd", &two);
+}
+
+test "system-call mode: MSG_MORE on a stream sends at once, the same bytes in the same order" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, sendsMoreOnStreams, .{ .iterations = 20, .mode = .syscalls });
+}

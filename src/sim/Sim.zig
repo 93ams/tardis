@@ -3347,6 +3347,15 @@ fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) 
 
 fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
     const s = fromUserdata(userdata);
+    _ = s.futexWakeNoYield(ptr, max_waiters);
+    s.maybeYield();
+}
+
+/// Wakes up to `max_waiters` tasks waiting on `ptr`, and gives no other
+/// task a turn: what system-call mode's `FUTEX_WAKE_OP` needs to wake on
+/// two words in one step, as Linux's does under both locks. The number
+/// woken.
+pub fn futexWakeNoYield(s: *Sim, ptr: *const u32, max_waiters: u32) u32 {
     const addr = @intFromPtr(ptr);
     var woken: u32 = 0;
     while (woken < max_waiters) {
@@ -3367,7 +3376,7 @@ fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
         woken += 1;
     }
     s.record(.futex_wake, woken, max_waiters, 0, "");
-    s.maybeYield();
+    return woken;
 }
 
 // --- time and randomness ---------------------------------------------------

@@ -265,7 +265,9 @@ A pair of connected sockets (`socketpair`, Unix domain, stream) is
 answered, and so are named Unix-domain stream sockets, on a path or an
 abstract name (revision 145): Rust's `UnixListener` and `UnixStream`
 are tested. A datagram Unix-domain socket is not. A simulated file can be locked with
-`flock` (revision 139), as `std.Io.File.lock` and lockfile helpers do,
+`flock` (revision 139), as `std.Io.File.lock` and lockfile helpers do
+(and so can a pipe, a socket, an eventfd, a timerfd or an epoll set,
+revision 155),
 and with open-file-description byte-range locks (`F_OFD_SETLK`), each
 in virtual time. A simulated file can be mapped (`mmap`,
 shared or private; revision 123), which SQLite's WAL mode needs.

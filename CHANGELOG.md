@@ -5,6 +5,53 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 155 (core: flock beyond files, FUTEX_WAKE_OP, TFD_IOC_SET_TICKS and MSG_MORE in system-call mode)
+
+Four calls that were strays in system-call mode, each small: a lock on something other than a file, an older glibc's condition-variable wake, a timer's count set by checkpoint-and-restore tools, and a send hint.
+
+**What it is.**
+- `flock` of a pipe, a socket pair or Unix-domain socket, an eventfd, a timerfd or an epoll set (`src/sim/sysfd.zig`, `flock`). Linux locks the inode, and what shares one decides who waits for whom:
+  - the two ends of a pipe share theirs;
+  - every eventfd, timerfd and epoll set of a machine shares one (`anon_inode_getfile`);
+  - a socket's is its own, so its locks never wait.
+  - Locks are held by the open file, kept by a `dup`, gone with the last descriptor or the node's crash, and waited for in virtual time.
+- `flock` of the root descriptor locks the root directory, in the way of an `open` of `/`, and its `close` gives the lock up. Of an IPv4 socket or the random device it always succeeds (`src/sim/sysemu.zig`).
+- `FUTEX_WAKE_OP` (`sysemu.zig`, `wakeOp`), as Linux's `futex_wake_op`:
+  - the five operations and the shift, and the six comparisons, with signed twelve-bit arguments;
+  - `ENOSYS` for an unknown operation before the word changes, and for an unknown comparison after it has;
+  - both wakes in one step, before another task runs (`Sim.futexWakeNoYield`).
+- `ioctl(TFD_IOC_SET_TICKS)` on a timerfd (`sysfd.zig`) sets the count of expiries not yet read and wakes a reader. On a periodic timer the count replaces the first expiry since the last read, and the read adds the periods after it, as Linux's does.
+- `MSG_MORE` on an IPv4 stream and on a pair (`src/sim/sysnet.zig`, `sysfd.zig`) sends at once. On a datagram socket it is still a stray, since it joins sends into one datagram.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- the pipe's ends in each other's way, a duplicate sharing its open file, a lock gone with its last descriptor, and a wait of 9 ms in virtual time;
+- an eventfd, a timerfd and an epoll set in each other's way; a pair's ends and an IPv4 socket never; the root descriptor against `/` opened, and its `close`; `EINVAL` and `EBADF`;
+- a lock taken by a call whose descriptor was closed while it waited, kept by a duplicate;
+- each `FUTEX_WAKE_OP` operation and the shift, a negative argument, waiters on either word and on both, the errors;
+- `TFD_IOC_SET_TICKS` read back, waking a reader, on a timer five periods past, and its errors;
+- `MSG_MORE` on a TCP stream and a pair: the same bytes, in order.
+
+**Review.** A fresh reviewer found eight problems. Fixed and tested:
+- a lock was lost when the descriptor its call waited through was closed while a duplicate kept the open file;
+- the two `FUTEX_WAKE_OP` wakes could have another task run between them;
+- the root descriptor's lock was never recorded, so it was in nobody's way;
+- `TFD_IOC_SET_TICKS` on a periodic timer dropped the periods missed.
+
+Fixed, as Linux's:
+- a wake count of 0 or below zero wakes one, on `FUTEX_WAKE` too;
+- the second count is the low 32 bits;
+- `FUTEX_CLOCK_REALTIME` with anything but a wait is `ENOSYS`;
+- a private `FUTEX_WAKE_OP` at address 0 with an unknown operation is `ENOSYS`.
+
+The `MSG_MORE` claim was corrected (below).
+
+Verified: Linux (WSL2, kernel 6.18), all 41 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (84 of 84). Not run: release builds and `-Dsec`.
+
+**Limits.**
+- Linux holds back a short `MSG_MORE` send until a send without the flag. A program that sends with it and then waits for an answer stalls on Linux, and not here.
+- Two `open`s of `/dev/urandom` are one open file here, so their locks never conflict.
+- A bad pointer given to these calls crashes inside the handler rather than failing with `EFAULT`, as elsewhere in system-call mode.
+
 ## Revision 153 (core: SO_SNDTIMEO ends a blocking connect in system-call mode)
 
 A program bounds how long it waits to connect by setting `SO_SNDTIMEO` before a blocking `connect`. In system-call mode the timeout was ignored: a connect to a node cut off by a partition waited out the model's own connect timeout (10 seconds by default).
