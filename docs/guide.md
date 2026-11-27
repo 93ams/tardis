@@ -443,6 +443,43 @@ fn scenario(env: *Env, variant: Variant) !void {
 The pattern is always the same: do the work, cut the power, then check
 what the program promised about its files.
 
+**A crash in the middle of the work.** `crashAndReboot` crashes where
+the body calls it, between two steps of the work. To crash inside the
+work, at a moment the simulator picks, arm a crash with
+`env.crashAt(.{})` and run the work on a task. The node crashes as one
+of that task's file operations begins (an open, read, write, sync or
+metadata change made through `env.io`), the task never returns from it,
+every task of the node is dropped, and the body goes on. From
+[`src/tests/crashat_test.zig`](../src/tests/crashat_test.zig):
+
+```zig
+    env.crashAt(.{ .within = 30 });
+    var group: Io.Group = .init;
+    try group.concurrent(env.io, workload, .{env});
+    try group.await(env.io);
+    if (env.crashCount() > 0) {
+        // check what survived
+    }
+```
+
+Which operation is drawn from the seed among the first `within` (100),
+or set with `.after_file_ops = n` (the crash comes as operation `n + 1`
+begins; an operation is one call to the `Io`, so a write that comes back
+short and is written again is two). `.mode` is drawn unless set, and
+`.node` is 0 unless set. Shrinking moves a drawn crash to the earliest
+operation that still fails. Wait for the work with a `std.Io.Group`: its
+`await` returns once its tasks are dropped. Not with an `io.async`
+future: one the crash dropped is never filled in, so a body already
+waiting in its `await` deadlocks, and one that awaits it afterwards
+panics in a safe build. The body's operations are not counted, nor a
+daemon's (chaos's nemesis among them), though the crash drops the
+node's daemons too. In system-call mode the code's own file system calls
+count, and the crash can come inside one. If the work makes fewer
+operations than were drawn nothing crashes (`env.crashArmed()` is then
+still true); an armed crash stays armed across `crashAndReboot`. The
+crash closes the node's files, the body's own among them as with
+`crashAndReboot`: a body waiting for a lock wakes, and its call fails.
+
 ### Personas
 
 A persona is a model of one filesystem. `Options.personas` lists the

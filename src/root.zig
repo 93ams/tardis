@@ -736,7 +736,43 @@ pub const Env = struct {
         return env.sim.now_ns;
     }
 
-    /// Crashes so far in this run (`crashAndReboot` and injected ones).
+    /// When `crashAt` crashes its node.
+    pub const CrashAt = struct {
+        /// The node crashes as the file operation after this many begins:
+        /// 0 is the next one. An operation is one call to the `Io`, so a
+        /// write that comes back short and is written again is two. Null: drawn from 0 to `within - 1`, from
+        /// the seed, so shrinking moves the crash towards the first one.
+        after_file_ops: ?u32 = null,
+        within: u32 = 100,
+        /// Null: drawn, a power loss or a process crash.
+        mode: ?CrashMode = null,
+        node: NodeId = 0,
+    };
+
+    /// Arms a crash of `at.node` at a file operation (open, read, write,
+    /// sync, or a metadata change, through `env.io`, or a file system call
+    /// in system-call mode) of a task of that node other than the body and
+    /// the daemons: the crash comes as that operation begins, in the task
+    /// making it, which never returns from it. Every task of the node is
+    /// dropped as in `crashNode`, daemons too, the body excepted, and the
+    /// node reboots; `crashCount` counts it. Run the workload on a task,
+    /// and wait for it with a `std.Io.Group`, whose `await` returns once
+    /// its tasks are dropped. Not with an `io.async` future: one the crash
+    /// dropped is never filled in, so a body already in its `await` waits
+    /// for ever (`error.Deadlock`), and one that awaits it afterwards
+    /// panics in a safe build. If too few operations come, nothing crashes
+    /// (`crashArmed` says so); the armed crash stays armed across a
+    /// `crashAndReboot`, and a second call replaces it.
+    pub fn crashAt(env: *Env, at: CrashAt) void {
+        env.sim.armCrash(at.node, at.after_file_ops, at.within, at.mode);
+    }
+
+    /// Whether a crash armed by `crashAt` has yet to come.
+    pub fn crashArmed(env: *const Env) bool {
+        return env.sim.crashArmed();
+    }
+
+    /// Crashes so far in this run (`crashAndReboot`, `crashAt` and injected ones).
     pub fn crashCount(env: *const Env) u32 {
         return env.sim.crash_count;
     }
@@ -3843,4 +3879,5 @@ test {
     _ = @import("tests/poison_test.zig");
     _ = @import("tests/leak_report_test.zig");
     _ = @import("tests/tasklocal_test.zig");
+    _ = @import("tests/crashat_test.zig");
 }

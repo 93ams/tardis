@@ -355,6 +355,9 @@ auto_chaos: ?@import("../root.zig").Chaos,
 heal_at_ns: u64,
 /// First error returned by a `spawnOn` task this run.
 daemon_error: ?anyerror,
+/// A crash armed by `Env.crashAt`: the node, the file operations still to
+/// go before it, and how it crashes.
+crash_at: ?CrashArm = null,
 /// While allocations are tracked (`trackAllocations`): the nodes whose
 /// live allocations a leak check found, one bit each, for the report
 /// printed after the run.
@@ -656,6 +659,7 @@ fn fromUserdata(userdata: ?*anyopaque) *Sim {
 
 pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     tls_sim = s;
+    s.crash_at = null;
     // The variables of the thread that runs it.
     s.task_copies.beginRun();
     s.seed = seed;
@@ -1107,6 +1111,8 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     if (s.tasks[me].children != 0 or s.tasks[me].stores_len != 0 or s.daemons_spawned != 0) return false;
     if (s.daemon_error != null or s.deadlocked or s.chaos_active or s.heal_at_ns != 0) return false;
     if (s.boot_count != 1 or s.crash_count != 0) return false;
+    // Nor is a crash setup armed (`Env.crashAt`).
+    if (s.crash_at != null) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
     // Programs registered by setup, processes and pipes are not in a snapshot.
     if (s.programs_len != 0 or !s.pipes.pristine()) return false;
@@ -2070,7 +2076,7 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     }
     sysemu.beforeCrash(s, null, mode);
     for (s.nodes, 0..) |*n, i| s.crashVfs(&n.vfs, @intCast(i), mode);
-    s.dropTasks(null);
+    s.dropTasks(null, null);
     s.net.reset();
     s.resetProcs(false);
     sysemu.dropNode(null);
@@ -2102,12 +2108,14 @@ fn crashVfs(s: *Sim, v: *vfs_mod.Vfs, node: NodeId, mode: CrashMode) void {
 
 /// Drops every task (on `node`, or on every node when null) except the root
 /// and the caller, without running them further.
-fn dropTasks(s: *Sim, node: ?NodeId) void {
+/// Drops the tasks of `node` (every node when null), except the driver, the
+/// running task and `spare`.
+fn dropTasks(s: *Sim, node: ?NodeId, spare: ?TaskId) void {
     // Dropped group members no longer count as pending, so a surviving
     // `group.await` returns instead of hanging. Writing to a group that lived
     // on a dropped stack is harmless: stacks stay mapped for the Sim's lifetime.
     for (s.tasks, 0..) |*t, i| {
-        if (i == 0 or i == s.current) continue;
+        if (i == 0 or i == s.current or (spare != null and i == spare.?)) continue;
         if (t.state == .free or t.state == .finished) continue;
         if (node) |n| if (t.node != n) continue;
         const g = t.group orelse continue;
@@ -2120,7 +2128,7 @@ fn dropTasks(s: *Sim, node: ?NodeId) void {
     }
     // Under `check`, the root is the driver; it stays blocked on the control fiber.
     for (s.tasks, 0..) |*t, i| {
-        if (i == 0 or i == s.current) continue;
+        if (i == 0 or i == s.current or (spare != null and i == spare.?)) continue;
         if (t.state == .free) continue;
         if (node) |n| if (t.node != n) continue;
         s.noteDropped(t);
@@ -2140,9 +2148,17 @@ pub fn crashNode(s: *Sim, node: NodeId, mode: CrashMode) void {
     if (!body and s.tasks[s.current].node == node) {
         @panic("tardis: crashNode called from a task on the node being crashed");
     }
+    s.crashNodeSparing(node, mode, null);
+}
+
+/// `crashNode`, sparing `spare` as well as the running task.
+fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void {
     sysemu.beforeCrash(s, node, mode);
     s.crashVfs(&s.nodes[node].vfs, node, mode);
-    s.dropTasks(node);
+    s.dropTasks(node, spare);
+    // The crash closed the node's files and with them their locks: a task
+    // that waits for one (the body, spared) looks again.
+    s.wakeBlocked(.lock);
     for (&s.procs) |*p| {
         if (p.used and p.node == node) p.used = false;
     }
@@ -2462,7 +2478,72 @@ pub fn generator(s: *Sim) fuzz.Generator {
 // ===========================================================================
 // Fault helpers
 
+pub const CrashArm = struct { node: NodeId, left: u32, mode: CrashMode };
+
+/// `Env.crashAt`: node `node` crashes as a task of it (not the body, not
+/// the driver) begins a file operation, after `after` such operations
+/// have begun (drawn from 0 to `within - 1` when null), in `mode` (drawn
+/// when null). Replaces a crash armed before and not yet come.
+pub fn armCrash(s: *Sim, node: NodeId, after: ?u32, within: u32, mode: ?CrashMode) void {
+    assert(node < s.nodes.len);
+    const left: u32 = after orelse @intCast(s.decider.range(.fault, 0, @max(within, 1) - 1));
+    const m = mode orelse if (s.decider.boolean(.fault)) CrashMode.power_loss else CrashMode.process_crash;
+    s.crash_at = .{ .node = node, .left = left, .mode = m };
+    s.record(.note, node, left, @intFromEnum(m), "crash armed");
+}
+
+/// Whether a crash armed by `armCrash` has yet to come.
+pub fn crashArmed(s: *const Sim) bool {
+    return s.crash_at != null;
+}
+
+/// A file operation begins in the running task: the armed crash counts it,
+/// and comes now if it is due.
+fn crashCountdown(s: *Sim) void {
+    const c = &(s.crash_at orelse return);
+    if (s.current == 0 or s.current == s.control) return;
+    // Nor a daemon's (chaos's nemesis, `spawnOn`): the work is what crashes.
+    if (s.tasks[s.current].daemon) return;
+    if (s.tasks[s.current].node != c.node) return;
+    if (c.left > 0) {
+        c.left -= 1;
+        return;
+    }
+    s.crashFromTask(c.node, c.mode);
+}
+
+/// The node crashes in the middle of the running task's operation: its
+/// tasks are dropped, this one too, the body is spared, and the node
+/// reboots. Does not return to the operation.
+fn crashFromTask(s: *Sim, node: NodeId, mode: CrashMode) noreturn {
+    s.crash_at = null;
+    const id = s.current;
+    s.crashNodeSparing(node, mode, s.control);
+    s.crash_count += 1;
+    // The task itself, as `dropTasks` drops the others; its stack is left
+    // once the switch below is made, and a later spawn reuses it.
+    const t = &s.tasks[id];
+    if (t.group) |g| {
+        t.group = null;
+        g.state -|= 1;
+        if (g.state == 0) {
+            g.token.store(null, .release);
+            s.wakeGroupWaiters(g);
+        }
+    }
+    // Inside a system call of system-call mode, as a switch would note.
+    t.in_call = syscalls.parkedInCall(syscalls.selectorSave());
+    s.noteDropped(t);
+    s.freeTask(id);
+    s.reschedule();
+    unreachable; // a dropped task is never resumed
+}
+
 fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
+    switch (op) {
+        .open, .read, .write, .sync, .metadata => if (s.crash_at != null) s.crashCountdown(),
+        else => {},
+    }
     if (s.plan.takeTargeted(op)) |err| {
         s.record(.fault, @backingInt(op), 1, 0, @errorName(err));
         return fault.castError(E, err);
