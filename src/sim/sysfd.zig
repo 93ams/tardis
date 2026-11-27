@@ -43,8 +43,9 @@
 //!   `MSG_WAITALL`; not a look that waits for all),
 //!   `sendto` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_MORE`, which changes
 //!   nothing on this kind of socket), `recvmsg` and `sendmsg`
-//!   (the same flags but `MSG_PEEK`, and no ancillary data; `sendmmsg`
-//!   and `recvmmsg` are `sysemu.zig`'s), `shutdown`, `getsockname`
+//!   (the same flags but `MSG_PEEK`; `sendmmsg` and `recvmmsg` are
+//!   `sysemu.zig`'s) with descriptors passed (`SCM_RIGHTS`, revision 158,
+//!   below), `shutdown`, `getsockname`
 //!   and `getpeername` (unnamed), `setsockopt` (`SO_RCVTIMEO` and
 //!   `SO_SNDTIMEO`, which expire in virtual time; any other is accepted
 //!   and changes nothing) and `getsockopt` for those two, `SO_ERROR`,
@@ -112,11 +113,36 @@
 //!   client the end where Linux gives `ECONNRESET`; `bind` of a connected
 //!   socket with no name of its own is stray.
 //!
+//! Descriptors passed (`SCM_RIGHTS`, revision 158). A `sendmsg` on a
+//! pair, or a connected Unix-domain socket, takes a second descriptor of
+//! each number it names, as Linux's `scm_send` takes a reference: what
+//! they name stays open while the message waits, whatever the sender
+//! closes. They go with the message's first byte. The read that reaches
+//! it receives them, and goes no further than that message's data, as
+//! Linux's read stops after the buffer that held them. A `recvmsg` gives
+//! each the lowest number free, into one `SCM_RIGHTS` message, as many as
+//! its buffer holds; the rest are closed and `MSG_CTRUNC` is set, as when
+//! no number is free. Any other read closes them, as Linux's does. Those
+//! of a message never read are closed when its reading end closes. As
+//! Linux's: 253 at most a message (`EINVAL`); a number not open is
+//! `EBADF`; a message of another level is passed over; a message of no
+//! bytes passes nothing. A message whose socket can no longer be read
+//! by anyone (its every reading descriptor is itself in a message: a
+//! socket passed through itself, or round a cycle) has what it holds
+//! closed, as Linux's collector does, here at the next `close`. The
+//! descriptors attach where the message's first byte is written, so a
+//! sender that waits for room is not overtaken by another's bytes.
+//! Divergences: 32 messages with descriptors may wait in a run at once
+//! (`ETOOMANYREFS` past them); each descriptor in a message takes one of
+//! the simulator's own while it waits (a file's of the 64 duplicates,
+//! `sysemu.dups_max`; a pipe's or a socket's of the 128 here, `slots_max`;
+//! an IPv4 socket's of `sysnet`'s), so a message of many may fail with
+//! `EMFILE` where Linux's takes plain references.
+//!
 //! Not emulated (stray): a pair of datagram or `SOCK_SEQPACKET` sockets;
-//! a `sendmsg` on a pair that carries ancillary data, so no descriptor or
-//! credential is passed through one (`sendmsg` and `recvmsg` without it
-//! are `writev` and `readv` with flags, revision 120), and
-//! `SO_PEERCRED`; an epoll descriptor inside an epoll set or a
+//! credentials passed (`SCM_CREDENTIALS`); a look (`MSG_PEEK`) by
+//! `recvmsg`; a descriptor of a standard descriptor that is still the
+//! test's; an epoll descriptor inside an epoll set or a
 //! `poll`; a regular file in an epoll set fails with `EPERM`, as on Linux;
 //! `O_DIRECT` pipes; `splice`, `tee`, `F_SETPIPE_SZ`. (`dup2`, `dup3`
 //! and the numbers a program sees are `sysemu.zig`'s: the descriptors
@@ -191,7 +217,110 @@ const Pipe = struct {
     shut: bool = false,
     /// Which pipe it is: its index is used again once it is freed.
     serial: u32 = 0,
+    /// Bytes ever written to it and read from it: where a message's
+    /// descriptors are (`Rights.at`).
+    written: u64 = 0,
+    consumed: u64 = 0,
 };
+
+// --- descriptors in a message (revision 158) -----------------------------------
+
+/// `SCM_MAX_FD`: the most descriptors one `sendmsg` passes.
+pub const rights_fds_max = 253;
+/// Messages with descriptors not yet received, over the run.
+pub const rights_max = 32;
+
+/// The descriptors one `sendmsg` passed on a pair, as Linux keeps them
+/// with the first buffer of that message: at the byte where its data
+/// begins in the pipe, for `len` bytes. Each is a descriptor of the
+/// simulator's own (`sysemu.passDescriptor`), with no number, which keeps
+/// what it names open until it is received or dropped.
+const Rights = struct {
+    used: bool = false,
+    pipe: u8 = 0,
+    serial: u32 = 0,
+    at: u64 = 0,
+    len: u64 = 0,
+    count: u16 = 0,
+    /// Which message it is: a send that waited finds its own by it.
+    id: u32 = 0,
+    /// Its first byte is in the pipe (`at` says where): until then no
+    /// read can reach it, whoever else writes meanwhile.
+    attached: bool = false,
+    fds: [rights_fds_max]i32 = undefined,
+
+    fn live(r: *const Rights) bool {
+        return r.used and pipes[r.pipe].used and pipes[r.pipe].serial == r.serial;
+    }
+
+    fn reachable(r: *const Rights) bool {
+        return r.live() and r.attached;
+    }
+};
+
+threadlocal var rights: [rights_max]Rights = @splat(.{});
+threadlocal var rights_ids: u32 = 0;
+
+/// The message with descriptors whose data begins in `[from, to)` of the
+/// pipe, the first such.
+fn rightsIn(index: usize, from: u64, to: u64) ?*Rights {
+    var best: ?*Rights = null;
+    for (&rights) |*r| {
+        if (!r.reachable() or r.pipe != index or r.at < from or r.at >= to) continue;
+        if (best == null or r.at < best.?.at) best = r;
+    }
+    return best;
+}
+
+/// Closes a message's descriptors, never received.
+fn dropRights(s: *Sim, r: *Rights) void {
+    const n = r.count;
+    var fds: [rights_fds_max]i32 = undefined;
+    @memcpy(fds[0..n], r.fds[0..n]);
+    // Free first: a descriptor closed here may be a pair end whose own
+    // messages are dropped in turn.
+    r.* = .{};
+    for (fds[0..n]) |fd| sysemu.dropDescriptor(s, fd);
+}
+
+/// A pipe no one reads any more (its reading end closed, as Linux purges
+/// a socket's queue when it is closed) has its messages' descriptors
+/// closed.
+fn purgeRights(s: *Sim) void {
+    var again = true;
+    while (again) {
+        again = false;
+        for (&rights) |*r| {
+            if (!r.used) continue;
+            if (!r.live() or pipes[r.pipe].readers == 0 or unreachable_(r.pipe)) {
+                dropRights(s, r);
+                again = true;
+            }
+        }
+    }
+}
+
+/// Linux's collector of Unix-domain sockets (`unix_gc`): a pipe whose
+/// every reading descriptor is itself in a message waiting to be read
+/// (a socket passed through itself, or round a cycle) can never be read,
+/// and what its messages hold is closed.
+fn unreachable_(index: usize) bool {
+    var any = false;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind != .pair or slot.object != index) continue;
+        any = true;
+        if (!inFlight(fdOf(i))) return false;
+    }
+    return any;
+}
+
+fn inFlight(fd: i32) bool {
+    for (&rights) |*r| {
+        if (!r.used) continue;
+        for (r.fds[0..r.count]) |x| if (x == fd) return true;
+    }
+    return false;
+}
 
 /// An eventfd's counter, and how many descriptors it has.
 const Counter = struct {
@@ -309,6 +438,7 @@ pub fn reset() void {
     timers = @splat(.{});
     unixes = @splat(.{});
     locks = @splat(.{});
+    rights = @splat(.{});
     autobinds = 0;
     for (&epolls) |*e| e.* = .{};
     epoll_count = 0;
@@ -322,6 +452,10 @@ pub fn dropNode(node: ?u16) void {
         if (node) |n| if (slot.node != n) continue;
         release(@intCast(i));
     }
+    // What the messages of a gone pipe held went with the node's crash.
+    for (&rights) |*r| if (r.used and !r.live()) {
+        r.* = .{};
+    };
 }
 
 pub fn isFd(fd: i32) bool {
@@ -612,6 +746,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         20 => vectors(s, slot, a[1], a[2], .write, false),
         3 => blk: {
             release(@intCast(fd - fd_base));
+            purgeRights(s);
             s.wakeNetwork();
             break :blk 0;
         },
@@ -764,6 +899,9 @@ const ReadHow = struct {
     /// buffer of a `recvmsg`), or none if null inside; the slot's own if
     /// null.
     deadline: ??u64 = null,
+    /// A `recvmsg`'s: where a message's descriptors go when the read
+    /// reaches them. Any other read closes them, as Linux's does.
+    rights: ?*?*Rights = null,
 };
 
 fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
@@ -786,18 +924,200 @@ fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
             if (slot.gen != gen) return partial(done, .BADF);
         }
         const bytes = pipeBytes(index).?;
-        const n: u32 = @intCast(@min(buf.len - done, p.len));
+        var n: u32 = @intCast(@min(buf.len - done, p.len));
+        // A message with descriptors in what this would read: the read
+        // takes them, and goes no further than that message's data, as
+        // Linux's stops after the buffer that held them.
+        const held = rightsIn(index, p.consumed, p.consumed + n);
+        if (held) |r| n = @intCast(@min(n, r.at + r.len - p.consumed));
         const first = @min(n, pipe_bytes - p.head);
         @memcpy(buf[done..][0..first], bytes[p.head..][0..first]);
         @memcpy(buf[done + first ..][0 .. n - first], bytes[0 .. n - first]);
         if (how.peek) return n;
         p.head = (p.head + n) % pipe_bytes;
         p.len -= n;
+        p.consumed += n;
         done += n;
         touchedPipe(index);
         s.wakeNetwork();
+        if (held) |r| {
+            if (how.rights) |out| out.* = r else dropRights(s, r);
+            return done;
+        }
         if (!how.waitall or done == buf.len) return done;
     }
+}
+
+const cmsghdr_bytes = 16;
+const sol_socket = 1;
+const scm_rights = 1;
+const msg_ctrunc = 0x8;
+
+fn cmsgAlign(n: u64) u64 {
+    return (n + 7) & ~@as(u64, 7);
+}
+
+const Taken = union(enum) { ok, err: E, stray };
+
+/// Reads the descriptors a `sendmsg` passes into `held`, each a second
+/// descriptor of the simulator's own, as Linux's `__scm_send`: every
+/// `SCM_RIGHTS` message adds to them (253 at most, `EINVAL` past that);
+/// a message of another level is passed over; a malformed one, or one
+/// of another type, is `EINVAL`; a number not open is `EBADF`, and what
+/// was taken is given back. Stray: `SCM_CREDENTIALS`, and a standard
+/// descriptor that is still the test's.
+fn takeRights(s: *Sim, msg: *align(1) const sysnet.Msghdr, held: *Rights) Taken {
+    const result = readRights(s, msg, held);
+    if (result != .ok) {
+        for (held.fds[0..held.count]) |fd| sysemu.dropDescriptor(s, fd);
+        held.count = 0;
+    }
+    return result;
+}
+
+fn readRights(s: *Sim, msg: *align(1) const sysnet.Msghdr, held: *Rights) Taken {
+    var off: u64 = 0;
+    const len = msg.controllen;
+    while (off + cmsghdr_bytes <= len) {
+        const at = msg.control + off;
+        const cmsg_len = @as(*align(1) const u64, @ptrFromInt(at)).*;
+        const level = @as(*align(1) const i32, @ptrFromInt(at + 8)).*;
+        const kind = @as(*align(1) const i32, @ptrFromInt(at + 12)).*;
+        if (cmsg_len < cmsghdr_bytes or cmsg_len > len - off) return .{ .err = .INVAL };
+        off += cmsgAlign(cmsg_len);
+        if (level != sol_socket) continue;
+        if (kind == 2) return .stray; // SCM_CREDENTIALS
+        if (kind != scm_rights) return .{ .err = .INVAL };
+        const n = (cmsg_len - cmsghdr_bytes) / 4;
+        if (held.count + n > rights_fds_max) return .{ .err = .INVAL };
+        const ints: [*]align(1) const i32 = @ptrFromInt(at + cmsghdr_bytes);
+        for (ints[0..n]) |number| switch (sysemu.passDescriptor(s, number)) {
+            .fd => |fd| {
+                held.fds[held.count] = fd;
+                held.count += 1;
+            },
+            .err => |e| return .{ .err = e },
+            .stray => return .stray,
+        };
+    }
+    return .ok;
+}
+
+/// A `sendmsg` with descriptors: they go with the message's first byte,
+/// kept until a read reaches it. A message of no bytes passes nothing on
+/// a stream, as Linux's (the descriptors are closed again).
+fn sendRights(s: *Sim, slot: *Slot, msg: *align(1) const sysnet.Msghdr, held: *Rights, dontwait: bool) u64 {
+    var all: u64 = 0;
+    if (msg.iovlen > 0) {
+        const iov: [*]align(1) const Iovec = @ptrFromInt(msg.iov);
+        for (iov[0..msg.iovlen]) |v| all +|= v.len;
+    }
+    const slot_index = for (&rights, 0..) |*r, i| {
+        if (!r.used) break i;
+    } else null;
+    if (all == 0 or slot_index == null) {
+        for (held.fds[0..held.count]) |fd| sysemu.dropDescriptor(s, fd);
+        if (all == 0) return vectors(s, slot, msg.iov, msg.iovlen, .write, dontwait);
+        return fail(.TOOMANYREFS);
+    }
+    const p = &pipes[slot.out];
+    const r = &rights[slot_index.?];
+    r.* = held.*;
+    r.used = true;
+    r.pipe = slot.out;
+    r.serial = p.serial;
+    r.len = all;
+    rights_ids +%= 1;
+    r.id = rights_ids;
+    r.attached = false;
+    const id = r.id;
+    const rc = writeAttached(s, slot, msg.iov, msg.iovlen, dontwait, .{ .r = r, .id = id });
+    // Nothing sent: nothing passed. Sent in part: the message is what
+    // was sent. Unless a read has taken it meanwhile (and its slot is
+    // another message's now).
+    if (r.used and r.id == id) {
+        const sent: u64 = if (@as(i64, @bitCast(rc)) <= 0) 0 else rc;
+        if (sent == 0) dropRights(s, r) else r.len = @min(r.len, sent);
+    }
+    return rc;
+}
+
+/// `writev`'s rule (`vectors`) for a message with descriptors: they are
+/// attached where its first byte is written.
+fn writeAttached(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, attach: Attach) u64 {
+    const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
+    var all: u64 = 0;
+    for (iov) |v| all +|= v.len;
+    if (all <= pipe_atomic_bytes) {
+        var joined: [pipe_atomic_bytes]u8 = undefined;
+        var at: usize = 0;
+        for (iov) |v| {
+            const buf = userBytes(v.base, v.len) orelse return fail(.FAULT);
+            @memcpy(joined[at..][0..buf.len], buf);
+            at += buf.len;
+        }
+        return pipeWriteWith(s, slot, slot.out, joined[0..at], false, dontwait, attach);
+    }
+    const gen = slot.gen;
+    var total: u64 = 0;
+    for (iov) |v| {
+        const buf = userBytes(v.base, v.len) orelse return if (total > 0) total else fail(.FAULT);
+        if (buf.len == 0) continue;
+        const rc = pipeWriteWith(s, slot, slot.out, buf, false, dontwait, attach);
+        if (slot.gen != gen) return if (total > 0) total else rc;
+        if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
+        total += rc;
+        if (rc < buf.len) break;
+    }
+    return total;
+}
+
+/// `recvmsg`'s descriptors: into its control buffer as one `SCM_RIGHTS`
+/// message, each given the lowest number free, as Linux's
+/// `scm_detach_fds`: as many as the buffer holds, the rest closed and
+/// `MSG_CTRUNC` set; with no number free, those not yet given are closed
+/// and `MSG_CTRUNC` set too.
+fn giveRights(s: *Sim, r: *Rights, msg: *align(1) sysnet.Msghdr) void {
+    var held = r.*;
+    r.* = .{};
+    const room: u64 = if (msg.control == 0 or msg.controllen < cmsghdr_bytes) 0 else (msg.controllen - cmsghdr_bytes) / 4;
+    var given: u16 = 0;
+    while (given < held.count and given < room) : (given += 1) {
+        const n = sysemu.receiveDescriptor(s, held.fds[given]) orelse break;
+        @as(*align(1) i32, @ptrFromInt(msg.control + cmsghdr_bytes + 4 * @as(u64, given))).* = @intCast(n);
+    }
+    for (held.fds[given..held.count]) |fd| sysemu.dropDescriptor(s, fd);
+    if (given < held.count) msg.flags |= msg_ctrunc;
+    if (given == 0) {
+        msg.controllen = 0;
+        return;
+    }
+    const cmsg_len: u64 = cmsghdr_bytes + 4 * @as(u64, given);
+    @as(*align(1) u64, @ptrFromInt(msg.control)).* = cmsg_len;
+    @as(*align(1) i32, @ptrFromInt(msg.control + 8)).* = sol_socket;
+    @as(*align(1) i32, @ptrFromInt(msg.control + 12)).* = scm_rights;
+    msg.controllen = @min(cmsgAlign(cmsg_len), msg.controllen);
+    held.count = 0;
+}
+
+/// A pair's `recvmsg` without `MSG_WAITALL`: `readv`'s rule (no wait
+/// after the first vector), stopping once a message with descriptors is
+/// reached.
+fn readVectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, taken: *?*Rights) u64 {
+    if (count > 0 and iov_ptr == 0) return fail(.FAULT);
+    const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
+    const gen = slot.gen;
+    var total: u64 = 0;
+    for (iov) |v| {
+        const buf = userBytes(v.base, v.len) orelse return partial(total, .FAULT);
+        if (buf.len == 0) continue;
+        const rc = pipeRead(s, slot, buf, .{ .dontwait = dontwait or total > 0, .rights = taken });
+        if (slot.gen != gen) return if (total > 0) total else rc;
+        if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
+        total += rc;
+        if (rc < buf.len or taken.* != null) break;
+    }
+    return total;
 }
 
 /// What was done, or the error if that is nothing.
@@ -807,7 +1127,7 @@ fn partial(done: usize, e: E) u64 {
 
 /// A pair's `recvmsg` with `MSG_WAITALL`: every vector filled in turn,
 /// each read waiting for all of it, under one `SO_RCVTIMEO`.
-fn readAll(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool) u64 {
+fn readAll(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, taken: *?*Rights) u64 {
     if (count > 0 and iov_ptr == 0) return fail(.FAULT);
     const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
     const deadline = deadlineOf(s, slot.recv_timeout);
@@ -816,17 +1136,24 @@ fn readAll(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool) u64 {
     for (iov) |v| {
         const buf = userBytes(v.base, v.len) orelse return partial(total, .FAULT);
         if (buf.len == 0) continue;
-        const rc = pipeRead(s, slot, buf, .{ .dontwait = dontwait, .waitall = true, .deadline = deadline });
+        const rc = pipeRead(s, slot, buf, .{ .dontwait = dontwait, .waitall = true, .deadline = deadline, .rights = taken });
         if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
         total += rc;
-        if (rc < buf.len or slot.gen != gen) break;
+        if (rc < buf.len or slot.gen != gen or taken.* != null) break;
     }
     return total;
 }
 
 /// Writes to the pipe `index`: the slot's own, or for one of a pair of
 /// sockets the one it writes. `atomic`: a pipe's rule for a small write.
+/// A message's descriptors to attach where its first byte goes.
+const Attach = struct { r: *Rights, id: u32 };
+
 fn pipeWrite(s: *Sim, slot: *Slot, index: usize, buf: []const u8, atomic: bool, dontwait: bool) u64 {
+    return pipeWriteWith(s, slot, index, buf, atomic, dontwait, null);
+}
+
+fn pipeWriteWith(s: *Sim, slot: *Slot, index: usize, buf: []const u8, atomic: bool, dontwait: bool, attach: ?Attach) u64 {
     if (buf.len == 0) return 0;
     const gen = slot.gen;
     const p = &pipes[index];
@@ -848,11 +1175,16 @@ fn pipeWrite(s: *Sim, slot: *Slot, index: usize, buf: []const u8, atomic: bool, 
             continue;
         }
         const n: u32 = @intCast(@min(buf.len - done, room));
+        if (attach) |x| if (x.r.used and x.r.id == x.id and !x.r.attached) {
+            x.r.at = p.written;
+            x.r.attached = true;
+        };
         const tail = (p.head + p.len) % pipe_bytes;
         const first = @min(n, pipe_bytes - tail);
         @memcpy(bytes[tail..][0..first], buf[done..][0..first]);
         @memcpy(bytes[0 .. n - first], buf[done + first ..][0 .. n - first]);
         p.len += n;
+        p.written += n;
         done += n;
         touchedPipe(index);
         s.wakeNetwork();
@@ -936,11 +1268,24 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             const msg: *align(1) const sysnet.Msghdr = @ptrFromInt(a[1]);
             const flags: u32 = @truncate(a[2]);
             if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
-            if (msg.controllen != 0) return if (msg.control == 0) fail(.FAULT) else null; // a descriptor or credentials to pass
-            if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_more) != 0) return null;
-            if (msg.name != 0 and msg.namelen != 0) return fail(.ISCONN);
             if (msg.iovlen > 1024) return fail(.MSGSIZE);
-            return vectors(s, slot, msg.iov, msg.iovlen, .write, flags & msg_dontwait != 0);
+            if (msg.controllen > std.math.maxInt(i32)) return fail(.NOBUFS);
+            if (msg.controllen != 0 and msg.control == 0) return fail(.FAULT);
+            if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_more) != 0) return null;
+            // The descriptors it passes, as Linux's `scm_send` takes them,
+            // before anything else is looked at.
+            var held: Rights = .{};
+            switch (takeRights(s, msg, &held)) {
+                .ok => {},
+                .err => |e| return fail(e),
+                .stray => return null,
+            }
+            if (msg.name != 0 and msg.namelen != 0) {
+                for (held.fds[0..held.count]) |fd| sysemu.dropDescriptor(s, fd);
+                return fail(.ISCONN);
+            }
+            if (held.count == 0) return vectors(s, slot, msg.iov, msg.iovlen, .write, flags & msg_dontwait != 0);
+            return sendRights(s, slot, msg, &held, flags & msg_dontwait != 0);
         },
         47 => { // recvmsg: a `readv` with flags; no name, nothing ancillary
             if (a[1] == 0) return fail(.FAULT);
@@ -949,14 +1294,18 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
             if (flags & ~@as(u32, msg_dontwait | msg_nosignal | msg_waitall | sysnet.msg_cmsg_cloexec) != 0) return null; // a look
             if (msg.iovlen > 1024) return fail(.MSGSIZE);
+            var taken: ?*Rights = null;
             const rc = if (flags & msg_waitall != 0)
-                readAll(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0)
+                readAll(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0, &taken)
             else
-                vectors(s, slot, msg.iov, msg.iovlen, .read, flags & msg_dontwait != 0);
+                readVectors(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0, &taken);
             if (@as(i64, @bitCast(rc)) < 0) return rc;
             if (msg.name != 0) msg.namelen = 0;
-            msg.controllen = 0;
-            msg.flags = 0;
+            // Linux reports `MSG_CMSG_CLOEXEC` back if it was asked for.
+            msg.flags = flags & sysnet.msg_cmsg_cloexec;
+            if (taken) |r| {
+                giveRights(s, r, msg);
+            } else msg.controllen = 0;
             return rc;
         },
         48 => { // shutdown: 0 the reading, 1 the writing, 2 both
@@ -1624,6 +1973,14 @@ fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: e
             }
             return write(s, slot, joined[0..at], dontwait);
         }
+    }
+    // A pair's `readv` is a `recvmsg` with no room for descriptors: it
+    // stops at a message that holds some, and closes them.
+    if (direction == .read and slot.kind == .pair) {
+        var taken: ?*Rights = null;
+        const rc = readVectors(s, slot, iov_ptr, count, dontwait, &taken);
+        if (taken) |r| dropRights(s, r);
+        return rc;
     }
     var total: u64 = 0;
     for (iov) |v| {

@@ -5,6 +5,44 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 158 (core: descriptors passed through Unix-domain sockets in system-call mode)
+
+A program passes an open descriptor to another through a Unix-domain socket with `sendmsg` and `SCM_RIGHTS`: a server handing a client a file, or a supervisor handing a worker a listening socket. In system-call mode that was a stray.
+
+**What it is** (`src/sim/sysfd.zig`, "descriptors in a message"; `sysemu.passDescriptor`, `receiveDescriptor`, `dropDescriptor`). On a socket pair and a connected Unix-domain stream socket, as Linux's:
+- `sendmsg` takes a second descriptor of each number its `SCM_RIGHTS` messages name, before anything else is looked at, as `scm_send` takes a reference: what it names stays open while the message waits, whatever the sender closes.
+- They go with the message's first byte. The read that reaches it receives them, and goes no further than that message's data, as Linux's read stops after the buffer that held them.
+- `recvmsg` gives each the lowest number free, into one `SCM_RIGHTS` message, as many as its buffer holds. The rest are closed and `MSG_CTRUNC` is set, as when no number is free. `msg_controllen` says what was used.
+- Any other read (`read`, `readv`, `recvfrom`) closes what it reaches.
+- What a message never read holds is closed when its reading end closes.
+- Errors as Linux's: 253 descriptors a message at most (`EINVAL`), a malformed header or an unknown type (`EINVAL`), a number not open (`EBADF`), a control length past `INT_MAX` (`ENOBUFS`). A message of another level is passed over, and a message of no bytes passes nothing.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- a file passed and closed by the sender, received at the lowest free number and read;
+- the read taking the bytes before the message and the message's own, and stopping there;
+- three descriptors of three kinds into room for two: two given, `MSG_CTRUNC`;
+- a plain read closing what it reaches, and no room at all;
+- the errors; another level passed over; a message of no bytes;
+- an unread message's file closed with its socket (no leak);
+- a server handing a client a file through a named socket's connection;
+- `readv` stopping at a message with descriptors; a sender that waited for room getting its descriptors with its own byte, whichever writer went first; a socket passed through itself with a file, every number closed, and no leak.
+
+**Review.** A fresh reviewer found six problems, all fixed and tested:
+- a sender that waited for room could have its descriptors attached to another writer's bytes, or two such senders the same place, leaving one message never received (they now attach where the first byte is written);
+- `readv` on a pair read past a message with descriptors;
+- a socket passed through itself kept what it held open, so the run failed with a leak (now closed, as Linux's collector does);
+- the simulator's own tables used by waiting descriptors were not documented;
+- a record left by a sender dropped while it waited could catch later bytes (no read reaches a record before its first byte is written);
+- `MSG_CMSG_CLOEXEC` was not reported back in `msg_flags`, on IPv4 sockets as on a pair. The real kernel reports it, as Python's `recvmsg` showed in WSL, so an earlier test that said otherwise was wrong.
+
+Verified: Linux (WSL2, kernel 6.18), all 41 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (84 of 84). Not run: release builds and `-Dsec`.
+
+**Limits.**
+- 32 messages with descriptors may wait in a run at once (`ETOOMANYREFS` past them).
+- Each descriptor in a message takes one of the simulator's own while it waits (64 file duplicates, 128 pipe and pair descriptors), so a message of many may fail with `EMFILE` where Linux's takes plain references.
+- A message in a cycle no one can read is closed at the next `close`, where Linux's collector runs later.
+- Not done: credentials (`SCM_CREDENTIALS`, a stray); `MSG_PEEK` by `recvmsg`; ancillary data on IPv4 sockets (`IP_PKTINFO`, still a stray).
+
 ## Revision 157 (core: select and pselect6 wait on descriptors in system-call mode)
 
 A `select` naming a descriptor was a stray in system-call mode, because simulated descriptors were numbered far past what a set holds. Since revision 156 they are numbered as Linux numbers them, below 1024, so `select` and `pselect6` can wait on them.

@@ -1168,7 +1168,8 @@ fn sendMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
 
 /// `recvmsg`. The sender of a datagram goes where `msg_name` says and
 /// its length into `msg_namelen`; a stream names no one (length 0).
-/// `msg_flags` is `MSG_TRUNC` for a datagram that did not fit, or 0, and
+/// `msg_flags` is `MSG_TRUNC` for a datagram that did not fit, with
+/// `MSG_CMSG_CLOEXEC` if the call asked for it (as Linux reports it), and
 /// `msg_controllen` 0: nothing here produces ancillary data.
 fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     if (msg_ptr == 0) return fail(.FAULT);
@@ -1186,7 +1187,8 @@ fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     if (@as(i64, @bitCast(rc)) < 0) return rc;
     if (mode == .stream and msg.name != 0) msg.namelen = 0;
     msg.controllen = 0;
-    msg.flags = if (truncated) msg_trunc else 0;
+    // Linux reports `MSG_CMSG_CLOEXEC` back if it was asked for.
+    msg.flags = (flags & msg_cmsg_cloexec) | @as(u32, if (truncated) msg_trunc else 0);
     return rc;
 }
 

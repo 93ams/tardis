@@ -2408,10 +2408,11 @@ fn streamMessages(env: *Env) !void {
         const n = try ok(sys(.recvmsg, client, @intFromPtr(&msg), 0x4000_0000, 0)); // MSG_CMSG_CLOEXEC
         if (n == 0) break;
         got += n;
-        // A stream names no sender; nothing came beside the bytes.
+        // A stream names no sender; nothing came beside the bytes; the
+        // flag asked for is reported back, as Linux's (revision 158).
         try testing.expectEqual(@as(u32, 0), msg.namelen);
         try testing.expectEqual(@as(usize, 0), msg.controllen);
-        try testing.expectEqual(@as(u32, 0), msg.flags);
+        try testing.expectEqual(@as(u32, 0x4000_0000), msg.flags);
     }
     try testing.expectEqualStrings("ping", buf[0..got]);
     server.await(env.io);
@@ -2589,7 +2590,7 @@ fn pairMessages(env: *Env) !void {
     try testing.expectEqualStrings("question.", buf[0..9]);
     try testing.expectEqual(@as(u32, 0), msg.namelen);
     try testing.expectEqual(@as(usize, 0), msg.controllen);
-    try testing.expectEqual(@as(u32, 0), msg.flags);
+    try testing.expectEqual(@as(u32, 0x4000_0000), msg.flags); // MSG_CMSG_CLOEXEC, back
     // A pair is connected: a message cannot name another destination.
     send.name = @intFromPtr(&name);
     send.namelen = @sizeOf(SockaddrIn);
@@ -6197,4 +6198,245 @@ fn selectsDescriptors(env: *Env) !void {
 test "system-call mode: select and pselect6 wait on descriptors in virtual time, as Linux's" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, selectsDescriptors, .{ .iterations = 10, .mode = .syscalls });
+}
+
+// --- descriptors passed through a Unix-domain socket (revision 158) ---------------------
+
+const Rights2 = extern struct { len: usize, level: i32, kind: i32, fds: [4]i32 };
+
+fn sendFds(sock: usize, data: []const u8, fds: []const i32) isize {
+    var control: Rights2 = .{ .len = 16 + 4 * fds.len, .level = 1, .kind = 1, .fds = @splat(-1) };
+    @memcpy(control.fds[0..fds.len], fds);
+    const out = [_]Iovec2{vec(data)};
+    const msg: Msghdr = .{ .iov = @intFromPtr(&out), .iovlen = 1, .control = @intFromPtr(&control), .controllen = (16 + 4 * fds.len + 7) & ~@as(usize, 7) };
+    return sys(.sendmsg, sock, @intFromPtr(&msg), 0, 0);
+}
+
+const Received = struct { n: isize, data: [32]u8, control: Rights2, controllen: usize, flags: u32 };
+
+fn recvFds(sock: usize, room: usize) Received {
+    var r: Received = .{ .n = 0, .data = undefined, .control = .{ .len = 0, .level = 0, .kind = 0, .fds = @splat(-1) }, .controllen = 0, .flags = 0 };
+    const into = [_]Iovec2{vec(&r.data)};
+    var msg: Msghdr = .{ .iov = @intFromPtr(&into), .iovlen = 1, .control = @intFromPtr(&r.control), .controllen = room };
+    r.n = sys(.recvmsg, sock, @intFromPtr(&msg), 0, 0);
+    r.controllen = msg.controllen;
+    r.flags = msg.flags;
+    return r;
+}
+
+fn passesDescriptors(env: *Env) !void {
+    _ = env;
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    // A file passed, and closed by the sender at once: what was passed
+    // stays open, and the receiver gets the lowest number free.
+    const f = try open("passed", o_creat | o_rdwr);
+    try writeAll(f, "file!");
+    try testing.expectEqual(@as(isize, 3), sys6(.sendto, pair[0], @intFromPtr("abc"), 3, 0, 0, 0));
+    try testing.expectEqual(@as(isize, 2), sendFds(pair[0], "de", &.{@intCast(f)}));
+    close(f);
+    try testing.expectEqual(@as(isize, 3), sys6(.sendto, pair[0], @intFromPtr("fgh"), 3, 0, 0, 0));
+    // The read takes the bytes before the message and the message's own,
+    // and stops there.
+    var r = recvFds(pair[1], 24);
+    try testing.expectEqual(@as(isize, 5), r.n);
+    try testing.expectEqualStrings("abcde", r.data[0..5]);
+    try testing.expectEqual(@as(usize, 20), r.control.len);
+    try testing.expectEqual(@as(usize, 24), r.controllen);
+    try testing.expectEqual(@as(u32, 0), r.flags);
+    const got: usize = @intCast(r.control.fds[0]);
+    try testing.expectEqual(f, got); // the lowest free: the one closed
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("file!", try readBack(got, &buf));
+    close(got);
+    // The rest, with nothing ancillary.
+    r = recvFds(pair[1], 24);
+    try testing.expectEqual(@as(isize, 3), r.n);
+    try testing.expectEqual(@as(usize, 0), r.controllen);
+
+    // Several, of several kinds, in one message; a buffer with room for
+    // two: two given, the third closed, `MSG_CTRUNC`.
+    const p = try pipe2(0);
+    const e = try ok(sys(.eventfd2, 7, 0, 0, 0));
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "x", &.{ p[1], @intCast(e), p[0] }));
+    r = recvFds(pair[1], 16 + 8);
+    try testing.expectEqual(@as(isize, 1), r.n);
+    try testing.expectEqual(@as(u32, 0x8), r.flags);
+    try testing.expectEqual(@as(usize, 24), r.control.len);
+    const w2: usize = @intCast(r.control.fds[0]);
+    const e2: usize = @intCast(r.control.fds[1]);
+    try writeAll(w2, "!");
+    try testing.expectEqual(@as(isize, 1), sys(.read, fdu(p[0]), @intFromPtr(&buf), 8, 0));
+    var count: u64 = 0;
+    try testing.expectEqual(@as(isize, 8), sys(.read, e2, @intFromPtr(&count), 8, 0));
+    try testing.expectEqual(@as(u64, 7), count);
+    for ([_]usize{ w2, e2, fdu(p[0]), fdu(p[1]), e }) |fd| close(fd);
+
+    // A plain read closes what it reaches; no room at all, the same.
+    const g = try open("passed", o_rdonly);
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "y", &.{@intCast(g)}));
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "z", &.{@intCast(g)}));
+    close(g);
+    try testing.expectEqual(@as(isize, 1), sys(.read, pair[1], @intFromPtr(&buf), 8, 0));
+    r = recvFds(pair[1], 0);
+    try testing.expectEqual(@as(isize, 1), r.n);
+    try testing.expectEqual(@as(u32, 0x8), r.flags);
+    try testing.expectEqual(@as(usize, 0), r.controllen);
+
+    // Linux's errors: a number not open, a malformed message, too many.
+    try testing.expectEqual(errOf(.BADF), sendFds(pair[0], "q", &.{40}));
+    var bad: Rights2 = .{ .len = 8, .level = 1, .kind = 1, .fds = @splat(0) };
+    const out = [_]Iovec2{vec("q")};
+    var msg: Msghdr = .{ .iov = @intFromPtr(&out), .iovlen = 1, .control = @intFromPtr(&bad), .controllen = 24 };
+    try testing.expectEqual(errOf(.INVAL), sys(.sendmsg, pair[0], @intFromPtr(&msg), 0, 0));
+    bad = .{ .len = 20, .level = 1, .kind = 99, .fds = @splat(0) };
+    try testing.expectEqual(errOf(.INVAL), sys(.sendmsg, pair[0], @intFromPtr(&msg), 0, 0));
+    // Another level is passed over.
+    bad = .{ .len = 20, .level = 0, .kind = 1, .fds = @splat(0) };
+    try testing.expectEqual(@as(isize, 1), sys(.sendmsg, pair[0], @intFromPtr(&msg), 0, 0));
+    try testing.expectEqual(@as(isize, 1), sys(.read, pair[1], @intFromPtr(&buf), 8, 0));
+    // A message of no bytes passes nothing.
+    const h = try open("passed", o_rdonly);
+    try testing.expectEqual(@as(isize, 0), sendFds(pair[0], "", &.{@intCast(h)}));
+    close(h);
+}
+
+/// What a message holds when its reading end closes unread is closed: the
+/// file is not left open (the run would fail with a leak).
+fn dropsUnreadDescriptors(env: *Env) !void {
+    _ = env;
+    const pair = try socketPair(0);
+    const f = try open("dropped", o_creat | o_rdwr);
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "x", &.{@intCast(f)}));
+    close(f);
+    close(pair[1]);
+    close(pair[0]);
+}
+
+/// Through a named Unix-domain socket's connection, as a server hands a
+/// client a descriptor.
+fn passesThroughConnection(env: *Env) !void {
+    const l = try ok(sys(.socket, 1, 1, 0, 0));
+    defer close(l);
+    var addr: extern struct { family: u16 = 1, path: [108]u8 = @splat(0) } = .{};
+    @memcpy(addr.path[0..5], "/sock");
+    _ = try ok(sys(.bind, l, @intFromPtr(&addr), @sizeOf(@TypeOf(addr)), 0));
+    _ = try ok(sys(.listen, l, 4, 0, 0));
+    var server = try env.io.concurrent(handsOverFile, .{l});
+    const c = try ok(sys(.socket, 1, 1, 0, 0));
+    defer close(c);
+    _ = try ok(sys(.connect, c, @intFromPtr(&addr), @sizeOf(@TypeOf(addr)), 0));
+    const r = recvFds(c, 24);
+    server.await(env.io);
+    try testing.expectEqual(@as(isize, 4), r.n);
+    const fd: usize = @intCast(r.control.fds[0]);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("from the server", try readBack(fd, &buf));
+    close(fd);
+}
+
+fn handsOverFile(l: usize) void {
+    const conn = ok(sys(.accept, l, 0, 0, 0)) catch return;
+    defer close(conn);
+    const f = open("handed", o_creat | o_rdwr) catch return;
+    writeAll(f, "from the server") catch {};
+    _ = sendFds(conn, "here", &.{@intCast(f)});
+    close(f);
+}
+
+/// Found by review: `readv` stops at a message with descriptors, as one
+/// `recvmsg` does; `MSG_CMSG_CLOEXEC` is reported back.
+fn readsVectorsToMessage(env: *Env) !void {
+    _ = env;
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    const f = try open("v", o_creat | o_rdwr);
+    try testing.expectEqual(@as(isize, 5), sendFds(pair[0], "abcde", &.{@intCast(f)}));
+    try testing.expectEqual(@as(isize, 3), sys6(.sendto, pair[0], @intFromPtr("fgh"), 3, 0, 0, 0));
+    var one: [5]u8 = undefined;
+    var two: [8]u8 = undefined;
+    const into = [_]Iovec2{ vec(&one), vec(&two) };
+    try testing.expectEqual(@as(isize, 5), sys(.readv, pair[1], @intFromPtr(&into), 2, 0));
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "i", &.{@intCast(f)}));
+    close(f);
+    var r: Received = .{ .n = 0, .data = undefined, .control = .{ .len = 0, .level = 0, .kind = 0, .fds = @splat(-1) }, .controllen = 0, .flags = 0 };
+    const vecs = [_]Iovec2{vec(&r.data)};
+    var msg: Msghdr = .{ .iov = @intFromPtr(&vecs), .iovlen = 1, .control = @intFromPtr(&r.control), .controllen = 24 };
+    try testing.expectEqual(@as(isize, 4), sys(.recvmsg, pair[1], @intFromPtr(&msg), 0x4000_0000, 0)); // "fghi"
+    try testing.expectEqual(@as(u32, 0x4000_0000), msg.flags);
+    close(@intCast(r.control.fds[0]));
+}
+
+var sent_with_wait: isize = 0;
+
+fn sendsWhenRoom(sock: usize, fd: i32) void {
+    sent_with_wait = sendFds(sock, "A", &.{fd});
+}
+
+/// Found by review: a sender waiting for room is not overtaken by another
+/// writer's bytes: its descriptors come with its own byte.
+fn sendsDescriptorsAfterWait(env: *Env) !void {
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    const f = try open("w", o_creat | o_rdwr);
+    const filler: [4096]u8 = @splat('.');
+    for (0..16) |_| try writeAll(pair[0], &filler); // 64 KiB: full
+    var sender = try env.io.concurrent(sendsWhenRoom, .{ pair[0], @as(i32, @intCast(f)) });
+    sleepsMs(1);
+    var big: [65536]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), sys(.read, pair[1], @intFromPtr(&big), 1, 0));
+    // The waiting sender may have taken the byte freed first: then "B"
+    // finds no room.
+    const b_rc = sys6(.sendto, pair[0], @intFromPtr("B"), 1, 0x40, 0, 0); // MSG_DONTWAIT
+    try testing.expect(b_rc == 1 or b_rc == errOf(.AGAIN));
+    const expected: usize = if (b_rc == 1) 2 else 1;
+    var got: usize = 0;
+    while (got < 65535) got += try ok(sys(.read, pair[1], @intFromPtr(&big), 65535 - got, 0));
+    sender.await(env.io);
+    try testing.expectEqual(@as(isize, 1), sent_with_wait);
+    close(f);
+    // "B" and "A" in either order (who wrote first was the scheduler's
+    // choice); the descriptor comes with the read that takes "A", which
+    // may take a "B" before it, and no read goes past "A".
+    var seen: usize = 0;
+    while (seen < expected) {
+        const r = recvFds(pair[1], 24);
+        const n: usize = @intCast(r.n);
+        const bytes = r.data[0..n];
+        seen += n;
+        if (std.mem.indexOfScalar(u8, bytes, 'A')) |i| {
+            try testing.expectEqual(n - 1, i);
+            try testing.expectEqual(@as(usize, 20), r.control.len);
+            close(@intCast(r.control.fds[0]));
+        } else {
+            try testing.expectEqualStrings("B", bytes);
+            try testing.expectEqual(@as(usize, 0), r.controllen);
+        }
+    }
+}
+
+/// Found by review: a socket passed through itself, with a file, and
+/// every number closed: no one can read it, and the file is closed (the
+/// run would fail with a leak).
+fn collectsCycle(env: *Env) !void {
+    _ = env;
+    const pair = try socketPair(0);
+    const f = try open("cycle", o_creat | o_rdwr);
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "c", &.{ @intCast(pair[1]), @intCast(f) }));
+    close(f);
+    close(pair[1]);
+    close(pair[0]);
+}
+
+test "system-call mode: descriptors passed through a Unix-domain socket, as Linux's SCM_RIGHTS" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, passesDescriptors, .{ .iterations = 10, .mode = .syscalls });
+    try tardis.check(gpa, dropsUnreadDescriptors, .{ .iterations = 3, .mode = .syscalls });
+    try tardis.check(gpa, passesThroughConnection, .{ .iterations = 10, .mode = .syscalls });
+    try tardis.check(gpa, readsVectorsToMessage, .{ .iterations = 5, .mode = .syscalls });
+    try tardis.check(gpa, sendsDescriptorsAfterWait, .{ .iterations = 20, .mode = .syscalls });
+    try tardis.check(gpa, collectsCycle, .{ .iterations = 3, .mode = .syscalls });
 }

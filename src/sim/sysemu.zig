@@ -434,6 +434,32 @@ fn setNumber(s: *Sim, n: usize, entry: Number) void {
     if (!e.closed and n > t.high) t.high = @intCast(n);
 }
 
+/// What passing a descriptor through a Unix-domain socket needs
+/// (`sysfd.zig`, `SCM_RIGHTS`, revision 158): a second descriptor of the
+/// simulator's own for a number the program names, kept in the message
+/// with no number of its own, ...
+pub const Passed = union(enum) { fd: i32, err: E, stray };
+
+pub fn passDescriptor(s: *Sim, n: i32) Passed {
+    if (n < 0) return .{ .err = .BADF };
+    const internal = internalOf(s, n);
+    const rc = inner(s, 32, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 }) orelse return .stray;
+    if (@as(i64, @bitCast(rc)) < 0) return .{ .err = @fromBackingInt(@intCast(-@as(i64, @bitCast(rc)))) };
+    return .{ .fd = @bitCast(@as(u32, @truncate(rc))) };
+}
+
+/// ... given a number when it is received (null: none free, `EMFILE`),
+pub fn receiveDescriptor(s: *Sim, internal: i32) ?u32 {
+    const n = freeNumber(s, 0) orelse return null;
+    setNumber(s, n, .{ .internal = internal });
+    return @intCast(n);
+}
+
+/// ... and closed if it never is.
+pub fn dropDescriptor(s: *Sim, internal: i32) void {
+    _ = inner(s, 3, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 });
+}
+
 /// The lowest number from `min` up that is free: never given (but the
 /// standard three, which are the test's), or closed.
 fn freeNumber(s: *Sim, min: usize) ?usize {

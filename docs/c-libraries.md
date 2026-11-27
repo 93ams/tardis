@@ -272,8 +272,9 @@ and with open-file-description byte-range locks (`F_OFD_SETLK`), each
 in virtual time. A simulated file can be mapped (`mmap`,
 shared or private; revision 123), which SQLite's WAL mode needs.
 `sendmsg` and `recvmsg` are answered on
-IPv4 sockets and on a pair, without ancillary data: nothing passes a
-descriptor from one end of a pair to the other. `sendmmsg` and
+IPv4 sockets and on a pair; a pair passes descriptors from one end to
+the other (`SCM_RIGHTS`, revision 158), and nothing else ancillary is
+answered. `sendmmsg` and
 `recvmmsg` are answered as those, message by message, and `MSG_WAITALL`
 on a stream (revision 149).
 
