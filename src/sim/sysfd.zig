@@ -70,8 +70,7 @@
 //! - `dup` and `fcntl` `F_DUPFD`, `F_DUPFD_CLOEXEC` of one of these (mio
 //!   and so tokio duplicate their epoll descriptor): a second descriptor
 //!   for the same pipe end, counter, timer or epoll set, which lives until the
-//!   last is closed. The new number is the lowest free one here, whatever
-//!   minimum `F_DUPFD` asks for. Two divergences: a descriptor leaves
+//!   last is closed. Two divergences: a descriptor leaves
 //!   the epoll sets it is in when it is closed, where Linux keeps it
 //!   until its last duplicate is closed; and a task waiting in a call on
 //!   a descriptor that another task closes gets `EBADF`, where Linux
@@ -119,12 +118,10 @@
 //! are `writev` and `readv` with flags, revision 120), and
 //! `SO_PEERCRED`; an epoll descriptor inside an epoll set or a
 //! `poll`; a regular file in an epoll set fails with `EPERM`, as on Linux;
-//! `O_DIRECT` pipes; `splice`, `tee`, `F_SETPIPE_SZ`; `dup2` and `dup3`
-//! (the program chooses the number), and `dup` of a socket or a file.
-//! `select` cannot be emulated at all: simulated descriptors are far
-//! above `FD_SETSIZE`. For the same reason a library that keeps a table
-//! indexed by descriptor number (libuv and libevent do) will try to
-//! allocate a table of that size.
+//! `O_DIRECT` pipes; `splice`, `tee`, `F_SETPIPE_SZ`. (`dup2`, `dup3`
+//! and the numbers a program sees are `sysemu.zig`'s: the descriptors
+//! here are the simulator's own, which a table there numbers as Linux
+//! numbers them, revision 156.)
 
 const std = @import("std");
 const linux = std.os.linux;

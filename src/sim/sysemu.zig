@@ -10,10 +10,12 @@
 //! the simulator did not issue, is declined, and `syscalls.zig` counts it
 //! as stray.
 //!
-//! A simulated descriptor is the VFS handle value with bit 30 set
-//! (`0x4000_0000` to `0x7FFF_FFFF`). The kernel hands out the lowest free
-//! number, so no real descriptor is up there. `AT_FDCWD` and absolute
-//! paths are the root of the calling task's node.
+//! The program's descriptor numbers are given as Linux gives them, the
+//! lowest free, from a table per node ("numbers", below; revision 156),
+//! which maps each to the simulator's own descriptor. A file's is the VFS
+//! handle value with bit 30 set (`0x4000_0000` to `0x7FFF_FFFF`).
+//! `AT_FDCWD` and absolute paths are the root of the calling task's node.
+//! `dup2`, `dup3` and `close_range` are answered there.
 //!
 //! Emulated: `open`, `openat`, `creat`, `close`, `read`, `write`, `readv`,
 //! `writev`, `pread64`, `pwrite64`, `preadv`, `pwritev`, `lseek`, `fsync`,
@@ -75,7 +77,7 @@
 //! the same position and flags (`dups`, below), as they do a socket
 //! (`sysnet.zig`) and a pipe, an eventfd, a timerfd or an epoll set (`sysfd.zig`).
 //! `mmap` of a simulated file, shared or private, is emulated (below,
-//! "file mappings"). `O_TMPFILE`, `dup2`, `dup3` and a `select` that
+//! "file mappings"). `O_TMPFILE` and a `select` that
 //! names a descriptor are not emulated: they are stray, as is `dup` of the root descriptor
 //! or of the random device, any
 //! path under `/proc`, `/sys` or `/dev` (but `/dev/urandom`, and five
@@ -263,6 +265,7 @@ pub fn dropNode(node: ?u16) void {
         if (node == null or w.node == node.?) w.* = .{};
     }
     dropBackings(node);
+    for (&tables, 0..) |t, n| if (t) |table| if (node == null or node.? == n) table.crashed();
 }
 
 /// `dup` of a file or a directory.
@@ -309,6 +312,348 @@ fn dirOf(s: *Sim, dirfd: i32, path: []const u8) DirOf {
     return .{ .dir = .{ .handle = @intCast(valueOf(dirfd)) } };
 }
 
+// --- numbers ---------------------------------------------------------------------
+
+/// The descriptor numbers a program sees (revision 156). Inside a run
+/// every call that names a descriptor comes to the emulator, so the
+/// numbers are the simulation's to give, and it gives them as Linux
+/// does: each node's process has a table, and a new descriptor takes the
+/// lowest number free. 0, 1 and 2 are the test's own standard descriptors
+/// (writes to 1 and 2 are its output) until the program closes one or
+/// puts another in its place with `dup2`; from then on, for the rest of
+/// the run, the number is the program's. The table maps a number to the
+/// simulator's own descriptor ("internal": a file's VFS handle with
+/// `fd_bit`, a socket's, a pipe's, a duplicate's, each from `0x1000_0000`
+/// up), which the rest of this file, `sysnet.zig` and `sysfd.zig` deal
+/// in. A number from 3 up that the run never gave is not open (`EBADF`),
+/// as on Linux; one outside the table (a real descriptor numbered past it,
+/// one the test opened before the run) is passed on as it is, and is a
+/// stray as before. Standard error is the test's for the whole run
+/// (`stderr_number`): closing it or replacing it is a stray. A call the
+/// emulator does not answer on a standard descriptor the program has
+/// replaced is refused (`syscalls.refused`), never made on the test's.
+///
+/// A process may have `numbers_max` open, as many as Linux's default
+/// `RLIMIT_NOFILE`, which is `FD_SETSIZE`: every number fits in a
+/// `select` set, and in the tables libraries such as libuv and libevent
+/// keep by number.
+pub const numbers_max = 1024;
+
+const Number = struct {
+    /// The table's `gen` when the number was given; any other: never given
+    /// in this run.
+    gen: u32 = 0,
+    /// Given, then closed: `EBADF`, and free to be given again.
+    closed: bool = false,
+    internal: i32 = 0,
+};
+
+const Table = struct {
+    gen: u32 = 1,
+    entries: [numbers_max]Number = @splat(.{}),
+
+    fn newRun(t: *Table) void {
+        t.gen +%= 1;
+        if (t.gen == 0) t.gen = 1;
+    }
+
+    /// The node crashed: its process is gone. What it had open is closed
+    /// (a number kept across the crash is `EBADF`), and the standard
+    /// descriptors are the test's again, as a new process's are.
+    fn crashed(t: *Table) void {
+        for (&t.entries, 0..) |*e, n| {
+            if (e.gen != t.gen) continue;
+            if (n <= 2) e.gen = 0 else e.closed = true;
+        }
+    }
+};
+
+/// One per node, made when the node's program is first given a number,
+/// and kept from run to run.
+threadlocal var tables: [@import("../model/net.zig").nodes_limit]?*Table = @splat(null);
+
+fn tableOf(s: *Sim, make: bool) ?*Table {
+    const slot = &tables[s.currentNode()];
+    if (slot.* == null and make) {
+        const t = std.heap.page_allocator.create(Table) catch return null;
+        t.* = .{};
+        slot.* = t;
+    }
+    return slot.*;
+}
+
+const Lookup = union(enum) { internal: i32, closed, unknown };
+
+fn lookup(s: *Sim, n: i32) Lookup {
+    if (n < 0 or n >= numbers_max) return .unknown;
+    // From 3 up every number is the simulation's: one never given is not
+    // open, as on Linux (a daemon's loop closing every number up to its
+    // limit is answered `EBADF`, not a stray).
+    const never: Lookup = if (n > 2) .closed else .unknown;
+    const t = tableOf(s, false) orelse return never;
+    const e = t.entries[@intCast(n)];
+    if (e.gen != t.gen) return never;
+    return if (e.closed) .closed else .{ .internal = e.internal };
+}
+
+/// Standard error is the test's for the whole run: where its failures,
+/// a panic's message and the simulator's own notes are written from
+/// inside a run, by the same `write` a program makes. A program that
+/// closes it or puts another descriptor in its place is a stray.
+const stderr_number = 2;
+
+/// The simulator's descriptor for a number the program gave: a closed
+/// one is `dead_fd` (never open), and one the run never gave stays as it
+/// is (a real descriptor, or one of the simulator's own).
+pub fn internalOf(s: *Sim, n: i32) i32 {
+    return switch (lookup(s, n)) {
+        .internal => |x| x,
+        .closed => dead_fd,
+        .unknown => n,
+    };
+}
+
+fn setNumber(s: *Sim, n: usize, entry: Number) void {
+    const t = tableOf(s, false).?;
+    var e = entry;
+    e.gen = t.gen;
+    t.entries[n] = e;
+}
+
+/// The lowest number from `min` up that is free: never given (but the
+/// standard three, which are the test's), or closed.
+fn freeNumber(s: *Sim, min: usize) ?usize {
+    const t = tableOf(s, true) orelse return null;
+    for (min..numbers_max) |n| {
+        const e = t.entries[n];
+        if (e.gen == t.gen) {
+            if (e.closed) return n;
+        } else if (n > 2) return n;
+    }
+    return null;
+}
+
+/// Gives `internal` the lowest free number from `min` up. `numbered`
+/// has made sure of one before the call; with none (a table that could
+/// not be made) it is closed again and the call fails with `EMFILE`.
+fn give(s: *Sim, internal: i32, min: usize) u64 {
+    const n = freeNumber(s, min) orelse {
+        _ = inner(s, 3, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 });
+        return fail(.MFILE);
+    };
+    setNumber(s, n, .{ .internal = internal });
+    return n;
+}
+
+/// Which arguments of a call name a descriptor, a bit for each: the
+/// descriptor a call is on, the directory a path is relative to, the
+/// descriptor an `epoll` set is told of, the file `mmap` maps.
+fn descriptorArgs(number: u64) u8 {
+    return switch (number) {
+        0, 1, 3, 5, 8, 16, 17, 18, 19, 20, 32, 72, 73, 74, 75, 77, 91, 93, 217, 295, 296 => 0b1,
+        42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288, 299, 307 => 0b1,
+        232, 281, 441, 286, 287 => 0b1,
+        233 => 0b101, // epoll_ctl
+        257, 262, 263, 258, 267, 269, 439, 332 => 0b1, // relative to a directory
+        264, 316, 265 => 0b101, // renameat, renameat2, linkat
+        9 => 0b10000, // mmap
+        else => 0,
+    };
+}
+
+/// Calls whose first argument is a directory a path is relative to: one
+/// closed is looked at only for a relative path.
+fn relative(number: u64) bool {
+    return switch (number) {
+        257, 262, 263, 258, 267, 269, 439, 332, 264, 316, 265 => true,
+        else => false,
+    };
+}
+
+const o_cloexec = 0o2000000;
+
+/// Entry point with the program's numbers: they are put in place of the
+/// simulator's descriptors, the call is made, and a descriptor it made is
+/// given a number.
+fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
+    switch (number) {
+        33 => return dup2(s, a[0], a[1], 0, false),
+        292 => return dup2(s, a[0], a[1], @truncate(a[2]), true),
+        436 => return closeRange(s, @truncate(a[0]), @truncate(a[1]), @truncate(a[2])),
+        else => {},
+    }
+    var b = a.*;
+    const mask = descriptorArgs(number);
+    const first = fdOf(a[0]);
+    const first_look = if (mask & 1 != 0) lookup(s, first) else Lookup.unknown;
+    for (0..6) |i| {
+        if (mask & (@as(u8, 1) << @intCast(i)) == 0) continue;
+        const n = fdOf(a[i]);
+        switch (lookup(s, n)) {
+            .internal => |x| b[i] = @as(u32, @bitCast(x)),
+            .closed => {
+                // A call on a closed descriptor is `EBADF` before anything
+                // else, as Linux's `fdget`; but `flock` checks its
+                // operation first, and a directory is looked at only for
+                // a relative path. A scheduling point all the same, as
+                // the call on an open one is.
+                if (i == 0 and number != 73 and !relative(number)) {
+                    s.yieldPoint();
+                    return fail(.BADF);
+                }
+                b[i] = @as(u32, @bitCast(dead_fd));
+            },
+            .unknown => {
+                // A number below zero is no descriptor (`AT_FDCWD` is a
+                // directory to be relative to, and -1 a mapping's "none").
+                if (i == 0 and n < 0 and !relative(number)) return fail(.BADF);
+            },
+        }
+    }
+    const cmd: u32 = @truncate(a[1]);
+    const dupfd = number == 72 and (cmd == 0 or cmd == 1030);
+    switch (number) {
+        3 => return closeNumber(s, first, first_look),
+        72 => if (dupfd and first_look == .internal and a[2] >= numbers_max) return fail(.INVAL), // F_DUPFD's minimum
+        else => {},
+    }
+    // A new descriptor's number is found before the call, as Linux's
+    // `get_unused_fd_flags` comes first: with none free the call fails
+    // with `EMFILE` and has done nothing (an `accept` leaves the
+    // connection queued, an `open` creates nothing). A duplicate's source
+    // is looked at before its number, as Linux's `dup` does.
+    const makes: u2 = switch (number) {
+        2, 85, 257, 41, 43, 288, 284, 290, 283, 213, 291 => 1,
+        32 => if (first_look == .internal) 1 else 0,
+        72 => if (dupfd and first_look == .internal) 1 else 0,
+        22, 293, 53 => 2,
+        else => 0,
+    };
+    if (makes > 0) {
+        const min: usize = if (number == 72) @intCast(a[2]) else 0;
+        const one = freeNumber(s, min);
+        const room = if (makes == 2) (if (one) |x| freeNumber(s, x + 1) != null else false) else one != null;
+        if (!room) {
+                return fail(.MFILE);
+        }
+    }
+    const rc = inner(s, number, &b) orelse {
+        // On a standard descriptor the program put another in place of:
+        // not the test's to answer.
+        if (first_look == .internal and first >= 0 and first <= 2) return syscalls.refused;
+        return null;
+    };
+    if (@as(i64, @bitCast(rc)) < 0) return rc;
+    return switch (number) {
+        2, 85, 257, 41, 43, 288, 32, 284, 290, 283, 213, 291 => give(s, @bitCast(@as(u32, @truncate(rc))), 0),
+        72 => if (dupfd) give(s, @bitCast(@as(u32, @truncate(rc))), @intCast(a[2])) else rc,
+        22, 293 => givePair(s, a[0], rc),
+        53 => givePair(s, a[3], rc),
+        else => rc,
+    };
+}
+
+/// A pipe's or a pair's two descriptors, written where `out_ptr` says:
+/// each given a number in its place.
+fn givePair(s: *Sim, out_ptr: u64, rc: u64) u64 {
+    // `numbered` found room for both first; this cannot fail.
+    const out: *align(1) [2]i32 = @ptrFromInt(out_ptr);
+    const internal = out.*;
+    const one = give(s, internal[0], 0);
+    const two = give(s, internal[1], 0);
+    out.* = .{ @intCast(one), @intCast(two) };
+    return rc;
+}
+
+/// `close`. The number is free once the call is made, whatever it
+/// returns (but `EBADF`), as on Linux. Standard input or output the
+/// program closes is closed for it, the test's own staying open; standard
+/// error is a stray (`stderr_number`).
+fn closeNumber(s: *Sim, n: i32, look: Lookup) ?u64 {
+    switch (look) {
+        .closed => return fail(.BADF),
+        .unknown => {
+            if (n < 0 or n > 2) return inner(s, 3, &.{ @as(u32, @bitCast(n)), 0, 0, 0, 0, 0 });
+            if (n == stderr_number) return null;
+            _ = tableOf(s, true) orelse return fail(.NOMEM);
+            setNumber(s, @intCast(n), .{ .closed = true });
+            return 0;
+        },
+        .internal => |x| {
+            const rc = inner(s, 3, &.{ @as(u32, @bitCast(x)), 0, 0, 0, 0, 0 }) orelse return null;
+            if (rc != fail(.BADF)) setNumber(s, @intCast(n), .{ .closed = true });
+            return rc;
+        },
+    }
+}
+
+/// `dup2` and `dup3`: a second descriptor for `old`'s open file, at the
+/// number `new`, which is closed first if open, as one step. As Linux's
+/// (`ksys_dup3`): `dup3` takes `O_CLOEXEC` only and refuses `old` equal
+/// to `new` (`EINVAL`), `dup2` gives that number back if it is open; a
+/// number past `numbers_max` is `EBADF`. Stray: a duplicate of a standard
+/// descriptor that is still the test's (it would be a second number for
+/// the test's own output), and one put in place of standard error
+/// (`stderr_number`).
+fn dup2(s: *Sim, old_arg: u64, new_arg: u64, flags: u32, three: bool) ?u64 {
+    if (three and flags & ~@as(u32, o_cloexec) != 0) return fail(.INVAL);
+    const old: u32 = @truncate(old_arg);
+    const new: u32 = @truncate(new_arg);
+    const look = lookup(s, @bitCast(old));
+    if (old == new) {
+        if (three) return fail(.INVAL);
+        return switch (look) {
+            .internal => new,
+            .closed => fail(.BADF),
+            .unknown => null,
+        };
+    }
+    if (new >= numbers_max) return fail(.BADF);
+    if (new == stderr_number) return null;
+    const internal = switch (look) {
+        .internal => |x| x,
+        .closed => return fail(.BADF),
+        .unknown => return null,
+    };
+    const d = inner(s, 32, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 }) orelse return null;
+    if (@as(i64, @bitCast(d)) < 0) return d;
+    // The number taken is closed first, silently, as Linux's.
+    switch (lookup(s, @intCast(new))) {
+        .internal => |x| _ = inner(s, 3, &.{ @as(u32, @bitCast(x)), 0, 0, 0, 0, 0 }),
+        else => {},
+    }
+    _ = tableOf(s, true) orelse {
+        _ = inner(s, 3, &.{ d, 0, 0, 0, 0, 0 });
+        return fail(.NOMEM);
+    };
+    setNumber(s, new, .{ .internal = @bitCast(@as(u32, @truncate(d))) });
+    return new;
+}
+
+const close_range_unshare = 2;
+const close_range_cloexec = 4;
+
+/// `close_range`: every open number from `first` to `last`. As Linux's:
+/// `EINVAL` for another flag or a range that ends before it begins;
+/// `CLOSE_RANGE_CLOEXEC` only marks them, which changes nothing here
+/// (there is no `exec`); standard input or output in the range that is
+/// still the test's is closed for the program, as `close` closes it; a
+/// range over standard error is a stray (`stderr_number`).
+fn closeRange(s: *Sim, first: u32, last: u32, flags: u32) ?u64 {
+    if (flags & ~@as(u32, close_range_unshare | close_range_cloexec) != 0) return fail(.INVAL);
+    if (first > last) return fail(.INVAL);
+    if (flags & close_range_cloexec != 0) return 0;
+    if (first <= stderr_number and last >= stderr_number) return null;
+    if (first >= numbers_max) return 0;
+    const end = @min(last, numbers_max - 1);
+    var n = first;
+    while (n <= end) : (n += 1) {
+        const look = lookup(s, @intCast(n));
+        if (look == .internal or (look == .unknown and n <= 2)) _ = closeNumber(s, @intCast(n), look);
+    }
+    return 0;
+}
+
 // --- poll ------------------------------------------------------------------------
 
 const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
@@ -336,7 +681,7 @@ fn poll(s: *Sim, fds_ptr: u64, nfds: u64, deadline: ?u64) ?u64 {
     if (nfds > 0 and fds_ptr == 0) return fail(.FAULT);
     const fds: []align(1) PollFd = if (nfds == 0) &.{} else @as([*]align(1) PollFd, @ptrFromInt(fds_ptr))[0..nfds];
     // A real descriptor, or an epoll set (not emulated inside a `poll`).
-    for (fds) |p| if (p.fd >= 0 and (descriptorKind(s, p.fd) == .real or sysfd.isEpoll(p.fd))) return null;
+    for (fds) |p| if (p.fd >= 0 and (descriptorKind(s, p.fd) == .real or sysfd.isEpoll(internalOf(s, p.fd)))) return null;
     s.yieldPoint();
     while (true) {
         var ready: u64 = 0;
@@ -373,7 +718,7 @@ pub const DescriptorKind = enum {
 };
 
 pub fn descriptorKind(s: *Sim, raw: i32) DescriptorKind {
-    const fd = resolve(s, raw);
+    const fd = resolve(s, internalOf(s, raw));
     if (sysnet.isSocketFd(fd)) return if (sysnet.pollMask(s, fd) == sysnet.pollnval) .closed else .pollable;
     if (sysfd.isFd(fd)) return if (sysfd.pollMask(s, fd) == sysfd.poll_nval and !sysfd.isEpoll(fd)) .closed else .pollable;
     if (!simulated(fd)) return .real;
@@ -382,7 +727,7 @@ pub fn descriptorKind(s: *Sim, raw: i32) DescriptorKind {
 
 /// The events a simulated descriptor has now, as `poll` names them.
 pub fn descriptorMask(s: *Sim, raw: i32) u16 {
-    const fd = resolve(s, raw);
+    const fd = resolve(s, internalOf(s, raw));
     if (sysnet.isSocketFd(fd)) return sysnet.pollMask(s, fd);
     if (sysfd.isFd(fd)) return sysfd.pollMask(s, fd);
     if (fd == root_fd or fd == random_fd or (simulated(fd) and handleOf(s, fd) != null))
@@ -400,6 +745,7 @@ pub fn resetRun() void {
     ranges = @splat(.{});
     waiters = @splat(.{});
     dropBackings(null);
+    for (&tables) |t| if (t) |table| table.newRun();
 }
 
 /// Entry point for `syscalls.zig`: the value for `rax`, or null for a
@@ -407,6 +753,12 @@ pub fn resetRun() void {
 pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
     const s = Sim.activeOrNull() orelse return null;
     if (!s.config.emulate_syscalls) return null;
+    return numbered(s, number, a);
+}
+
+/// A call whose descriptors are the simulator's own: `numbered` has put
+/// them in place of the program's numbers.
+fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     const raw = fdOf(a[0]);
     // A file's duplicate is the file's own number from here on.
     const fd = resolve(s, raw);
@@ -1732,7 +2084,7 @@ fn readlink(s: *Sim, dirfd: i32, path_ptr: u64, buf_ptr: u64, len: u64) ?u64 {
     const path = cstr(path_ptr) orelse return fail(.FAULT);
     if (path.len == 0) return fail(.NOENT);
     var text: [path_bytes_max]u8 = undefined;
-    const answer: []const u8 = if (procFd(path)) |raw| switch (if (raw < 0) DescriptorPath{ .err = .NOENT } else descriptorPath(s, resolve(s, raw), &text)) {
+    const answer: []const u8 = if (procFd(path)) |raw| switch (if (raw < 0) DescriptorPath{ .err = .NOENT } else descriptorPath(s, resolve(s, internalOf(s, raw)), &text)) {
         .path => |p| p,
         .err => |e| return fail(e),
         .foreign => return null,

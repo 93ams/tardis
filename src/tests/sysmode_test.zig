@@ -180,7 +180,7 @@ fn answers(env: *Env) !void {
     try testing.expectEqual(errOf(.NOENT), openAt(cwd, "missing", o_rdonly));
     try testing.expectEqual(errOf(.NOENT), openAt(cwd, "no/such/dir", o_creat | o_wronly));
     const fd = try open("f", o_creat | o_rdwr | o_excl);
-    try testing.expect(fd >= 0x4000_0000);
+    try testing.expectEqual(@as(usize, 3), fd); // the lowest free number (revision 156)
     try testing.expectEqual(errOf(.EXIST), openAt(cwd, "f", o_creat | o_rdwr | o_excl));
     try testing.expectEqual(errOf(.NOTDIR), openAt(cwd, "f/x", o_rdonly));
     try testing.expectEqual(errOf(.NOTDIR), openAt(cwd, "f", o_rdonly | o_directory));
@@ -3692,10 +3692,10 @@ fn duplicatesOfFilesAndSockets(env: *Env) !void {
         var name_len: u32 = @sizeOf(SockaddrIn);
         _ = try ok(sys(.getpeername, writer, @intFromPtr(&name), @intFromPtr(&name_len), 0));
         try testing.expectEqual(@as(u16, 7300), std.mem.bigToNative(u16, name.port_be));
-        // A socket made now does not take the closed number while the
-        // connection lives.
+        // A socket made now takes the closed number, the lowest free, as
+        // on Linux (revision 156; the connection lives on through `writer`).
         const fresh = try ok(sys(.socket, 2, 1, 0, 0));
-        try testing.expect(fresh != c);
+        try testing.expectEqual(c, fresh);
         _ = try ok(sys(.close, fresh, 0, 0, 0));
         // An epoll set sees a duplicate as it sees the socket.
         const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
@@ -5792,4 +5792,286 @@ fn sendsMoreOnStreams(env: *Env) !void {
 test "system-call mode: MSG_MORE on a stream sends at once, the same bytes in the same order" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, sendsMoreOnStreams, .{ .iterations = 20, .mode = .syscalls });
+}
+
+// --- descriptor numbers as Linux gives them, dup2, dup3, close_range (revision 156) -----
+
+const o_cloexec = 0o2000000;
+
+fn readBack(fd: usize, buf: []u8) ![]u8 {
+    _ = try ok(sys(.lseek, fd, 0, 0, 0));
+    // A read may be short: until the end.
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = try ok(sys(.read, fd, @intFromPtr(buf.ptr) + n, buf.len - n, 0));
+        if (got == 0) break;
+        n += got;
+    }
+    return buf[0..n];
+}
+
+fn numbersAsLinux(env: *Env) !void {
+    _ = env;
+    // The lowest free number, from 3, whatever the descriptor is.
+    const a = try open("a", o_creat | o_rdwr);
+    try testing.expectEqual(@as(usize, 3), a);
+    const b = try open("b", o_creat | o_rdwr);
+    try testing.expectEqual(@as(usize, 4), b);
+    const p = try pipe2(0);
+    try testing.expectEqual([2]i32{ 5, 6 }, p);
+    const sock = try ok(sys(.socket, 2, 1, 0, 0));
+    try testing.expectEqual(@as(usize, 7), sock);
+    close(a);
+    const e = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    try testing.expectEqual(@as(usize, 3), e);
+    // `F_DUPFD`'s minimum, and Linux's limit on it.
+    const high = try ok(sys(.fcntl, b, 0, 20, 0)); // F_DUPFD
+    try testing.expectEqual(@as(usize, 20), high);
+    try testing.expectEqual(errOf(.INVAL), sys(.fcntl, b, 1030, 1024, 0)); // F_DUPFD_CLOEXEC
+    // A closed number is `EBADF`, in a socket call and as a directory.
+    close(sock);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(errOf(.BADF), sys6(.recvfrom, sock, @intFromPtr(&buf), 8, 0, 0, 0));
+    try testing.expectEqual(errOf(.BADF), openAt(sock, "x", o_rdonly));
+    // A path given in full does not look at the directory.
+    const c = try ok(openAt(sock, "/b", o_rdonly));
+    try testing.expectEqual(@as(usize, 7), c);
+    // `poll` of a closed number: `POLLNVAL`.
+    close(c);
+    var pfd: [1]extern struct { fd: i32, events: i16, revents: i16 } = .{.{ .fd = 7, .events = 1, .revents = 0 }};
+    try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&pfd), 1, 0, 0));
+    try testing.expectEqual(@as(i16, 0x20), pfd[0].revents);
+    // `/proc/self/fd/N` by the program's number.
+    var name: [64]u8 = undefined;
+    const n = try ok(sys(.readlink, @intFromPtr("/proc/self/fd/4"), @intFromPtr(&name), name.len, 0));
+    try testing.expectEqualStrings("/b", name[0..n]);
+    // A number never given is not open, as on Linux (found by review): a
+    // daemon's loop closing every number, a probe with `F_GETFD`.
+    try testing.expectEqual(errOf(.BADF), sys(.close, 50, 0, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.fcntl, 60, 1, 0, 0)); // F_GETFD
+    try testing.expectEqual(errOf(.BADF), sys(.close, @bitCast(@as(isize, -1)), 0, 0, 0));
+    try testing.expectEqual(errOf(.NOENT), sys(.readlink, @intFromPtr("/proc/self/fd/50"), @intFromPtr(&name), name.len, 0));
+    for (3..numbers_max) |fd| _ = sys(.close, fd, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 3), try open("b", o_rdonly));
+    close(3);
+    return;
+}
+
+const numbers_max = 1024;
+
+test "system-call mode: a new descriptor takes the lowest free number, as on Linux" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, numbersAsLinux, .{ .iterations = 5, .mode = .syscalls });
+}
+
+fn duplicatesTo(env: *Env) !void {
+    _ = env;
+    const f = try open("f", o_creat | o_rdwr);
+    const g = try open("g", o_creat | o_rdwr);
+    // `dup2` to a number never given, and to one open: that one is
+    // closed first. Both share `f`'s position.
+    try testing.expectEqual(@as(isize, 10), sys(.dup2, f, 10, 0, 0));
+    try writeAll(10, "ab");
+    try testing.expectEqual(@as(isize, 4), sys(.dup2, f, g, 0, 0));
+    try writeAll(g, "cd");
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("abcd", try readBack(f, &buf));
+    // `g`'s own file was closed: nothing was written to it.
+    const g2 = try open("g", o_rdonly);
+    try testing.expectEqual(@as(isize, 0), sys(.read, g2, @intFromPtr(&buf), 8, 0));
+    close(g2);
+    // `dup2` to itself gives it back; `dup3` refuses it; flags.
+    try testing.expectEqual(@as(isize, 10), sys(.dup2, 10, 10, 0, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.dup3, 10, 10, 0, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.dup3, f, 11, 1, 0));
+    try testing.expectEqual(@as(isize, 11), sys(.dup3, f, 11, o_cloexec, 0));
+    // Past the limit, and from a closed number.
+    try testing.expectEqual(errOf(.BADF), sys(.dup2, f, 1024, 0, 0));
+    close(11);
+    try testing.expectEqual(errOf(.BADF), sys(.dup2, 11, 12, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.dup2, 11, 11, 0, 0));
+    // A pipe end; onto a socket, and onto an epoll set.
+    const p = try pipe2(0);
+    try testing.expectEqual(@as(isize, 30), sys(.dup2, fdu(p[1]), 30, 0, 0));
+    try writeAll(30, "x");
+    try testing.expectEqual(@as(isize, 1), sys(.read, fdu(p[0]), @intFromPtr(&buf), 8, 0));
+    const sock = try ok(sys(.socket, 2, 1, 0, 0));
+    try testing.expectEqual(@as(isize, @intCast(sock)), sys(.dup2, fdu(p[1]), sock, 0, 0));
+    try writeAll(sock, "s"); // the pipe now, not a socket
+    try testing.expectEqual(@as(isize, 1), sys(.read, fdu(p[0]), @intFromPtr(&buf), 8, 0));
+    // A number in an epoll set replaced: the set forgets the descriptor
+    // it was, as Linux's does once that descriptor's last number closes.
+    const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    const q = try pipe2(0);
+    var ev: extern struct { events: u32 align(1), data: u64 align(1) } = .{ .events = 1, .data = 7 };
+    _ = try ok(sys(.epoll_ctl, ep, 1, fdu(q[0]), @intFromPtr(&ev)));
+    try writeAll(fdu(q[1]), "e");
+    try testing.expectEqual(@as(isize, 1), sys(.epoll_wait, ep, @intFromPtr(&ev), 1, 0));
+    try testing.expectEqual(@as(isize, @intCast(q[0])), sys(.dup2, f, fdu(q[0]), 0, 0));
+    try testing.expectEqual(@as(isize, 0), sys(.epoll_wait, ep, @intFromPtr(&ev), 1, 0));
+    try testing.expectEqual(@as(isize, @intCast(ep)), sys(.dup2, f, ep, 0, 0));
+    // `close_range`: its checks, the flag that only marks, then all.
+    try testing.expectEqual(errOf(.INVAL), sys(.close_range, 5, 4, 0, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.close_range, 3, 100, 1, 0));
+    try testing.expectEqual(@as(isize, 0), sys(.close_range, 3, ~@as(u32, 0), 4, 0)); // CLOSE_RANGE_CLOEXEC
+    try writeAll(30, "y");
+    try testing.expectEqual(@as(isize, 0), sys(.close_range, 3, ~@as(u32, 0), 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.write, 30, @intFromPtr("z"), 1, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.write, f, @intFromPtr("z"), 1, 0));
+    try testing.expectEqual(@as(usize, 3), try open("f", o_rdonly));
+    close(3);
+}
+
+test "system-call mode: dup2, dup3 and close_range, as Linux's" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, duplicatesTo, .{ .iterations = 5, .mode = .syscalls });
+}
+
+/// A program that closes or replaces a standard descriptor has it closed
+/// or replaced for itself: a daemon's `/dev/null`, a log in place of
+/// standard error.
+fn replacesStandard(env: *Env) !void {
+    _ = env;
+    // The test's own at the start of every run: `fstat` reaches the host.
+    var st: [144]u8 = undefined;
+    _ = try ok(sys(.fstat, 1, @intFromPtr(&st), 0, 0));
+    _ = try ok(sys(.fstat, 0, @intFromPtr(&st), 0, 0));
+    const log = try open("log", o_creat | o_rdwr);
+    try testing.expectEqual(@as(isize, 1), sys(.dup2, log, 1, 0, 0));
+    try writeAll(1, "to the log");
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("to the log", try readBack(log, &buf));
+    // Its `fstat` is the file's now.
+    _ = try ok(sys(.fstat, 1, @intFromPtr(&st), 0, 0));
+    try testing.expectEqual(@as(u32, 0o100000), std.mem.readInt(u32, st[24..28], .little) & 0o170000); // S_IFREG
+    // Closed by the program, and then the lowest free number.
+    close(0);
+    try testing.expectEqual(errOf(.BADF), sys(.read, 0, @intFromPtr(&buf), 1, 0));
+    const next = try open("next", o_creat | o_rdwr);
+    try testing.expectEqual(@as(usize, 0), next);
+    try writeAll(0, "in");
+    try testing.expectEqualStrings("in", try readBack(next, &buf));
+    // `close_range` over input and output closes them for it.
+    try testing.expectEqual(@as(isize, 0), sys(.close_range, 0, 1, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.write, 1, @intFromPtr("x"), 1, 0));
+    try testing.expectEqual(@as(usize, 0), try open("log", o_rdonly));
+    close(0);
+    close(log);
+}
+
+test "system-call mode: standard input or output the program closes or replaces is closed or replaced for it, for the run" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    // Each run begins with the test's own again (its first `fstat`).
+    try tardis.check(gpa, replacesStandard, .{ .iterations = 3, .mode = .syscalls });
+}
+
+fn replacesStandardError(env: *Env) !void {
+    _ = env;
+    const f = try open("f", o_creat | o_rdwr);
+    _ = sys(.dup2, f, 2, 0, 0);
+}
+
+fn closesStandardError(env: *Env) !void {
+    _ = env;
+    _ = sys(.close_range, 0, 10, 0, 0);
+}
+
+/// Found by review: a call the emulator does not answer, on a standard
+/// descriptor the program replaced, would have reached the test's own.
+fn asksReplacedStandard(env: *Env) !void {
+    _ = env;
+    const sock = try ok(sys(.socket, 2, 1, 0, 0));
+    _ = try ok(sys(.dup2, sock, 1, 0, 0));
+    var termios: [64]u8 = undefined;
+    _ = sys(.ioctl, 1, 0x5401, @intFromPtr(&termios), 0); // TCGETS: isatty
+}
+
+test "system-call mode: standard error stays the test's, and a call not answered on a replaced standard descriptor is a stray" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    inline for (.{ replacesStandardError, closesStandardError, asksReplacedStandard }) |body| {
+        try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
+    }
+}
+
+/// Found by review: a call that makes a descriptor, with every number
+/// taken, fails with `EMFILE` before it does anything, as Linux's.
+fn fillsTheTable(env: *Env) !void {
+    _ = env;
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 9810);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 4, 0, 0));
+    const client = try ok(sys(.socket, 2, 1, 0, 0));
+    _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    const f = try open("f", o_creat | o_rdwr);
+    var last: usize = f;
+    while (last < numbers_max - 1) last = try open("f", o_rdonly);
+    try testing.expectEqual(errOf(.MFILE), openAt(cwd, "new", o_creat | o_rdwr | o_excl));
+    try testing.expectEqual(errOf(.NOENT), sys(.access, @intFromPtr("new"), 0, 0, 0)); // nothing made
+    var fds: [2]i32 = .{ -7, -7 };
+    try testing.expectEqual(errOf(.MFILE), sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    try testing.expectEqual([2]i32{ -7, -7 }, fds); // untouched
+    try testing.expectEqual(errOf(.MFILE), sys(.accept, listener, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.fcntl, f, 0, 0, 0)); // F_DUPFD
+    // A number freed: the connection is still there to accept.
+    close(last);
+    try testing.expectEqual(@as(isize, @intCast(last)), sys(.accept, listener, 0, 0, 0));
+    for (3..numbers_max) |fd| _ = sys(.close, fd, 0, 0, 0);
+}
+
+test "system-call mode: with every number taken a call that makes a descriptor fails with EMFILE and does nothing" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    var limits: tardis.Limits = .{};
+    limits.vfs.handles_max = 1100;
+    try tardis.check(gpa, fillsTheTable, .{ .iterations = 2, .mode = .syscalls, .limits = limits });
+}
+
+/// A crash closes what the node's process had open: a number kept is
+/// `EBADF`, and numbers start again from 3.
+fn numbersAcrossCrash(env: *Env) !void {
+    const fd = try open("kept", o_creat | o_rdwr);
+    try testing.expectEqual(@as(usize, 3), fd);
+    _ = try open("kept", o_rdonly);
+    try env.crashAndReboot(.process_crash);
+    try testing.expectEqual(errOf(.BADF), sys(.write, 4, @intFromPtr("x"), 1, 0));
+    try testing.expectEqual(@as(usize, 3), try open("kept", o_rdonly));
+    close(3);
+}
+
+test "system-call mode: a crash closes the node's numbers, and they start again from 3" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, numbersAcrossCrash, .{ .iterations = 3, .mode = .syscalls });
+}
+
+/// Each node's process numbers its own.
+fn numbersPerNode(env: *Env) !void {
+    const fd = try open("here", o_creat | o_rdwr);
+    try testing.expectEqual(@as(usize, 3), fd);
+    node_one_fd = 0;
+    try env.spawnOn(1, opensOnOtherNode, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(usize, 3), node_one_fd);
+    close(fd);
+}
+
+var node_one_fd: usize = 0;
+
+fn opensOnOtherNode() void {
+    node_one_fd = open("there", o_creat | o_rdwr) catch 0;
+    if (node_one_fd != 0) close(node_one_fd);
+}
+
+test "system-call mode: each node's process has its own numbers" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, numbersPerNode, .{ .iterations = 3, .mode = .syscalls, .nodes = 2 });
+}
+
+fn duplicatesStandard(env: *Env) !void {
+    _ = env;
+    _ = sys(.dup2, 1, 5, 0, 0);
+}
+
+test "system-call mode: a duplicate of the test's own standard descriptor is a stray call" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try testing.expectError(error.StraySyscall, tardis.check(gpa, duplicatesStandard, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
 }

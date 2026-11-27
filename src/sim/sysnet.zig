@@ -16,7 +16,7 @@
 //!
 //! `dup`, and `fcntl` with `F_DUPFD` or `F_DUPFD_CLOEXEC`, give a second
 //! number for a slot (`aliases`): one socket, with one set of flags, that
-//! is closed when its last number is. `dup2` and `dup3` are stray. As
+//! is closed when its last number is. `dup2` and `dup3` are `sysemu.zig`'s, which numbers every descriptor (revision 156). As
 //! for a pipe (`sysfd.zig`), a number leaves the epoll sets it is in
 //! when it is closed, and a `poll` on it sees `POLLNVAL`, where Linux
 //! keeps both while a duplicate lives. A run has `aliases_max`

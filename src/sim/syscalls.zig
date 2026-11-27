@@ -101,8 +101,14 @@ threadlocal var thread_calls = false;
 threadlocal var fs_home: usize = 0;
 
 /// Answers a system call from the simulation: the value for `rax`, or
-/// null for a call it does not emulate.
+/// null for a call it does not emulate, or `refused` for one it does not
+/// emulate and that must not reach the kernel even where a run's own call
+/// of that kind would (a write to a standard descriptor the program has
+/// put another in place of).
 pub const Emulator = *const fn (number: u64, args: *const [6]u64) ?u64;
+
+/// Not a value any system call returns (below the errors' -4095).
+pub const refused: u64 = 0x8000_0000_0000_0000;
 var handler_installed: std.atomic.Value(bool) = .init(false);
 
 /// The calls a run makes without leaving the simulation, by x86_64 number.
@@ -195,6 +201,10 @@ const Reg = enum(usize) { r8 = 0, r9 = 1, r10 = 2, rdi = 8, rsi = 9, rdx = 12, r
 fn emulatorFirst(number: u64) bool {
     return switch (number) {
         202, 14 => true,
+        // On a standard descriptor: the program may have closed it or put
+        // another in its place (`sysemu.zig`, numbers). The emulator
+        // leaves it alone otherwise, and it is the test's own output.
+        1, 20, 5, 16, 262 => true,
         60, 186, 131, 11, 200, 234 => thread_calls,
         else => false,
     };
@@ -205,13 +215,10 @@ fn onSigsys(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
     const gregs: [*]u64 = @ptrFromInt(@intFromPtr(context.?) + gregs_offset);
     const number = gregs[@backingInt(Reg.rax)];
     const a = gregs[@backingInt(Reg.rdi)];
-    // A file mapping of a simulated descriptor is not the allocator's
-    // `mmap`: the kernel has no such file. Every simulated number, a
-    // file's, its duplicate's, a socket's or a pipe's, is from 0x1000_0000
-    // up, where the kernel has none.
-    const map_fd: u32 = @truncate(gregs[@backingInt(Reg.r8)]);
-    const maps_simulated = number == 9 and gregs[@backingInt(Reg.r10)] & 0x20 == 0 and // MAP_ANONYMOUS
-        map_fd >= 0x1000_0000 and map_fd < 0x8000_0000;
+    // A file mapping is not the allocator's `mmap`: with the emulator on,
+    // every descriptor number a run has is the simulation's (`sysemu.zig`,
+    // numbers), and the kernel has no such file.
+    const maps_simulated = number == 9 and emulator != null and gregs[@backingInt(Reg.r10)] & 0x20 == 0; // MAP_ANONYMOUS
     const first = emulator != null and emulatorFirst(number);
     stray: {
         if (!(maps_simulated or first or !expected(number, a, gregs[@backingInt(Reg.rsi)]))) break :stray;
@@ -226,14 +233,15 @@ fn onSigsys(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
                 gregs[@backingInt(Reg.r9)],
             };
             // May switch fibers and come back much later, on this stack.
-            if (emulate(number, &args)) |answer| {
-                gregs[@backingInt(Reg.rax)] = answer;
+            const answer = emulate(number, &args);
+            if (answer) |value| if (value != refused) {
+                gregs[@backingInt(Reg.rax)] = value;
                 @atomicStore(u8, &selector, block, .seq_cst);
                 return;
-            }
+            };
             // One of the harness's own, which the emulator left alone (a
             // futex operation it does not know is a stray).
-            if (first and number != 202 and !maps_simulated and expected(number, a, gregs[@backingInt(Reg.rsi)])) break :stray;
+            if (answer == null and first and number != 202 and !maps_simulated and expected(number, a, gregs[@backingInt(Reg.rsi)])) break :stray;
         }
         if (stray_count == 0) {
             stray_first = number;
@@ -656,7 +664,7 @@ pub fn answerFromVdso(number: u64, args: *const [6]u64) u64 {
             if (args[1] != 0) @as(*align(1) u32, @ptrFromInt(args[1])).* = 0;
             return 0;
         }
-        if (emulate(number, args)) |answer| return answer;
+        if (emulate(number, args)) |answer| if (answer != refused) return answer;
         // Declined: stray, refused as one by system call would be.
         if (stray_count == 0) stray_first = number;
         stray_count +|= 1;

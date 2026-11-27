@@ -238,10 +238,10 @@ What to know before relying on it:
 
 - IPv4 and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
   `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select` is a
-  sleep when it names no descriptor and a stray call when it does; `fork`,
-  `dup2` and `dup3` are stray calls. Simulated descriptor numbers are large, so a
-  library that indexes a table by descriptor (libuv, libevent) will not
-  work.
+  sleep when it names no descriptor and a stray call when it does; `fork` is
+  a stray call. Descriptors are numbered as Linux numbers them, lowest
+  free first, and `dup2`, `dup3` and `close_range` are answered (revision
+  156).
 - Edge-triggered `epoll` reports every edge Linux does and some it does
   not: a program that fails to drain a descriptor is not caught.
 - Clock reads that libc answers through the vDSO are answered from the

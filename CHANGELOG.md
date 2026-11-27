@@ -5,6 +5,64 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 156 (core: descriptor numbers as Linux gives them, dup2, dup3 and close_range in system-call mode)
+
+In system-call mode a program saw the simulator's own descriptor numbers, from `0x1000_0000` up. Linux gives the lowest number free. A program can tell the difference:
+- `dup2` and `dup3` name the number they want, and were strays;
+- a daemon closes or replaces its standard descriptors;
+- `select`'s sets hold numbers below 1024;
+- libuv and libevent keep tables indexed by number.
+
+**What it is** (`src/sim/sysemu.zig`, "numbers").
+- Each node's process has a table of numbers, as each machine's process has on Linux. A new descriptor takes the lowest number free, from 3. The table maps each number to the simulator's own descriptor, which the rest of the emulator deals in, unchanged.
+- Every call that names a descriptor has it put in place of the number:
+  - the first argument;
+  - the directory of an `*at` call;
+  - `epoll_ctl`'s descriptor;
+  - `mmap`'s file;
+  - `poll`'s array;
+  - `/proc/self/fd/N`.
+- Every call that makes one gives it a number: `open`, `socket`, `accept`, `pipe`, `socketpair`, `eventfd`, `timerfd_create`, `epoll_create`, `dup`, `F_DUPFD` with its minimum.
+- A number from 3 up that the run never gave is not open (`EBADF`, and `ENOENT` for `/proc/self/fd/N`), as on Linux. So is a number below zero.
+- A process has at most 1024 numbers open, Linux's default `RLIMIT_NOFILE`. A call that would make one more fails with `EMFILE` before it does anything, as Linux's `get_unused_fd_flags` comes first: an `accept` leaves the connection queued, and an `open` creates nothing.
+- `dup2` and `dup3` are answered as Linux's `ksys_dup3`, in the order its checks come. `close_range` too; its `CLOSE_RANGE_CLOEXEC` only marks the numbers, which changes nothing here.
+- Standard input and output are the test's until the program closes one or puts another in its place. From then on, for the rest of the run, the number is the program's: a daemon's `/dev/null`, a log for output. Standard error stays the test's: its failures, a panic's message and the simulator's notes are written there from inside a run. A program that closes or replaces it is a stray.
+- A call the emulator does not answer, on a standard descriptor the program replaced, is refused (`syscalls.refused`). It never reaches the test's own.
+- `write`, `writev`, `fstat`, `ioctl` and `newfstatat` on a standard descriptor are offered to the emulator first (`src/sim/syscalls.zig`), and every file mapping with them.
+- A node's crash closes its process's numbers: one kept is `EBADF`, and they start again from 3.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- the lowest number for files, a pipe, a socket and an eventfd, and after a close;
+- `F_DUPFD`'s minimum, and its limit;
+- `EBADF` for a closed number in a socket call and as a directory, but not for a path given in full;
+- `POLLNVAL` for a closed number in `poll`;
+- `/proc/self/fd/N`;
+- numbers never given: `close`, `F_GETFD`, -1, `/proc/self/fd/50`, and a loop closing all 1024;
+- `dup2` to a new number, to an open file, to a socket and to an epoll set;
+- `dup2` replacing a number an epoll set watches, which the set then forgets;
+- `dup3`'s flags and `EINVAL`, `dup2` to itself, past the limit and from a closed number;
+- `close_range`'s checks, its marking flag, and closing everything;
+- standard input and output closed, replaced and closed by `close_range`, with the test's own back at every run;
+- each node's numbers apart; numbers across a crash;
+- `EMFILE` at 1024 for `open` (nothing created), `pipe2` (its array untouched), `accept` (the connection still queued) and `F_DUPFD`;
+- strays: a duplicate of the test's standard output, standard error replaced or closed, and an `isatty` the emulator does not answer on a replaced standard descriptor.
+
+**Review.** A fresh reviewer found seven problems, all fixed and tested:
+- a call the emulator did not answer on a replaced standard descriptor reached the test's own (an `isatty` asked the host's terminal);
+- `EMFILE` undid a call after it had taken effect: an `accept`ed connection was dropped, and an `O_CREAT` file was made;
+- the harness's own output could go into the program's descriptor once it replaced standard error (now a stray);
+- a number never given was a stray where Linux says `EBADF`;
+- `F_DUPFD` was recognised by the full 64-bit command where the call reads 32 bits;
+- a call on a closed number skipped its scheduling point;
+- docs that still said `dup2` was a stray, and tests that checked less than they said.
+
+Verified: Linux (WSL2, kernel 6.18), all 41 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (84 of 84). Not run: release builds and `-Dsec`.
+
+**Limits.**
+- A duplicate of a standard descriptor that is still the test's (`dup2(1, 5)`, saving standard output) is a stray: it would be a second number for the test's own output.
+- Standard error cannot be closed or replaced.
+- A descriptor passed by `sendmsg` is still a stray.
+
 ## Revision 155 (core: flock beyond files, FUTEX_WAKE_OP, TFD_IOC_SET_TICKS and MSG_MORE in system-call mode)
 
 Four calls that were strays in system-call mode, each small: a lock on something other than a file, an older glibc's condition-variable wake, a timer's count set by checkpoint-and-restore tools, and a send hint.
