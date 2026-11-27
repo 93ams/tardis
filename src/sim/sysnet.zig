@@ -80,11 +80,19 @@
 //! marked as come from the network, and its race detector has no order
 //! from their sender until the read.
 //!
+//! `MSG_WAITALL` (revision 149) to a stream's `recv`, `recvfrom` and
+//! `recvmsg`: the read waits until the buffer, or every buffer of a
+//! `recvmsg`, is full, and is short only at the end of the stream, an
+//! error, a signal or the socket's `SO_RCVTIMEO`, which runs once for the
+//! whole call; what it read by then is what it returns, and the error is
+//! the next call's. A datagram socket ignores it, as Linux's does; with
+//! `MSG_PEEK` it is not emulated. `sendmmsg` and `recvmmsg` are
+//! `sysemu.zig`'s, made of `sendmsg` and `recvmsg`.
+//!
 //! `epoll` is in `sysfd.zig`. Not emulated (stray): `select` and
-//! `pselect6`; `sendmmsg`, `recvmmsg`,
-//! `MSG_OOB`, `MSG_WAITALL`, `MSG_MORE` and every flag but
-//! `MSG_DONTWAIT`, `MSG_NOSIGNAL` and `MSG_PEEK` (and `MSG_CMSG_CLOEXEC`
-//! to `recvmsg`); a datagram sent from several buffers that is longer than
+//! `pselect6`; `MSG_OOB`, `MSG_MORE` and every flag but
+//! `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_PEEK` and `MSG_WAITALL` (and
+//! `MSG_CMSG_CLOEXEC` to `recvmsg`); a datagram sent from several buffers that is longer than
 //! `gather_max` bytes; a datagram read into several buffers with more
 //! than 64 KiB of room when `limits.rx_buffer_bytes` is above that;
 //! families other than IPv4, IPv6, Unix-domain and netlink (IPv6 and
@@ -352,6 +360,7 @@ const sock_cloexec = 0o2000000;
 const msg_nosignal = 0x4000;
 const msg_dontwait = 0x40;
 const msg_peek = 0x2;
+pub const msg_waitall = 0x100;
 const o_nonblock = 0o4000;
 
 /// Entry point from `sysemu.emulate`: the value for `rax`, or null for a
@@ -667,11 +676,19 @@ fn userBytes(ptr: u64, len: u64) ?[]u8 {
 /// `truncated`, when asked for, is set for a datagram longer than the
 /// buffer.
 fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u64, from_len_ptr: u64, truncated: ?*bool) ?u64 {
-    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek) != 0) return null; // wait for all, out-of-band
+    return receiveUntil(s, slot, buf_ptr, len, flags, from_ptr, from_len_ptr, truncated, sysfd.deadlineOf(s, slot.recv_timeout));
+}
+
+/// `receive`, by the `deadline` of a timeout that began earlier: one
+/// `SO_RCVTIMEO` for every buffer of a `recvmsg` with `MSG_WAITALL`.
+fn receiveUntil(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u64, from_len_ptr: u64, truncated: ?*bool, deadline: ?u64) ?u64 {
+    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek | msg_waitall) != 0) return null; // out-of-band
     const buf = userBytes(buf_ptr, len) orelse return fail(.FAULT);
     const nonblock = slot.nonblock or flags & msg_dontwait != 0;
     const peek = flags & msg_peek != 0;
-    const deadline = sysfd.deadlineOf(s, slot.recv_timeout);
+    // Wait for all: on a stream that may wait (Linux's datagrams ignore it).
+    const all = flags & msg_waitall != 0 and !nonblock and slot.mode == .stream;
+    if (all and peek) return null; // a look that waits for all
     const io = s.io();
     switch (slot.kind) {
         .stream => {
@@ -679,6 +696,13 @@ fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u
             // a reported reset the model gives what arrived before it, then
             // the end.
             if (buf.len == 0) return 0;
+            // An error a wait for all met after some bytes, kept for this
+            // call (`keepError`).
+            if (slot.pending) |e| {
+                slot.pending = null;
+                if (e == .CONNRESET) slot.reset_reported = true;
+                return fail(e);
+            }
             if (nonblock and !s.streamReadable(slot.handle)) return fail(.AGAIN);
             if (!nonblock) if (deadline) |d| if (waitReady(s, slot, d, streamReadable)) |e| return fail(e);
             // A look: what has arrived, left to be read. With nothing, it
@@ -695,14 +719,36 @@ fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u
                 if (slot.gen != gen or slot.kind != .stream) return fail(.BADF);
                 if (deadline) |d| if (s.now_ns >= d and !s.streamReadable(slot.handle)) return fail(.AGAIN);
             };
-            var data = [_][]u8{buf};
-            const r = io.operate(.{ .net_read = .{ .socket_handle = slot.handle, .data = &data } }) catch return fail(.INTR);
-            const got = r.net_read catch |err| {
-                if (err == error.ConnectionResetByPeer) slot.reset_reported = true;
-                return fail(errnoOf(err));
-            };
+            // With `MSG_WAITALL`, read after read until the buffer is
+            // full. Stopped short by the end, an error, a signal or the
+            // timeout, it returns what it has; an error met after some
+            // bytes is the next call's (Linux leaves it in `sk_err`).
+            const gen = slot.gen;
+            var total: usize = 0;
+            while (true) {
+                var data = [_][]u8{buf[total..]};
+                const r = io.operate(.{ .net_read = .{ .socket_handle = slot.handle, .data = &data } }) catch {
+                    if (total == 0) return fail(.INTR);
+                    break;
+                };
+                const got = r.net_read catch |err| {
+                    if (total == 0) {
+                        if (err == error.ConnectionResetByPeer) slot.reset_reported = true;
+                        return fail(errnoOf(err));
+                    }
+                    keepError(slot, errnoOf(err));
+                    break;
+                };
+                total += got.data_len;
+                if (!all or got.data_len == 0 or total == buf.len) break;
+                if (deadline) |d| if (waitReady(s, slot, d, streamReadable)) |_| break;
+                // Closed, or no longer the stream, by another task: what
+                // was read, and no sender to name.
+                if (slot.gen != gen or slot.kind != .stream) return total;
+            }
+            if (slot.gen != gen or slot.kind != .stream) return total;
             if (from_ptr != 0) if (writeAddress(from_ptr, from_len_ptr, slot.peer.?)) |e| return fail(e);
-            return got.data_len;
+            return total;
         },
         .dgram => while (true) {
             if (slot.pending) |e| {
@@ -967,6 +1013,27 @@ fn receiveVectors(s: *Sim, slot: *Slot, iov: []align(1) const Iovec, flags: u32,
         room +|= v.len;
     }
     const one = first orelse return receive(s, slot, 0, 0, flags, from_ptr, from_len_ptr, truncated);
+    // A stream's wait for all fills every vector, each in turn, under one
+    // timeout; short only where `receive` would be.
+    if (slot.mode == .stream and pieces > 1 and flags & msg_waitall != 0 and !slot.nonblock and flags & msg_dontwait == 0) {
+        if (flags & msg_peek != 0) return null;
+        const deadline = sysfd.deadlineOf(s, slot.recv_timeout);
+        const gen = slot.gen;
+        var total: u64 = 0;
+        for (iov) |v| {
+            if (v.len == 0) continue;
+            const rc = receiveUntil(s, slot, v.base, v.len, flags, from_ptr, from_len_ptr, truncated, deadline) orelse return null;
+            if (@as(i64, @bitCast(rc)) < 0) {
+                if (total == 0) return rc;
+                // A later vector's error, after bytes: the next call's.
+                if (slot.gen == gen) keepError(slot, @fromBackingInt(@intCast(-@as(i64, @bitCast(rc)))));
+                break;
+            }
+            total += rc;
+            if (rc < v.len or slot.gen != gen) break;
+        }
+        return total;
+    }
     if (slot.mode == .stream or pieces == 1) return receive(s, slot, one.base, one.len, flags, from_ptr, from_len_ptr, truncated);
     // No datagram is longer than a socket's receive buffer.
     const most = @min(room, s.net.datagramCapacity());
@@ -1065,7 +1132,7 @@ fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     if (msg_ptr == 0) return fail(.FAULT);
     const msg: *align(1) Msghdr = @ptrFromInt(msg_ptr);
     if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
-    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek | msg_cmsg_cloexec) != 0) return null;
+    if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek | msg_waitall | msg_cmsg_cloexec) != 0) return null;
     const iov = switch (iovecs(msg.iov, msg.iovlen, .MSGSIZE)) {
         .ok => |v| v,
         .err => |e| return fail(e),
@@ -1079,6 +1146,23 @@ fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     msg.controllen = 0;
     msg.flags = if (truncated) msg_trunc else 0;
     return rc;
+}
+
+/// An error met after a call had done something, which returned what it
+/// had done: kept for the socket's next read (and `SO_ERROR`, and `poll`),
+/// as Linux keeps it in `sk_err`. Waiting out a timeout is no error. A
+/// reported reset is marked reported when the kept error is taken.
+fn keepError(slot: *Slot, e: E) void {
+    if (e == .AGAIN or e == .BADF) return;
+    if (e == .CONNRESET) slot.reset_reported = false;
+    slot.pending = e;
+}
+
+/// `keepError` for `recvmmsg`, by descriptor (a socket of this file only).
+pub fn keepErrorOf(fd: i32, rc: u64) void {
+    const slot = slotOf(fd) orelse return;
+    const v: i64 = @bitCast(rc);
+    if (v < 0 and v > -4096) keepError(slot, @fromBackingInt(@intCast(-v)));
 }
 
 fn shutdown(s: *Sim, slot: *Slot, how: u64) u64 {
@@ -1299,6 +1383,7 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
             m |= pollhup | in | pollrdhup | out;
             if (!slot.reset_reported) m |= pollerr;
         } else {
+            if (slot.pending != null) m |= pollerr | in; // kept by `keepError`
             const rcv_shut = slot.shut_recv or s.streamResetIsPipe(slot.handle);
             if (rcv_shut) m |= in | pollrdhup;
             if (rcv_shut and slot.shut_send) m |= pollhup;

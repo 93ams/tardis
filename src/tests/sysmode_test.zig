@@ -5034,3 +5034,281 @@ test "system-call mode: a full table of threads is named" {
     limits.tasks_max = 200;
     try tardis.check(gpa, fillsThreads, .{ .iterations = 2, .mode = .syscalls, .report = false, .limits = limits });
 }
+
+// --- MSG_WAITALL, sendmmsg and recvmmsg (revision 149) -----------------------------
+
+const msg_waitall_flag = 0x100;
+const msg_waitforone_flag = 0x10000;
+
+const Mmsghdr = extern struct { hdr: Msghdr = .{}, len: u32 = 0 };
+
+comptime {
+    std.debug.assert(@sizeOf(Msghdr) == 56 and @sizeOf(Mmsghdr) == 64);
+}
+
+fn receiveTimeout(fd: usize, ms: i64) !void {
+    const t: Timeval = .{ .sec = @divTrunc(ms, 1000), .usec = @rem(ms, 1000) * 1000 };
+    _ = try ok(sys6(.setsockopt, fd, 1, 20, @intFromPtr(&t), @sizeOf(Timeval), 0)); // SOL_SOCKET, SO_RCVTIMEO
+}
+
+/// Writes each piece, a few milliseconds apart; then "xy", a pause longer
+/// than the reader's timeout, "end", and closes.
+fn writesPieces(fd: usize, pieces: []const []const u8) void {
+    for (pieces) |piece| {
+        writeAll(fd, piece) catch return;
+        sleepsMs(5);
+    }
+    writeAll(fd, "xy") catch return;
+    sleepsMs(200);
+    writeAll(fd, "end") catch return;
+    close(fd);
+}
+
+fn acceptsAndWritesPieces(listener: usize, pieces: []const []const u8) void {
+    const c = ok(sys(.accept, listener, 0, 0, 0)) catch return;
+    writesPieces(c, pieces);
+}
+
+const pieces_written = [_][]const u8{ "wait", "ing f", "or a", "ll", "abc", "defgh" };
+
+/// The reader's side of `pieces_written`, the same on a TCP stream and
+/// on a pair.
+fn readsPieces(fd: usize) !void {
+    var buf: [32]u8 = @splat('.');
+    // One call, every piece: the read waits for all 15 bytes.
+    try testing.expectEqual(@as(isize, 15), recvFlags(fd, buf[0..15], msg_waitall_flag));
+    try testing.expectEqualStrings("waiting for all", buf[0..15]);
+    // A message's every buffer is filled.
+    buf = @splat('.');
+    const into = [_]Iovec2{ vec(buf[0..3]), vec(buf[3..3]), vec(buf[3..8]) };
+    var msg: Msghdr = .{ .iov = @intFromPtr(&into), .iovlen = into.len };
+    try testing.expectEqual(@as(isize, 8), sys(.recvmsg, fd, @intFromPtr(&msg), msg_waitall_flag, 0));
+    try testing.expectEqualStrings("abcdefgh.", buf[0..9]);
+    // The timeout ends the wait with what came: "xy" of ten.
+    try receiveTimeout(fd, 50);
+    try testing.expectEqual(@as(isize, 2), recvFlags(fd, buf[0..10], msg_waitall_flag));
+    try testing.expectEqualStrings("xy", buf[0..2]);
+    // With nothing at all, it fails as a read would.
+    try testing.expectEqual(errOf(.AGAIN), recvFlags(fd, buf[0..10], msg_waitall_flag));
+    // Not waiting, it is a read of what is there.
+    try testing.expectEqual(errOf(.AGAIN), recvFlags(fd, buf[0..10], msg_waitall_flag | msg_dontwait_flag));
+    // Without the timeout, the end stops it short.
+    try receiveTimeout(fd, 0);
+    try testing.expectEqual(@as(isize, 3), recvFlags(fd, buf[0..10], msg_waitall_flag));
+    try testing.expectEqualStrings("end", buf[0..3]);
+    try testing.expectEqual(@as(isize, 0), recvFlags(fd, buf[0..10], msg_waitall_flag));
+}
+
+fn waitsForAll(env: *Env) !void {
+    // A TCP stream, whose reads the simulation also cuts short at random.
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(listener);
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7600);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 4, 0, 0));
+    var server = try env.io.concurrent(acceptsAndWritesPieces, .{ listener, @as([]const []const u8, &pieces_written) });
+    const client = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(client);
+    _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    try readsPieces(client);
+    server.await(env.io);
+
+    // A pair of sockets.
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    var writer = try env.io.concurrent(writesPieces, .{ pair[1], @as([]const []const u8, &pieces_written) });
+    try readsPieces(pair[0]);
+    writer.await(env.io);
+
+    // A datagram socket ignores it: one datagram, however short.
+    const a = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(a);
+    const b = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(b);
+    const b_at = sockaddr(.{ 127, 0, 0, 1 }, 9600);
+    _ = try ok(sys(.bind, b, @intFromPtr(&b_at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys6(.sendto, a, @intFromPtr("one"), 3, 0, @intFromPtr(&b_at), @sizeOf(SockaddrIn)));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(@as(isize, 3), recvFlags(b, &buf, msg_waitall_flag));
+}
+
+fn writesLate(fd: usize) void {
+    sleepsMs(30);
+    writeAll(fd, "ab") catch return;
+    sleepsMs(30);
+    writeAll(fd, "cd") catch return;
+}
+
+/// Found by review: one timeout for every buffer, and a wait for all that
+/// is told not to wait.
+fn waitsForAllOnce(env: *Env) !void {
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    var buf: [16]u8 = @splat('.');
+    // Not waiting: what is there, a look included.
+    try writeAll(pair[1], "xyz");
+    try testing.expectEqual(@as(isize, 3), recvFlags(pair[0], buf[0..3], msg_peek_flag | msg_waitall_flag | msg_dontwait_flag));
+    try testing.expectEqual(@as(isize, 3), recvFlags(pair[0], buf[0..10], msg_waitall_flag | msg_dontwait_flag));
+    try testing.expectEqualStrings("xyz", buf[0..3]);
+    // "ab" at 30 ms fills the first buffer; the second waits until the
+    // one timeout of 50 ms ends, before "cd" at 60 ms (a timeout begun
+    // again for it would last until 80 ms and take "cd").
+    try receiveTimeout(pair[0], 50);
+    var writer = try env.io.concurrent(writesLate, .{pair[1]});
+    const into = [_]Iovec2{ vec(buf[0..2]), vec(buf[2..12]) };
+    var msg: Msghdr = .{ .iov = @intFromPtr(&into), .iovlen = into.len };
+    try testing.expectEqual(@as(isize, 2), sys(.recvmsg, pair[0], @intFromPtr(&msg), msg_waitall_flag, 0));
+    try testing.expectEqualStrings("ab", buf[0..2]);
+    writer.await(env.io);
+    try testing.expectEqual(@as(isize, 2), recvFlags(pair[0], buf[0..2], msg_waitall_flag));
+    try testing.expectEqualStrings("cd", buf[0..2]);
+}
+
+test "system-call mode: MSG_WAITALL waits for the whole buffer on a stream, until the end or the timeout" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, waitsForAll, .{ .iterations = 50, .mode = .syscalls, .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0 } });
+    try tardis.check(gpa, waitsForAllOnce, .{ .iterations = 30, .mode = .syscalls });
+}
+
+fn isWord(words: []const []const u8, got: []const u8) bool {
+    for (words) |w| {
+        if (std.mem.eql(u8, w, got)) return true;
+    }
+    return false;
+}
+
+fn batches(env: *Env) !void {
+    _ = env;
+    const a = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(a);
+    const b = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(b);
+    const b_at = sockaddr(.{ 127, 0, 0, 1 }, 9700);
+    _ = try ok(sys(.bind, b, @intFromPtr(&b_at), @sizeOf(SockaddrIn), 0));
+    var a_name: SockaddrIn = undefined;
+    var a_len: u32 = @sizeOf(SockaddrIn);
+
+    // Three datagrams in one call, each with its length.
+    const words = [_][]const u8{ "one", "three", "seven!!" };
+    var outs: [3][1]Iovec2 = undefined;
+    var send: [3]Mmsghdr = undefined;
+    for (words, 0..) |w, i| {
+        outs[i] = .{vec(w)};
+        send[i] = .{ .hdr = .{ .name = @intFromPtr(&b_at), .namelen = @sizeOf(SockaddrIn), .iov = @intFromPtr(&outs[i]), .iovlen = 1 } };
+    }
+    try testing.expectEqual(@as(isize, 3), sys(.sendmmsg, a, @intFromPtr(&send), 3, 0));
+    for (words, send) |w, m| try testing.expectEqual(@as(u32, @intCast(w.len)), m.len);
+    _ = try ok(sys(.getsockname, a, @intFromPtr(&a_name), @intFromPtr(&a_len), 0));
+
+    // Received in one call, waiting for each.
+    var bufs: [4][8]u8 = undefined;
+    var froms: [4]SockaddrIn = undefined;
+    var ins: [4][1]Iovec2 = undefined;
+    var recv: [4]Mmsghdr = undefined;
+    const reset = struct {
+        fn f(r: *[4]Mmsghdr, i: *[4][1]Iovec2, bs: *[4][8]u8, fs: *[4]SockaddrIn) void {
+            for (r, i, bs, fs) |*m, *v, *buf, *from| {
+                v.* = .{vec(buf)};
+                m.* = .{ .hdr = .{ .name = @intFromPtr(from), .namelen = @sizeOf(SockaddrIn), .iov = @intFromPtr(v), .iovlen = 1 } };
+            }
+        }
+    }.f;
+    reset(&recv, &ins, &bufs, &froms);
+    try testing.expectEqual(@as(isize, 3), sys6(.recvmmsg, b, @intFromPtr(&recv), 3, 0, 0, 0));
+    // In whatever order they came (datagrams may pass each other).
+    var lengths: usize = 0;
+    for (recv[0..3], bufs[0..3], froms[0..3]) |m, buf, from| {
+        try testing.expect(isWord(&words, buf[0..m.len]));
+        lengths += m.len;
+        try testing.expectEqual(a_name.port_be, from.port_be);
+        try testing.expectEqual(@as(u32, @sizeOf(SockaddrIn)), m.hdr.namelen);
+    }
+    try testing.expectEqual(@as(usize, 15), lengths); // each word once
+    // Waiting for the first and not after it: one there, one received.
+    _ = try ok(sys(.sendmmsg, a, @intFromPtr(&send), 1, 0));
+    reset(&recv, &ins, &bufs, &froms);
+    try testing.expectEqual(@as(isize, 1), sys6(.recvmmsg, b, @intFromPtr(&recv), 4, msg_waitforone_flag, 0, 0));
+    try testing.expectEqualStrings("one", bufs[0][0..recv[0].len]);
+    // Nothing there, and asked not to wait.
+    try testing.expectEqual(errOf(.AGAIN), sys6(.recvmmsg, b, @intFromPtr(&recv), 4, msg_dontwait_flag, 0, 0));
+
+    // A timeout that has run out by the first: one message, and 0 left.
+    _ = try ok(sys(.sendmmsg, a, @intFromPtr(&send), 2, 0));
+    var timeout: [2]i64 = .{ 0, 0 };
+    reset(&recv, &ins, &bufs, &froms);
+    try testing.expectEqual(@as(isize, 1), sys6(.recvmmsg, b, @intFromPtr(&recv), 4, 0, @intFromPtr(&timeout), 0));
+    try testing.expectEqual([2]i64{ 0, 0 }, timeout);
+    const first_len = recv[0].len;
+    try testing.expect(isWord(words[0..2], bufs[0][0..first_len]));
+    // One with time left: the rest, and what is left of it written back.
+    timeout = .{ 5, 0 };
+    try testing.expectEqual(@as(isize, 1), sys6(.recvmmsg, b, @intFromPtr(&recv), 1, 0, @intFromPtr(&timeout), 0));
+    try testing.expect(isWord(words[0..2], bufs[0][0..recv[0].len]));
+    try testing.expectEqual(@as(u32, 8), first_len + recv[0].len); // the other one
+    try testing.expect(timeout[0] <= 5 and timeout[0] >= 0 and timeout[1] >= 0 and timeout[1] < std.time.ns_per_s);
+    try testing.expect(timeout[0] >= 4);
+    // A timeout that is no time is refused.
+    timeout = .{ 0, std.time.ns_per_s };
+    try testing.expectEqual(errOf(.INVAL), sys6(.recvmmsg, b, @intFromPtr(&recv), 1, 0, @intFromPtr(&timeout), 0));
+    timeout = .{ -1, 0 };
+    try testing.expectEqual(errOf(.INVAL), sys6(.recvmmsg, b, @intFromPtr(&recv), 1, 0, @intFromPtr(&timeout), 0));
+
+    // None asked: none done; nowhere to put them: a fault.
+    try testing.expectEqual(@as(isize, 0), sys(.sendmmsg, a, @intFromPtr(&send), 0, 0));
+    try testing.expectEqual(@as(isize, 0), sys6(.recvmmsg, b, @intFromPtr(&recv), 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.FAULT), sys(.sendmmsg, a, 0, 1, 0));
+    try testing.expectEqual(errOf(.FAULT), sys6(.recvmmsg, b, 0, 1, 0, 0, 0));
+
+    // A later message's error ends the call with those done before it.
+    var unix = b_at;
+    unix.family = 1;
+    send[1].hdr.name = @intFromPtr(&unix);
+    try testing.expectEqual(@as(isize, 1), sys(.sendmmsg, a, @intFromPtr(&send), 3, 0));
+    // The first's error is the call's.
+    try testing.expectEqual(errOf(.AFNOSUPPORT), sys(.sendmmsg, a, @intFromPtr(&send[1]), 2, 0));
+    reset(&recv, &ins, &bufs, &froms);
+    try testing.expectEqual(@as(isize, 1), sys6(.recvmmsg, b, @intFromPtr(&recv), 4, msg_waitforone_flag, 0, 0));
+    try testing.expectEqualStrings("one", bufs[0][0..recv[0].len]);
+
+    // A pair: each message a stream's read of what is there.
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    for (&send, 0..) |*m, i| m.hdr = .{ .iov = @intFromPtr(&outs[i]), .iovlen = 1 };
+    try testing.expectEqual(@as(isize, 2), sys(.sendmmsg, pair[0], @intFromPtr(&send), 2, 0));
+    try testing.expectEqual(@as(u32, 5), send[1].len);
+    reset(&recv, &ins, &bufs, &froms);
+    try testing.expectEqual(@as(isize, 1), sys6(.recvmmsg, pair[1], @intFromPtr(&recv), 4, msg_waitforone_flag, 0, 0));
+    try testing.expectEqualStrings("onethree", bufs[0][0..recv[0].len]);
+
+    // A pipe and a file are not sockets.
+    var fds: [2]i32 = undefined;
+    _ = try ok(sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    defer close(fdu(fds[0]));
+    defer close(fdu(fds[1]));
+    try testing.expectEqual(errOf(.NOTSOCK), sys(.sendmmsg, fdu(fds[1]), @intFromPtr(&send), 1, 0));
+    try testing.expectEqual(errOf(.NOTSOCK), sys6(.recvmmsg, fdu(fds[0]), @intFromPtr(&recv), 1, 0, 0, 0));
+    const f = try open("batch", o_creat | o_rdwr);
+    defer close(f);
+    try testing.expectEqual(errOf(.NOTSOCK), sys(.sendmmsg, f, @intFromPtr(&send), 1, 0));
+}
+
+test "system-call mode: sendmmsg and recvmmsg are sendmsg and recvmsg message by message, as Linux has them" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, batches, .{ .iterations = 30, .mode = .syscalls, .faults = .{ .datagram_loss_ppm = 0, .datagram_duplicate_ppm = 0 } });
+}
+
+fn peeksForAll(env: *Env) !void {
+    _ = env;
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    var buf: [4]u8 = undefined;
+    _ = recvFlags(pair[0], &buf, msg_peek_flag | msg_waitall_flag);
+}
+
+test "system-call mode: a look that waits for all is still a stray call" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try testing.expectError(error.StraySyscall, tardis.check(gpa, peeksForAll, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
+}

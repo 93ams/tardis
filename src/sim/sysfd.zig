@@ -37,9 +37,11 @@
 //!   `SOCK_CLOEXEC`): two descriptors, each of which reads what was
 //!   written to the other. It is two pipes, one each way, of 64 KiB
 //!   (Linux's holds about 208 KiB), with no all-or-nothing rule. On it,
-//!   beside what is listed below: `recvfrom` (`MSG_DONTWAIT`, `MSG_PEEK`),
+//!   beside what is listed below: `recvfrom` (`MSG_DONTWAIT`, `MSG_PEEK`,
+//!   `MSG_WAITALL`; not a look that waits for all),
 //!   `sendto` (`MSG_DONTWAIT`, `MSG_NOSIGNAL`), `recvmsg` and `sendmsg`
-//!   (the same flags but `MSG_PEEK`, and no ancillary data), `shutdown`, `getsockname`
+//!   (the same flags but `MSG_PEEK`, and no ancillary data; `sendmmsg`
+//!   and `recvmmsg` are `sysemu.zig`'s), `shutdown`, `getsockname`
 //!   and `getpeername` (unnamed), `setsockopt` (`SO_RCVTIMEO` and
 //!   `SO_SNDTIMEO`, which expire in virtual time; any other is accepted
 //!   and changes nothing) and `getsockopt` for those two, `SO_ERROR`,
@@ -661,6 +663,13 @@ const ReadHow = struct {
     dontwait: bool = false,
     /// `MSG_PEEK`: the bytes stay.
     peek: bool = false,
+    /// `MSG_WAITALL`: read until the buffer is full, short only at the
+    /// end, an error, a signal or the timeout (then with what it read).
+    waitall: bool = false,
+    /// A pair's timeout as it began earlier (one `SO_RCVTIMEO` for every
+    /// buffer of a `recvmsg`), or none if null inside; the slot's own if
+    /// null.
+    deadline: ??u64 = null,
 };
 
 fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
@@ -670,26 +679,55 @@ fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
     const p = &pipes[index];
     // A pair's `SO_RCVTIMEO`: a read that waits that long fails, as a
     // non-blocking one would.
-    const deadline = if (slot.kind == .pair) deadlineOf(s, slot.recv_timeout) else null;
-    while (p.len == 0) {
-        if (p.writers == 0 or p.shut) return 0;
-        if (slot.nonblock or how.dontwait) return fail(.AGAIN);
-        if (deadline) |d| if (s.now_ns >= d) return fail(.AGAIN);
-        if (!wait(s, deadline)) return fail(.INTR);
-        // Closed by another task while this one waited.
-        if (slot.gen != gen) return fail(.BADF);
+    const deadline = how.deadline orelse if (slot.kind == .pair) deadlineOf(s, slot.recv_timeout) else null;
+    // What a wait for all has read so far: returned in place of an error.
+    var done: usize = 0;
+    while (true) {
+        while (p.len == 0) {
+            if (p.writers == 0 or p.shut) return done;
+            if (slot.nonblock or how.dontwait) return partial(done, .AGAIN);
+            if (deadline) |d| if (s.now_ns >= d) return partial(done, .AGAIN);
+            if (!wait(s, deadline)) return partial(done, .INTR);
+            // Closed by another task while this one waited.
+            if (slot.gen != gen) return partial(done, .BADF);
+        }
+        const bytes = pipeBytes(index).?;
+        const n: u32 = @intCast(@min(buf.len - done, p.len));
+        const first = @min(n, pipe_bytes - p.head);
+        @memcpy(buf[done..][0..first], bytes[p.head..][0..first]);
+        @memcpy(buf[done + first ..][0 .. n - first], bytes[0 .. n - first]);
+        if (how.peek) return n;
+        p.head = (p.head + n) % pipe_bytes;
+        p.len -= n;
+        done += n;
+        touchedPipe(index);
+        s.wakeNetwork();
+        if (!how.waitall or done == buf.len) return done;
     }
-    const bytes = pipeBytes(index).?;
-    const n: u32 = @intCast(@min(buf.len, p.len));
-    const first = @min(n, pipe_bytes - p.head);
-    @memcpy(buf[0..first], bytes[p.head..][0..first]);
-    @memcpy(buf[first..n], bytes[0 .. n - first]);
-    if (how.peek) return n;
-    p.head = (p.head + n) % pipe_bytes;
-    p.len -= n;
-    touchedPipe(index);
-    s.wakeNetwork();
-    return n;
+}
+
+/// What was done, or the error if that is nothing.
+fn partial(done: usize, e: E) u64 {
+    return if (done > 0) done else fail(e);
+}
+
+/// A pair's `recvmsg` with `MSG_WAITALL`: every vector filled in turn,
+/// each read waiting for all of it, under one `SO_RCVTIMEO`.
+fn readAll(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool) u64 {
+    if (count > 0 and iov_ptr == 0) return fail(.FAULT);
+    const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
+    const deadline = deadlineOf(s, slot.recv_timeout);
+    const gen = slot.gen;
+    var total: u64 = 0;
+    for (iov) |v| {
+        const buf = userBytes(v.base, v.len) orelse return partial(total, .FAULT);
+        if (buf.len == 0) continue;
+        const rc = pipeRead(s, slot, buf, .{ .dontwait = dontwait, .waitall = true, .deadline = deadline });
+        if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
+        total += rc;
+        if (rc < buf.len or slot.gen != gen) break;
+    }
+    return total;
 }
 
 /// Writes to the pipe `index`: the slot's own, or for one of a pair of
@@ -738,6 +776,7 @@ const sock_stream = 1;
 const msg_peek = 0x2;
 const msg_dontwait = 0x40;
 const msg_nosignal = 0x4000;
+const msg_waitall = sysnet.msg_waitall;
 
 fn socketpair(s: *Sim, domain: u32, type_and_flags: u32, protocol: u32, out_ptr: u64) ?u64 {
     switch (domain) {
@@ -788,9 +827,11 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
         },
         45 => { // recvfrom
             const flags: u32 = @truncate(a[3]);
-            if (flags & ~@as(u32, msg_dontwait | msg_peek | msg_nosignal) != 0) return null; // wait for all, truncate
+            if (flags & ~@as(u32, msg_dontwait | msg_peek | msg_nosignal | msg_waitall) != 0) return null; // truncate
+            // A look that waits for all; one that does not wait is a look.
+            if (flags & msg_peek != 0 and flags & msg_waitall != 0 and flags & msg_dontwait == 0 and !slot.nonblock) return null;
             const buf = userBytes(a[1], a[2]) orelse return fail(.FAULT);
-            const rc = pipeRead(s, slot, buf, .{ .dontwait = flags & msg_dontwait != 0, .peek = flags & msg_peek != 0 });
+            const rc = pipeRead(s, slot, buf, .{ .dontwait = flags & msg_dontwait != 0, .peek = flags & msg_peek != 0, .waitall = flags & msg_waitall != 0 });
             // The sender has no name.
             if (@as(i64, @bitCast(rc)) >= 0 and a[4] != 0 and a[5] != 0) @as(*align(1) u32, @ptrFromInt(a[5])).* = 0;
             return rc;
@@ -811,9 +852,12 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             const msg: *align(1) sysnet.Msghdr = @ptrFromInt(a[1]);
             const flags: u32 = @truncate(a[2]);
             if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
-            if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_cmsg_cloexec) != 0) return null; // a look, wait for all
+            if (flags & ~@as(u32, msg_dontwait | msg_nosignal | msg_waitall | sysnet.msg_cmsg_cloexec) != 0) return null; // a look
             if (msg.iovlen > 1024) return fail(.MSGSIZE);
-            const rc = vectors(s, slot, msg.iov, msg.iovlen, .read, flags & msg_dontwait != 0);
+            const rc = if (flags & msg_waitall != 0)
+                readAll(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0)
+            else
+                vectors(s, slot, msg.iov, msg.iovlen, .read, flags & msg_dontwait != 0);
             if (@as(i64, @bitCast(rc)) < 0) return rc;
             if (msg.name != 0) msg.namelen = 0;
             msg.controllen = 0;

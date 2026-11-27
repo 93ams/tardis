@@ -403,6 +403,8 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
     const raw = fdOf(a[0]);
     // A file's duplicate is the file's own number from here on.
     const fd = resolve(s, raw);
+    // Several messages at once, each as `recvmsg` or `sendmsg` has it.
+    if (number == 299 or number == 307) return messages(s, number, a, fd);
     // Sockets, and any call on a socket descriptor (`sysnet.zig`).
     if ((number >= 41 and number <= 55) or number == 288) {
         // A pair of sockets is two pipes (`sysfd.zig`).
@@ -511,6 +513,68 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
         318 => getrandom(s, a[0], a[1]),
         else => null,
     };
+}
+
+// --- several messages ------------------------------------------------------------
+
+const msg_dontwait = 0x40;
+const msg_waitforone = 0x10000;
+const clock_monotonic = 1;
+/// `UIO_MAXIOV`: the most messages one call takes.
+const messages_max = 1024;
+/// `struct mmsghdr`: a `struct msghdr` (56 bytes), then `msg_len`.
+const mmsghdr_bytes = 64;
+
+/// `recvmmsg` and `sendmmsg` on a simulated socket (a sysnet one, or one
+/// of a pair or a Unix-domain one): `recvmsg` or `sendmsg` over each
+/// message in turn, its length into `msg_len`. How many were done, or the
+/// error of the first. As on Linux: a later message's error ends the call
+/// with the count; `sendmmsg` loses it, `recvmmsg` keeps it for the
+/// socket's next call on an IPv4 socket (`sysnet.keepErrorOf`; a pair's
+/// is lost); `MSG_WAITFORONE` stops waiting after the first message;
+/// `recvmmsg`'s timeout is looked at only after each message (the first
+/// can wait forever), on the node's monotonic clock, and what is left of
+/// it is written back. Not emulated: a message the single call would not
+/// emulate, wherever it is in the list.
+fn messages(s: *Sim, number: u64, a: *const [6]u64, fd: i32) ?u64 {
+    const pair = sysfd.isFd(fd);
+    if (!pair and !sysnet.isSocketFd(fd)) return if (simulated(fd)) fail(.NOTSOCK) else null;
+    sysfd.touched(fd);
+    const receiving = number == 299;
+    var flags: u32 = @truncate(a[3]);
+    const once = receiving and flags & msg_waitforone != 0;
+    flags &= ~@as(u32, msg_waitforone); // `sendmmsg` ignores it
+    var deadline: ?i128 = null;
+    if (receiving and a[4] != 0) {
+        const t = @as(*align(1) const Timespec, @ptrFromInt(a[4])).*;
+        if (t.sec < 0 or t.nsec < 0 or t.nsec >= std.time.ns_per_s) return fail(.INVAL);
+        deadline = clockNs(s, clock_monotonic).? +| (@as(i128, t.sec) * std.time.ns_per_s + t.nsec);
+    }
+    const count = @min(@as(u32, @truncate(a[2])), messages_max);
+    if (count > 0 and a[1] == 0) return fail(.FAULT);
+    var done: u32 = 0;
+    while (done < count) {
+        const header = a[1] + @as(u64, done) * mmsghdr_bytes;
+        const one = [6]u64{ a[0], header, if (once and done > 0) flags | msg_dontwait else flags, 0, 0, 0 };
+        const call: u64 = if (receiving) 47 else 46;
+        const rc = (if (pair) sysfd.emulate(s, call, &one) else sysnet.emulate(s, call, &one)) orelse return null;
+        if (@as(i64, @bitCast(rc)) < 0) {
+            if (done == 0) return rc;
+            if (receiving and !pair) sysnet.keepErrorOf(fd, rc);
+            break;
+        }
+        @as(*align(1) u32, @ptrFromInt(header + 56)).* = @truncate(rc);
+        done += 1;
+        if (deadline) |d| if (clockNs(s, clock_monotonic).? >= d) break;
+    }
+    if (deadline) |d| {
+        const left: i128 = @max(0, d - clockNs(s, clock_monotonic).?);
+        @as(*align(1) Timespec, @ptrFromInt(a[4])).* = .{
+            .sec = @intCast(@divFloor(left, std.time.ns_per_s)),
+            .nsec = @intCast(@mod(left, std.time.ns_per_s)),
+        };
+    }
+    return done;
 }
 
 // --- files -------------------------------------------------------------------

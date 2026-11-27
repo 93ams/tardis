@@ -5,6 +5,31 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 149 (core: sendmmsg, recvmmsg and MSG_WAITALL in system-call mode)
+
+`sendmmsg` and `recvmmsg` were strays, and so was `MSG_WAITALL`, a flag C programs pass to `recv` to read a whole record in one call. glibc's resolver sends its two questions with `sendmmsg`, and UDP servers batch with `recvmmsg`.
+
+**What it is.**
+- `src/sim/sysemu.zig` (`messages`): `sendmmsg` and `recvmmsg` on an IPv4 socket, a pair or a Unix-domain socket are `sendmsg` and `recvmsg` over each message in turn, each length into `msg_len`. They follow Linux:
+  - at most 1024 messages;
+  - `MSG_WAITFORONE` stops waiting after the first;
+  - `recvmmsg`'s timeout is looked at only after each message, on the node's monotonic clock, and what is left of it is written back;
+  - a later message's error ends the call with the count; `recvmmsg` keeps that error for the socket's next call, as Linux keeps it in `sk_err`;
+  - a message the single call would not emulate is a stray wherever it is in the list.
+- `src/sim/sysnet.zig`, `src/sim/sysfd.zig`: `MSG_WAITALL` on a TCP stream, a pair and a Unix-domain socket. The read waits until the buffer, or every buffer of a `recvmsg`, is full. It is short only at the end of the stream, an error, a signal or `SO_RCVTIMEO`, which runs once for the whole call. An error met after some bytes is the next read's (and `SO_ERROR`'s, and `poll`'s). Told not to wait, it is an ordinary read. A datagram socket ignores it.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- A record written in pieces arrives whole on a TCP stream (with the simulation's short reads) and on a pair, by `recv` and by `recvmsg` into several buffers.
+- The timeout ends a wait for all with what came, then with `EAGAIN`; one timeout covers every buffer of a `recvmsg`; the end stops it short; a datagram socket and a call that does not wait are not held.
+- `sendmmsg` and `recvmmsg` of three datagrams in any order; `MSG_WAITFORONE`; a timeout that has run out and one with time left; `EINVAL`, `EFAULT`, a count of 0; a later message's error; a pair; a pipe and a file are `ENOTSOCK`.
+- A look that waits for all is still a stray.
+
+**Review.** A fresh reviewer found an error after some bytes of a wait for all lost (the model reports a fault once, so the next read saw a clean end; now kept for it, as Linux keeps it); `recvmmsg` losing a later message's error (now kept on an IPv4 socket); a stray message after the first hidden by the count (now a stray); a sender's address not written after a short wait for all; a pair refusing a look with `MSG_WAITALL` that would not wait; and `sendmmsg` with `MSG_WAITFORONE` a stray (Linux ignores it). The first two are fixed but not tested: no test makes a reset or an ICMP error arrive in the middle of such a call.
+
+Tested on Linux (WSL2, static musl, Debug): all 41 test binaries pass; Rust 18 of 18 on musl and on glibc 2.41; Windows, Debug: every step passed. Not run: the release configurations and `-Dsec`.
+
+**Limits.** `MSG_PEEK` with `MSG_WAITALL` that would wait is not emulated. A pair's or Unix-domain socket's error after a `recvmmsg`'s first message is lost: they keep none. `select`, `MSG_OOB` and `MSG_MORE` are still strays.
+
 ## Revision 148 (core: system-call mode's own tables, named when full)
 
 Revision 147 names a limit of `Options.limits` that an operation fails on. System-call mode has tables of its own, of fixed sizes, and one that ran out failed its call as the real system would when it runs out (`EMFILE`, `ENOLCK`, `ENOSPC`, `EAGAIN`), with nothing to say it was the simulation's table: a program that opens many descriptors, or a test that starts many threads, failed as if it had a bug.

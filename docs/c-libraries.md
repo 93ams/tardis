@@ -270,8 +270,9 @@ in virtual time. A simulated file can be mapped (`mmap`,
 shared or private; revision 123), which SQLite's WAL mode needs.
 `sendmsg` and `recvmsg` are answered on
 IPv4 sockets and on a pair, without ancillary data: nothing passes a
-descriptor from one end of a pair to the other, and `sendmmsg` and
-`recvmmsg` are not answered.
+descriptor from one end of a pair to the other. `sendmmsg` and
+`recvmmsg` are answered as those, message by message, and `MSG_WAITALL`
+on a stream (revision 149).
 
 A program that looks host names up finds the ones the test writes to
 `/etc/hosts` in the simulated filesystem, which starts empty; there is
