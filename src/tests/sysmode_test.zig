@@ -617,13 +617,15 @@ fn machineIdentity(env: *Env) !void {
     try testing.expectEqualStrings("tardis", std.mem.sliceTo(&name[1], 0));
     try testing.expectEqualStrings("x86_64", std.mem.sliceTo(&name[4], 0));
     try testing.expectEqual(errOf(.FAULT), sys(.uname, 0, 0, 0, 0));
-    // No Unix-domain sockets, no netlink, no IPv6: said so, and no stray.
-    for ([_]usize{ 1, 16, 10 }) |family| {
+    // No netlink, no IPv6, no Unix-domain datagram socket: said so, and
+    // no stray. (A Unix-domain stream socket is answered, revision 145.)
+    for ([_]usize{ 16, 10 }) |family| {
         try testing.expectEqual(errOf(.AFNOSUPPORT), sys(.socket, family, 1, 0, 0));
     }
+    try testing.expectEqual(errOf(.AFNOSUPPORT), sys(.socket, 1, 2, 0, 0));
 }
 
-test "system-call mode: uname is the same machine everywhere, and it has IPv4 sockets only" {
+test "system-call mode: uname is the same machine everywhere, and it has no IPv6 or netlink sockets" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, machineIdentity, .{ .iterations = 3, .mode = .syscalls });
 }
@@ -4526,4 +4528,288 @@ fn timeoutsUnderDrift(env: *Env) !void {
 test "system-call mode: poll, ppoll, epoll_wait and a socket's timeout end by the node's own clock under drift" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, timeoutsUnderDrift, .{ .iterations = 40, .mode = .syscalls, .swarm = false, .faults = .{ .clock_drift_ppm_max = 5000 } });
+}
+
+// --- named Unix-domain sockets -----------------------------------------------------
+
+const SockaddrUn = extern struct { family: u16 = 1, path: [108]u8 = @splat(0) };
+
+/// A path's address, and its length as a program passes it.
+fn unixAddr(path: []const u8) struct { SockaddrUn, usize } {
+    var a: SockaddrUn = .{};
+    @memcpy(a.path[0..path.len], path);
+    return .{ a, 2 + path.len + 1 };
+}
+
+/// An abstract name's address (`name` without its leading zero).
+fn abstractAddr(name: []const u8) struct { SockaddrUn, usize } {
+    var a: SockaddrUn = .{};
+    @memcpy(a.path[1..][0..name.len], name);
+    return .{ a, 2 + 1 + name.len };
+}
+
+fn unixSocket(flags: usize) !usize {
+    return ok(sys(.socket, 1, 1 | flags, 0, 0)); // AF_UNIX, SOCK_STREAM
+}
+
+fn unixListening(path: []const u8) !usize {
+    const fd = try unixSocket(0);
+    const a, const len = unixAddr(path);
+    _ = try ok(sys(.bind, fd, @intFromPtr(&a), len, 0));
+    _ = try ok(sys(.listen, fd, 4, 0, 0));
+    return fd;
+}
+
+fn unixConnected(path: []const u8) !usize {
+    const fd = try unixSocket(0);
+    const a, const len = unixAddr(path);
+    _ = try ok(sys(.connect, fd, @intFromPtr(&a), len, 0));
+    return fd;
+}
+
+/// The name `getsockname` or `getpeername` gives: what follows the family.
+fn nameOf(call: linux.SYS, fd: usize, buf: *SockaddrUn) ![]const u8 {
+    var len: u32 = @sizeOf(SockaddrUn);
+    _ = try ok(sys(call, fd, @intFromPtr(buf), @intFromPtr(&len), 0));
+    try testing.expectEqual(@as(u16, 1), buf.family);
+    return buf.path[0 .. len - 2];
+}
+
+fn pingsServer() void {
+    const c = unixConnected("/srv.sock") catch return;
+    defer close(c);
+    writeAll(c, "ping") catch return;
+    var back: [4]u8 = undefined;
+    readAll(c, &back) catch return;
+}
+
+fn unixSockets(env: *Env) !void {
+    // A server on a path, a client in another task.
+    const srv = try unixListening("/srv.sock");
+    var name: SockaddrUn = undefined;
+    try testing.expectEqualSlices(u8, "/srv.sock\x00", try nameOf(.getsockname, srv, &name));
+    // Its file is there, and stays after the socket closes.
+    var st: [144]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), sys(.newfstatat, cwd, @intFromPtr("/srv.sock"), @intFromPtr(&st), 0));
+    // The name is taken.
+    const again = try unixSocket(0);
+    const srv_addr, const srv_len = unixAddr("/srv.sock");
+    try testing.expectEqual(errOf(.ADDRINUSE), sys(.bind, again, @intFromPtr(&srv_addr), srv_len, 0));
+    close(again);
+    var client = try env.io.concurrent(pingsServer, .{});
+    const conn = try ok(sys(.accept, srv, 0, 0, 0));
+    var got: [4]u8 = undefined;
+    try readAll(conn, &got);
+    try testing.expectEqualStrings("ping", &got);
+    try writeAll(conn, "pong");
+    // The accepted socket has the listener's name; its client has none.
+    try testing.expectEqualSlices(u8, "/srv.sock\x00", try nameOf(.getsockname, conn, &name));
+    try testing.expectEqualSlices(u8, "", try nameOf(.getpeername, conn, &name));
+    client.await(env.io);
+    close(conn);
+
+    // A client sees the server's name as its peer's.
+    const c = try unixConnected("/srv.sock");
+    try testing.expectEqualSlices(u8, "/srv.sock\x00", try nameOf(.getpeername, c, &name));
+    const conn2 = try ok(sys(.accept4, srv, 0, 0, o_nonblock));
+    // Nothing more to accept: a non-blocking listener says so.
+    _ = try ok(sys(.fcntl, srv, 4, o_nonblock, 0)); // F_SETFL
+    try testing.expectEqual(errOf(.AGAIN), sys(.accept, srv, 0, 0, 0));
+    _ = try ok(sys(.fcntl, srv, 4, 0, 0));
+    close(conn2);
+    close(c);
+
+    // `poll` on a listener: readable once a connection waits.
+    var p: PollFd = .{ .fd = @intCast(srv), .events = pollin, .revents = 0 };
+    try testing.expectEqual(@as(isize, 0), sys(.poll, @intFromPtr(&p), 1, 0, 0));
+    const waiting = try unixConnected("/srv.sock");
+    try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&p), 1, 0, 0));
+    // Closed with that connection not accepted: its client reads the end.
+    close(srv);
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), sys(.read, waiting, @intFromPtr(&byte), 1, 0));
+    close(waiting);
+    // No listener at the path now.
+    const late = try unixSocket(0);
+    try testing.expectEqual(errOf(.CONNREFUSED), sys(.connect, late, @intFromPtr(&srv_addr), srv_len, 0));
+    close(late);
+    // Removed, the path is free for another.
+    _ = try ok(sys(.unlink, @intFromPtr("/srv.sock"), 0, 0, 0));
+    const fresh = try unixListening("/srv.sock");
+    const c3 = try unixConnected("/srv.sock");
+    close(try ok(sys(.accept, fresh, 0, 0, 0)));
+    close(c3);
+    // Its file removed under it: the listener cannot be reached by the
+    // path, though another file is made there.
+    _ = try ok(sys(.unlink, @intFromPtr("/srv.sock"), 0, 0, 0));
+    close(try open("/srv.sock", o_creat | o_rdwr));
+    const lost = try unixSocket(0);
+    try testing.expectEqual(errOf(.CONNREFUSED), sys(.connect, lost, @intFromPtr(&srv_addr), srv_len, 0));
+    close(lost);
+    close(fresh);
+
+    // An abstract name: no file, and taken while bound.
+    const abs = try unixSocket(0);
+    const abs_addr, const abs_len = abstractAddr("tardis-abs");
+    _ = try ok(sys(.bind, abs, @intFromPtr(&abs_addr), abs_len, 0));
+    _ = try ok(sys(.listen, abs, 4, 0, 0));
+    try testing.expectEqualSlices(u8, "\x00tardis-abs", try nameOf(.getsockname, abs, &name));
+    const twin = try unixSocket(0);
+    try testing.expectEqual(errOf(.ADDRINUSE), sys(.bind, twin, @intFromPtr(&abs_addr), abs_len, 0));
+    _ = try ok(sys(.connect, twin, @intFromPtr(&abs_addr), abs_len, 0));
+    const abs_conn = try ok(sys(.accept, abs, 0, 0, 0));
+    try writeAll(twin, "x");
+    try readAll(abs_conn, &byte);
+    close(abs_conn);
+    close(twin);
+
+    // The backlog: with 0, one connection waits and the next would wait
+    // for room (a non-blocking one says so).
+    _ = try ok(sys(.listen, abs, 0, 0, 0));
+    const first = try unixSocket(0);
+    _ = try ok(sys(.connect, first, @intFromPtr(&abs_addr), abs_len, 0));
+    const second = try unixSocket(o_nonblock);
+    try testing.expectEqual(errOf(.AGAIN), sys(.connect, second, @intFromPtr(&abs_addr), abs_len, 0));
+    close(second);
+    close(first);
+    close(abs);
+
+    // `bind` with the family alone: a name of five hex digits.
+    const auto = try unixSocket(0);
+    var family_only: SockaddrUn = .{};
+    _ = try ok(sys(.bind, auto, @intFromPtr(&family_only), 2, 0));
+    const given = try nameOf(.getsockname, auto, &name);
+    try testing.expectEqual(@as(usize, 6), given.len);
+    try testing.expectEqual(@as(u8, 0), given[0]);
+    close(auto);
+
+    // Linux's errors.
+    const e = try unixSocket(0);
+    defer close(e);
+    const none_addr, const none_len = unixAddr("/nothing-here");
+    try testing.expectEqual(errOf(.NOENT), sys(.connect, e, @intFromPtr(&none_addr), none_len, 0));
+    close(try open("/plain", o_creat | o_rdwr));
+    const plain_addr, const plain_len = unixAddr("/plain");
+    try testing.expectEqual(errOf(.CONNREFUSED), sys(.connect, e, @intFromPtr(&plain_addr), plain_len, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.listen, e, 1, 0, 0)); // not bound
+    try testing.expectEqual(errOf(.INVAL), sys(.accept, e, 0, 0, 0)); // not listening
+    try testing.expectEqual(errOf(.INVAL), sys(.read, e, @intFromPtr(&byte), 1, 0));
+    try testing.expectEqual(errOf(.NOTCONN), sys(.write, e, @intFromPtr(&byte), 1, 0));
+    try testing.expectEqual(errOf(.NOTCONN), sys(.getpeername, e, @intFromPtr(&name), @intFromPtr(&name), 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.bind, e, @intFromPtr(&none_addr), 1, 0));
+    var inet_family: SockaddrUn = .{ .family = 2 };
+    try testing.expectEqual(errOf(.INVAL), sys(.bind, e, @intFromPtr(&inet_family), 4, 0));
+    try testing.expectEqual(errOf(.NOENT), sys(.bind, e, @intFromPtr(&unixAddr("/no/dir.sock")[0]), unixAddr("/no/dir.sock")[1], 0));
+}
+
+test "system-call mode: named Unix-domain stream sockets, on a path and abstract" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, unixSockets, .{ .iterations = 20, .mode = .syscalls });
+}
+
+var unix_result: isize = 0;
+
+fn acceptsUnix(listener: usize) void {
+    unix_result = sys(.accept, listener, 0, 0, 0);
+}
+
+fn connectsTo(path: []const u8) void {
+    const fd = unixSocket(0) catch return;
+    const a, const len = unixAddr(path);
+    unix_result = sys(.connect, fd, @intFromPtr(&a), len, 0);
+}
+
+/// The cases a review found, and a few more.
+fn unixSocketsMore(env: *Env) !void {
+    var name: SockaddrUn = undefined;
+    const srv = try unixListening("/more.sock");
+    defer close(srv);
+
+    // Connected already; a listener connecting.
+    const c = try unixConnected("/more.sock");
+    const srv_addr, const srv_len = unixAddr("/more.sock");
+    try testing.expectEqual(errOf(.ISCONN), sys(.connect, c, @intFromPtr(&srv_addr), srv_len, 0));
+    const none_addr, const none_len = unixAddr("/missing.sock");
+    try testing.expectEqual(errOf(.NOENT), sys(.connect, srv, @intFromPtr(&none_addr), none_len, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.connect, srv, @intFromPtr(&srv_addr), srv_len, 0));
+    // Who is at the other end: this process, of the one user.
+    var cred: [3]u32 = undefined;
+    var cred_len: u32 = @sizeOf([3]u32);
+    _ = try ok(sys6(.getsockopt, c, 1, 17, @intFromPtr(&cred), @intFromPtr(&cred_len), 0)); // SO_PEERCRED
+    try testing.expectEqual(@as(u32, 1000), cred[1]);
+    try testing.expect(cred[0] != 0);
+    const loose = try unixSocket(0);
+    _ = try ok(sys6(.getsockopt, loose, 1, 17, @intFromPtr(&cred), @intFromPtr(&cred_len), 0));
+    try testing.expectEqual([3]u32{ 0, std.math.maxInt(u32), std.math.maxInt(u32) }, cred);
+    // `shutdown` of a socket that is not connected: 0, as Linux.
+    _ = try ok(sys(.shutdown, loose, 2, 0, 0));
+    close(loose);
+    close(try ok(sys(.accept, srv, 0, 0, 0)));
+    close(c);
+
+    // A connect waiting for room, which an `accept` makes.
+    _ = try ok(sys(.listen, srv, 0, 0, 0));
+    const first = try unixConnected("/more.sock");
+    unix_result = 1;
+    var second = try env.io.concurrent(connectsTo, .{"/more.sock"});
+    sleepsMs(5);
+    try testing.expectEqual(@as(isize, 1), unix_result); // still waiting
+    close(try ok(sys(.accept, srv, 0, 0, 0)));
+    second.await(env.io);
+    try testing.expectEqual(@as(isize, 0), unix_result);
+    close(try ok(sys(.accept, srv, 0, 0, 0)));
+    close(first);
+
+    // A listener shut down for reading: a waiting `accept` fails with
+    // `EINVAL`, and a `connect` is refused.
+    const stop = try unixListening("/stop.sock");
+    defer close(stop);
+    unix_result = 1;
+    var waiter = try env.io.concurrent(acceptsUnix, .{stop});
+    sleepsMs(5);
+    _ = try ok(sys(.shutdown, stop, 2, 0, 0));
+    waiter.await(env.io);
+    try testing.expectEqual(errOf(.INVAL), unix_result);
+    const stop_addr, const stop_len = unixAddr("/stop.sock");
+    const refused = try unixSocket(0);
+    try testing.expectEqual(errOf(.CONNREFUSED), sys(.connect, refused, @intFromPtr(&stop_addr), stop_len, 0));
+    close(refused);
+
+    // An abstract name is free again once its listener is closed, though
+    // a connection it accepted is still open.
+    const abs = try unixSocket(0);
+    const abs_addr, const abs_len = abstractAddr("tardis-again");
+    _ = try ok(sys(.bind, abs, @intFromPtr(&abs_addr), abs_len, 0));
+    _ = try ok(sys(.listen, abs, 1, 0, 0));
+    const client = try unixSocket(0);
+    _ = try ok(sys(.connect, client, @intFromPtr(&abs_addr), abs_len, 0));
+    const taken = try ok(sys(.accept, abs, 0, 0, 0));
+    try testing.expectEqualSlices(u8, "\x00tardis-again", try nameOf(.getsockname, taken, &name));
+    close(abs);
+    const again = try unixSocket(0);
+    _ = try ok(sys(.bind, again, @intFromPtr(&abs_addr), abs_len, 0));
+    close(again);
+    close(taken);
+    close(client);
+
+    // A file renamed over a socket's: the path names that file now, and
+    // reaches no listener.
+    const r = try unixListening("/r.sock");
+    defer close(r);
+    close(try open("/other", o_creat | o_rdwr));
+    _ = try ok(sys(.rename, @intFromPtr("/other"), @intFromPtr("/r.sock"), 0, 0));
+    const r_addr, const r_len = unixAddr("/r.sock");
+    const late = try unixSocket(0);
+    try testing.expectEqual(errOf(.CONNREFUSED), sys(.connect, late, @intFromPtr(&r_addr), r_len, 0));
+    close(late);
+
+    // A datagram or packet socket of the Unix domain is refused, as
+    // `syslog` expects of a machine without one.
+    try testing.expectEqual(errOf(.AFNOSUPPORT), sys(.socket, 1, 2, 0, 0)); // SOCK_DGRAM
+    try testing.expectEqual(errOf(.AFNOSUPPORT), sys(.socket, 1, 5, 0, 0)); // SOCK_SEQPACKET
+}
+
+test "system-call mode: Unix-domain sockets: connect, shutdown, names and files in the cases Linux has" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, unixSocketsMore, .{ .iterations = 20, .mode = .syscalls });
 }

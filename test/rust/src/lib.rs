@@ -286,6 +286,68 @@ pub extern "C" fn rust_tcp() -> i32 {
     0
 }
 
+/// A server on a Unix-domain socket and its clients, each in a thread:
+/// `UnixListener` on a path and on an abstract name, `UnixStream::connect`,
+/// and the names each end sees.
+#[no_mangle]
+pub extern "C" fn rust_unix_listener() -> i32 {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    fn serve(listener: UnixListener, clients: usize) -> std::thread::JoinHandle<bool> {
+        std::thread::spawn(move || {
+            for _ in 0..clients {
+                let Ok((mut conn, _)) = listener.accept() else { return false };
+                let mut buf = [0u8; 5];
+                if conn.read_exact(&mut buf).is_err() || conn.write_all(&buf).is_err() {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+    fn echoes(mut c: UnixStream, msg: &[u8; 5]) -> bool {
+        let mut back = [0u8; 5];
+        c.write_all(msg).is_ok() && c.read_exact(&mut back).is_ok() && &back == msg
+    }
+    let Ok(listener) = UnixListener::bind("/echo.sock") else { return 1 };
+    match listener.local_addr() {
+        Ok(a) if a.as_pathname() == Some(std::path::Path::new("/echo.sock")) => {}
+        _ => return 2,
+    }
+    let server = serve(listener, 3);
+    let mut clients = Vec::new();
+    for id in 0..3u8 {
+        clients.push(std::thread::spawn(move || -> bool {
+            let Ok(c) = UnixStream::connect("/echo.sock") else { return false };
+            echoes(c, &[b'a' + id; 5])
+        }));
+    }
+    for c in clients {
+        if !c.join().unwrap_or(false) {
+            return 3;
+        }
+    }
+    if !server.join().unwrap_or(false) {
+        return 4;
+    }
+    // The file stays after the listener is gone, and a bind there fails.
+    if UnixListener::bind("/echo.sock").is_ok() {
+        return 5;
+    }
+    let Ok(abs) = SocketAddr::from_abstract_name(b"tardis-rust") else { return 6 };
+    let Ok(listener) = UnixListener::bind_addr(&abs) else { return 7 };
+    let server = serve(listener, 1);
+    let Ok(c) = UnixStream::connect_addr(&abs) else { return 8 };
+    match c.peer_addr() {
+        Ok(a) if a.as_abstract_name() == Some(&b"tardis-rust"[..]) => {}
+        _ => return 9,
+    }
+    if !echoes(c, b"hello") || !server.join().unwrap_or(false) {
+        return 10;
+    }
+    0
+}
+
 /// `set_read_timeout` and `set_write_timeout` on a TCP stream and on a
 /// Unix-domain pair: a read with nothing coming, or a write to a peer
 /// that reads nothing, gives up after the timeout in virtual time.

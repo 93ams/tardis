@@ -1500,6 +1500,41 @@ fn link(s: *Sim, old_fd: i32, old_ptr: u64, new_fd: i32, new_ptr: u64, flags: u3
     return 0;
 }
 
+// --- a Unix-domain socket's file ----------------------------------------------
+
+pub const PathFile = union(enum) { inode: vfs_mod.InodeId, err: E, foreign };
+
+/// `bind` of a Unix-domain socket to a path: makes its file there, which
+/// must not exist (`EADDRINUSE`), and gives the file's inode.
+pub fn makeSocketFile(s: *Sim, path: []const u8) PathFile {
+    const dir = switch (dirOf(s, at_fdcwd, path)) {
+        .dir => |d| d,
+        .closed => return .{ .err = .BADF },
+        .foreign => return .foreign,
+    };
+    const f = dir.createFile(s.io(), path, .{ .exclusive = true }) catch |err| return .{ .err = switch (errnoOf(err)) {
+        .EXIST => .ADDRINUSE,
+        else => |e| e,
+    } };
+    defer f.close(s.io());
+    const h = s.vfs.handle(@bitCast(@as(i32, f.handle))) catch return .{ .err = .NOENT };
+    return .{ .inode = h.inode };
+}
+
+/// `connect` of a Unix-domain socket to a path: the inode of what is
+/// there.
+pub fn socketFileInode(s: *Sim, path: []const u8) PathFile {
+    const dir = switch (dirOf(s, at_fdcwd, path)) {
+        .dir => |d| d,
+        .closed => return .{ .err = .BADF },
+        .foreign => return .foreign,
+    };
+    const f = dir.openFile(s.io(), path, .{ .allow_directory = true }) catch |err| return .{ .err = errnoOf(err) };
+    defer f.close(s.io());
+    const h = s.vfs.handle(@bitCast(@as(i32, f.handle))) catch return .{ .err = .NOENT };
+    return .{ .inode = h.inode };
+}
+
 fn rename(s: *Sim, old_fd: i32, old_ptr: u64, new_fd: i32, new_ptr: u64, flags: u32) ?u64 {
     const old = cstr(old_ptr) orelse return fail(.FAULT);
     const new = cstr(new_ptr) orelse return fail(.FAULT);
@@ -1519,6 +1554,8 @@ fn rename(s: *Sim, old_fd: i32, old_ptr: u64, new_fd: i32, new_ptr: u64, flags: 
         1 => old_dir.renamePreserve(old, new_dir, new, io) catch |err| return fail(errnoOf(err)), // RENAME_NOREPLACE
         else => return fail(.INVAL),
     }
+    // What the new name named is gone: a socket's file, perhaps.
+    sysfd.socketFilesGone(s);
     return 0;
 }
 
@@ -1534,6 +1571,7 @@ fn unlink(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32) ?u64 {
         dir.deleteDir(s.io(), path) catch |err| return fail(errnoOf(err));
     } else {
         dir.deleteFile(s.io(), path) catch |err| return fail(errnoOf(err));
+        sysfd.socketFilesGone(s);
     }
     return 0;
 }
@@ -1671,7 +1709,7 @@ fn uname(buf_ptr: u64) u64 {
 // --- stat ----------------------------------------------------------------------
 
 /// Every file belongs to this user and group, who is also the caller.
-const owner_id = 1000;
+pub const owner_id = 1000;
 
 /// x86_64 `struct stat`, as the kernel fills it.
 const KernelStat = extern struct {

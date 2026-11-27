@@ -261,8 +261,9 @@ pair, which give up after their time in virtual time (`SO_RCVTIMEO`,
 `SO_SNDTIMEO`, revision 137). On musl and on glibc.
 
 A pair of connected sockets (`socketpair`, Unix domain, stream) is
-answered. A named Unix-domain socket is not: `socket(AF_UNIX, ...)`
-fails with `EAFNOSUPPORT`. A simulated file can be locked with
+answered, and so are named Unix-domain stream sockets, on a path or an
+abstract name (revision 145): Rust's `UnixListener` and `UnixStream`
+are tested. A datagram Unix-domain socket is not. A simulated file can be locked with
 `flock` (revision 139), as `std.Io.File.lock` and lockfile helpers do,
 and with open-file-description byte-range locks (`F_OFD_SETLK`), each
 in virtual time. A simulated file can be mapped (`mmap`,

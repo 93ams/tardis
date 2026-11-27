@@ -198,7 +198,7 @@ with `Options.mode`.
 |---|---|---|
 | The code does its I/O through | `std.Io` (`env.io`, `env.dir`) | its own system calls: `std.os.linux`, `std.posix`, a C library |
 | Platforms | every one TARDIS runs on | Linux on x86_64, kernel 5.11 or later |
-| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4 sockets, pipes, `eventfd`, `timerfd`, `poll` and `epoll`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
+| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `poll` and `epoll`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
 | A call outside that | cannot be made through `env.io` | fails the run with `error.StraySyscall`, naming the call |
 
 Use `.std_io` when the code takes an `Io`: it is the complete simulation,
@@ -236,7 +236,7 @@ C++ program, on musl and on glibc, as part of `zig build test`.
 
 What to know before relying on it:
 
-- IPv4 sockets are emulated, blocking and non-blocking, with pipes,
+- IPv4 and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
   `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select`, `fork`,
   `dup2` and `dup3` are stray calls. Simulated descriptor numbers are large, so a
   library that indexes a table by descriptor (libuv, libevent) will not

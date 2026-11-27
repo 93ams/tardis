@@ -259,6 +259,18 @@ test "rust: set_read_timeout and set_write_timeout give up in virtual time" {
     try tardis.check(testing.allocator, timeouts, options);
 }
 
+extern fn rust_unix_listener() c_int;
+
+fn unixListener(env: *Env) !void {
+    _ = env;
+    try testing.expectEqual(@as(c_int, 0), rust_unix_listener());
+}
+
+test "rust: UnixListener and UnixStream::connect, on a path and on an abstract name" {
+    if (skip()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, unixListener, options);
+}
+
 extern fn rust_resolve() c_int;
 
 /// The simulated filesystem starts empty: the program's host names are

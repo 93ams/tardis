@@ -76,8 +76,9 @@
 //! `recvmsg`); a datagram sent from several buffers that is longer than
 //! `gather_max` bytes; a datagram read into several buffers with more
 //! than 64 KiB of room when `limits.rx_buffer_bytes` is above that;
-//! families other than IPv4, IPv6, Unix-domain and netlink (those three
-//! are refused with `EAFNOSUPPORT`: the machine has none). A stream `bind` reserves its port, as
+//! families other than IPv4, IPv6, Unix-domain and netlink (IPv6 and
+//! netlink are refused with `EAFNOSUPPORT`: the machine has neither; a
+//! Unix-domain stream socket is `sysfd.zig`'s). A stream `bind` reserves its port, as
 //! the kernel's does, and `listen` or `connect` after it use that port.
 
 const std = @import("std");
@@ -386,11 +387,14 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
 }
 
 fn socket(s: *Sim, domain: u32, type_and_flags: u32, protocol: u32) ?u64 {
-    // The simulated machine has IPv4 and nothing else. A C library asks
-    // for the other three in passing, when it looks a host name up (IPv6,
-    // a name-service cache on a Unix-domain socket, the interfaces over
-    // netlink), and goes on without them when told they are not there.
-    if (domain == af_inet6 or domain == af_unix or domain == af_netlink) return fail(.AFNOSUPPORT);
+    // The simulated machine has IPv4 and Unix-domain sockets. A C library
+    // asks for the other two in passing, when it looks a host name up
+    // (IPv6, the interfaces over netlink), and goes on without them when
+    // told they are not there.
+    if (domain == af_inet6 or domain == af_netlink) return fail(.AFNOSUPPORT);
+    // A Unix-domain stream socket is `sysfd.zig`'s; one looking for a
+    // name-service cache finds no file at its path, and goes on.
+    if (domain == af_unix) return sysfd.unixSocket(s, type_and_flags, protocol);
     if (domain != af_inet) return null;
     const mode: Mode = switch (type_and_flags & ~@as(u32, sock_nonblock | sock_cloexec)) {
         sock_stream => if (protocol == 0 or protocol == 6) .stream else return fail(.PROTONOSUPPORT),

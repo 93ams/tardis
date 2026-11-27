@@ -83,6 +83,28 @@
 //! Every call here is a point where the scheduler may switch tasks, as
 //! every simulated operation is.
 //!
+//! - Named Unix-domain stream sockets (revision 145): `socket(AF_UNIX,
+//!   SOCK_STREAM)`, `bind` to a path or an abstract name (or, with the
+//!   family alone, a name of five hex digits), `listen`, `accept`,
+//!   `accept4`, `connect`, `getsockname`, `getpeername`. A connection is
+//!   a pair as above, with names. `bind` to a path makes a file there,
+//!   which must not exist (`EADDRINUSE`) and stays until it is removed,
+//!   as on Linux; `connect` to a path with nothing there is `ENOENT`, and
+//!   to a file no listener has `ECONNREFUSED`. A listener holds up to its
+//!   backlog plus one connections not yet accepted, as Linux's (at most
+//!   `backlog_cap`); a `connect` past them waits, or fails with `EAGAIN`
+//!   when non-blocking. `shutdown` of a listener for reading stops a
+//!   waiting `accept` (`EINVAL`) and refuses connections, as Linux's;
+//!   `SO_PEERCRED` says this process and user. A datagram or packet
+//!   socket of the domain is refused with `EAFNOSUPPORT`, as before
+//!   (`syslog` asks for one first and goes on). Divergences: the file is
+//!   a regular file to `stat` (`S_IFREG`, where Linux's is `S_IFSOCK`),
+//!   and a listener whose file is removed through `std.Io` rather than by
+//!   system call could be reached through a later file given the same
+//!   inode; a connection not accepted when its listener closes gives its
+//!   client the end where Linux gives `ECONNRESET`; `bind` of a connected
+//!   socket with no name of its own is stray.
+//!
 //! Not emulated (stray): a pair of datagram or `SOCK_SEQPACKET` sockets;
 //! a `sendmsg` on a pair that carries ancillary data, so no descriptor or
 //! credential is passed through one (`sendmsg` and `recvmsg` without it
@@ -101,6 +123,8 @@ const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const sysemu = @import("sysemu.zig");
 const sysnet = @import("sysnet.zig");
+const vfs_mod = @import("../model/vfs.zig");
+const syscalls = @import("syscalls.zig");
 
 const E = linux.E;
 
@@ -115,7 +139,9 @@ pub const pipe_bytes = 65536;
 /// POSIX `PIPE_BUF`: a write of up to this many bytes is not split.
 const pipe_atomic_bytes = 4096;
 
-const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd };
+/// `unix`: a Unix-domain stream socket from `socket`, not connected
+/// (fresh, bound or listening). Connected, it is a `pair`.
+const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix };
 
 const Slot = struct {
     kind: Kind = .free,
@@ -139,6 +165,14 @@ const Slot = struct {
     /// (`readTimeout`), which every duplicate has.
     recv_timeout: ?u64 = null,
     send_timeout: ?u64 = null,
+    /// A Unix-domain socket's name, and once connected its peer's
+    /// (unnamed for a pair from `socketpair`).
+    name: Name = .{},
+    peer: Name = .{},
+    /// The name is its own: bound by it (and kept once it connected), not
+    /// its listener's, which an accepted socket shows. An abstract name is
+    /// taken while a socket owns it.
+    owns_name: bool = false,
 };
 
 const Pipe = struct {
@@ -237,6 +271,9 @@ threadlocal var slots: [slots_max]Slot = @splat(.{});
 threadlocal var pipes: [pipes_max]Pipe = @splat(.{});
 threadlocal var counters: [slots_max]Counter = @splat(.{});
 threadlocal var timers: [slots_max]Timer = @splat(.{});
+threadlocal var unixes: [unix_max]UnixSock = @splat(.{});
+/// Names handed out by `bind` with no name asked for.
+threadlocal var autobinds: u32 = 0;
 threadlocal var epolls: [epolls_max]Epoll = @splat(.{});
 /// The pipes' bytes, mapped on the first `pipe` of the thread and kept.
 threadlocal var pipe_buffers: ?[]u8 = null;
@@ -258,6 +295,8 @@ pub fn reset() void {
     for (&pipes) |*p| p.* = .{};
     counters = @splat(.{});
     timers = @splat(.{});
+    unixes = @splat(.{});
+    autobinds = 0;
     for (&epolls) |*e| e.* = .{};
     epoll_count = 0;
     net_changes = 0;
@@ -332,6 +371,16 @@ fn release(index: usize) void {
             const t = &timers[slot.object];
             t.holders -= 1;
             if (t.holders == 0) t.* = .{};
+        },
+        .unix => {
+            const u = &unixes[slot.object];
+            u.holders -= 1;
+            if (u.holders == 0) {
+                // Connections not accepted go with it: their client reads
+                // the end and fails to write.
+                for (u.pending[0..u.len]) |pending| dropEnd(pending.reads, pending.writes);
+                u.* = .{};
+            }
         },
         .epoll => {
             const e = &epolls[slot.object];
@@ -540,7 +589,11 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         287 => timerfdGettime(s, slot, a[1]),
         0 => read(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), false),
         1 => write(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), false),
-        44, 45, 46, 47, 48, 51, 52, 54, 55 => if (slot.kind == .pair) onSocket(s, slot, number, a) else fail(.NOTSOCK),
+        42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288 => switch (slot.kind) {
+            .pair => onSocket(s, slot, number, a),
+            .unix => onUnix(s, slot, number, a),
+            else => fail(.NOTSOCK),
+        },
         19 => vectors(s, slot, a[1], a[2], .read, false),
         20 => vectors(s, slot, a[1], a[2], .write, false),
         3 => blk: {
@@ -719,6 +772,11 @@ fn socketpair(s: *Sim, domain: u32, type_and_flags: u32, protocol: u32, out_ptr:
 /// The calls only a socket has, on one of a pair.
 fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
     switch (number) {
+        42 => return fail(.ISCONN), // connect
+        43, 288, 50 => return fail(.INVAL), // accept, accept4, listen: not listening
+        // bind of a connected socket: Linux names one from `socketpair`
+        // that has no name; not emulated.
+        49 => return if (slot.name.len == 0) null else fail(.INVAL),
         44 => { // sendto
             const flags: u32 = @truncate(a[3]);
             if (flags & ~@as(u32, msg_dontwait | msg_nosignal) != 0) return null; // out-of-band, more
@@ -769,16 +827,16 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             s.wakeNetwork();
             return 0;
         },
-        51, 52 => { // getsockname, getpeername: a family and no name
-            if (a[1] == 0 or a[2] == 0) return fail(.FAULT);
-            const len: *align(1) u32 = @ptrFromInt(a[2]);
-            if (@as(i32, @bitCast(len.*)) < 0) return fail(.INVAL);
-            const family = std.mem.toBytes(@as(u16, af_unix));
-            const n = @min(len.*, family.len);
-            @memcpy(@as([*]u8, @ptrFromInt(a[1]))[0..n], family[0..n]);
-            len.* = family.len;
-            return 0;
-        },
+        51 => return writeName(&slot.name, a[1], a[2]), // getsockname
+        52 => return writeName(&slot.peer, a[1], a[2]), // getpeername
+        54, 55 => return socketOption(slot, number, a),
+        else => unreachable,
+    }
+}
+
+/// `setsockopt` and `getsockopt` on a Unix-domain socket, connected or not.
+fn socketOption(slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
+    switch (number) {
         54 => { // setsockopt: the timeouts; any other is accepted and changes nothing
             const which = timeoutOption(a[1], a[2]) orelse return 0;
             const timeout = switch (readTimeout(a[3], a[4])) {
@@ -787,7 +845,7 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             };
             // The socket's: every duplicate has it.
             for (&slots) |*other| {
-                if (other.kind != .pair or other.description != slot.description) continue;
+                if ((other.kind != .pair and other.kind != .unix) or other.description != slot.description) continue;
                 switch (which) {
                     .recv => other.recv_timeout = timeout,
                     .send => other.send_timeout = timeout,
@@ -801,11 +859,13 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
                 .send => slot.send_timeout,
             }, a[3], a[4]);
             if (a[1] != 1) return fail(.OPNOTSUPP); // not SOL_SOCKET
+            if (a[2] == 17) return peerCredentials(slot, a[3], a[4]); // SO_PEERCRED
             const value: i32 = switch (a[2]) {
                 4 => 0, // SO_ERROR
                 3 => sock_stream, // SO_TYPE
                 39 => af_unix, // SO_DOMAIN
                 7, 8 => pipe_bytes, // SO_SNDBUF, SO_RCVBUF
+                30 => @intFromBool(slot.kind == .unix and unixes[slot.object].listening), // SO_ACCEPTCONN
                 else => return null,
             };
             if (a[3] == 0 or a[4] == 0) return fail(.FAULT);
@@ -819,6 +879,378 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
         },
         else => unreachable,
     }
+}
+
+/// `SO_PEERCRED`: who is at the other end. Every connection is inside
+/// this process, of user `sysemu.owner_id`; a socket not connected has
+/// none (pid 0, user and group -1), as Linux says.
+fn peerCredentials(slot: *const Slot, value_ptr: u64, len_ptr: u64) u64 {
+    if (value_ptr == 0 or len_ptr == 0) return fail(.FAULT);
+    const len: *align(1) u32 = @ptrFromInt(len_ptr);
+    if (@as(i32, @bitCast(len.*)) < 0) return fail(.INVAL);
+    const cred: [3]u32 = if (slot.kind == .pair)
+        .{ @truncate(syscalls.raw6(39, 0, 0, 0, 0, 0, 0)), sysemu.owner_id, sysemu.owner_id }
+    else
+        .{ 0, std.math.maxInt(u32), std.math.maxInt(u32) };
+    const bytes = std.mem.asBytes(&cred);
+    const n = @min(len.*, bytes.len);
+    @memcpy(@as([*]u8, @ptrFromInt(value_ptr))[0..n], bytes[0..n]);
+    len.* = n;
+    return 0;
+}
+
+// --- named Unix-domain sockets ----------------------------------------------------
+
+const unix_max = 16;
+/// Connections a listener holds before it accepts them (Linux's limit is
+/// the backlog, up to `somaxconn`).
+const backlog_cap = 8;
+const sun_path_max = 108;
+
+/// A Unix-domain socket's address: a path (no terminating zero kept), an
+/// abstract name (its first byte 0), or none (`len` 0).
+const Name = struct {
+    len: u8 = 0,
+    bytes: [sun_path_max]u8 = @splat(0),
+
+    fn slice(n: *const Name) []const u8 {
+        return n.bytes[0..n.len];
+    }
+
+    fn abstract(n: *const Name) bool {
+        return n.len > 0 and n.bytes[0] == 0;
+    }
+};
+
+/// A connection made to a listener and not yet accepted: the two pipes
+/// of its server end, and its client's name.
+const Pending = struct { reads: u8, writes: u8, peer: Name };
+
+/// What a Unix-domain socket that is not connected holds, shared by its
+/// duplicates.
+const UnixSock = struct {
+    holders: u8 = 0,
+    listening: bool = false,
+    backlog: u32 = 0,
+    /// Bound to a path: its file, while it is there (`socketFileGone`).
+    inode: ?vfs_mod.InodeId = null,
+    /// The node of the file.
+    node: u16 = 0,
+    pending: [backlog_cap]Pending = undefined,
+    len: u8 = 0,
+    /// Shut down for reading (`shutdown`): no more connections; a waiting
+    /// `accept` fails with `EINVAL`.
+    shut: bool = false,
+};
+
+/// Gives up a server end that was never accepted.
+fn dropEnd(reads: u8, writes: u8) void {
+    const r = &pipes[reads];
+    r.readers -= 1;
+    if (r.readers == 0 and r.writers == 0) r.* = .{};
+    const w = &pipes[writes];
+    w.writers -= 1;
+    if (w.readers == 0 and w.writers == 0) w.* = .{};
+    touchedPipe(reads);
+    touchedPipe(writes);
+}
+
+/// `socket(AF_UNIX, SOCK_STREAM, ...)`. A datagram or packet socket is
+/// not emulated.
+pub fn unixSocket(s: *Sim, type_and_flags: u32, protocol: u32) ?u64 {
+    // A datagram or packet socket is refused, as before named sockets were
+    // answered: `syslog` asks for one first, and goes on without it.
+    if (type_and_flags & ~@as(u32, o_nonblock | o_cloexec) != sock_stream) return fail(.AFNOSUPPORT);
+    if (protocol != 0 and protocol != af_unix) return fail(.PROTONOSUPPORT);
+    const index = for (&unixes, 0..) |*u, n| {
+        if (u.holders == 0) break n;
+    } else return fail(.MFILE);
+    const i = take(s, .unix) orelse return fail(.MFILE);
+    slots[i].object = @intCast(index);
+    slots[i].nonblock = type_and_flags & o_nonblock != 0;
+    unixes[index] = .{ .holders = 1 };
+    return @intCast(fdOf(i));
+}
+
+/// A file may have lost its last name (an `unlink`, a `rename` over it):
+/// a listener whose file has none can no longer be reached by a path, and
+/// its inode may be given to another file. Looks at every listener of
+/// the node, so a file another task removed meanwhile is not missed.
+pub fn socketFilesGone(s: *Sim) void {
+    const node = s.currentNode();
+    for (&unixes) |*u| {
+        if (u.holders == 0 or u.node != node) continue;
+        const ino = u.inode orelse continue;
+        if (s.vfs.inodes[ino].cur_links == 0) u.inode = null;
+    }
+}
+
+const NameRead = union(enum) { name: Name, err: E };
+
+/// The `struct sockaddr_un` given to `bind` or `connect`, as Linux reads
+/// it. A length of 2 (the family alone) is `bind`'s ask for a name.
+fn readName(addr_ptr: u64, len_arg: u64) NameRead {
+    const len: i32 = @bitCast(@as(u32, @truncate(len_arg)));
+    if (len < 2 or len > 2 + sun_path_max) return .{ .err = .INVAL };
+    if (addr_ptr == 0) return .{ .err = .FAULT };
+    const bytes = @as([*]const u8, @ptrFromInt(addr_ptr))[0..@intCast(len)];
+    if (std.mem.readInt(u16, bytes[0..2], .little) != af_unix) return .{ .err = .INVAL };
+    var name: Name = .{};
+    const path = bytes[2..];
+    // A path ends at its first zero; an abstract name is every byte given.
+    const n = if (path.len > 0 and path[0] == 0) path.len else std.mem.indexOfScalar(u8, path, 0) orelse path.len;
+    @memcpy(name.bytes[0..n], path[0..n]);
+    name.len = @intCast(n);
+    return .{ .name = name };
+}
+
+/// Writes a name for `getsockname`, `getpeername` or `accept`: as much as
+/// the length allows, and the length it has (a path with its terminating
+/// zero).
+fn writeName(name: *const Name, addr_ptr: u64, len_ptr: u64) u64 {
+    if (addr_ptr == 0 or len_ptr == 0) return fail(.FAULT);
+    const len: *align(1) u32 = @ptrFromInt(len_ptr);
+    if (@as(i32, @bitCast(len.*)) < 0) return fail(.INVAL);
+    var full: [2 + sun_path_max + 1]u8 = undefined;
+    std.mem.writeInt(u16, full[0..2], af_unix, .little);
+    @memcpy(full[2..][0..name.len], name.slice());
+    var size: usize = 2 + @as(usize, name.len);
+    if (name.len > 0 and !name.abstract()) {
+        full[size] = 0;
+        size += 1;
+    }
+    const n = @min(len.*, size);
+    @memcpy(@as([*]u8, @ptrFromInt(addr_ptr))[0..n], full[0..n]);
+    len.* = @intCast(size);
+    return 0;
+}
+
+/// Every descriptor of the socket `slot` is one of: they share its name.
+fn nameAll(slot: *const Slot, name: Name) void {
+    for (&slots) |*other| {
+        if (other.kind != .unix or other.description != slot.description) continue;
+        other.name = name;
+        other.owns_name = true;
+    }
+}
+
+/// An abstract name some socket of the node owns.
+fn abstractTaken(node: u16, name: *const Name) bool {
+    for (&slots) |*other| {
+        if (other.owns_name and other.node == node and std.mem.eql(u8, other.name.slice(), name.slice())) return true;
+    }
+    return false;
+}
+
+const Reached = union(enum) { slot: usize, err: E, foreign };
+
+/// The listener a `connect` to `name` reaches: a slot of one of its
+/// descriptors, or the error.
+fn findListener(s: *Sim, name: *const Name) Reached {
+    const node = s.currentNode();
+    var inode: ?vfs_mod.InodeId = null;
+    if (!name.abstract()) {
+        switch (sysemu.socketFileInode(s, name.slice())) {
+            .inode => |i| inode = i,
+            .err => |e| return .{ .err = e },
+            .foreign => return .foreign,
+        }
+    }
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind != .unix or slot.node != node) continue;
+        const u = &unixes[slot.object];
+        if (!u.listening) continue;
+        const reached = if (inode) |ino| u.inode == ino else std.mem.eql(u8, slot.name.slice(), name.slice());
+        if (reached) return .{ .slot = i };
+    }
+    return .{ .err = .CONNREFUSED };
+}
+
+fn unixBind(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) ?u64 {
+    var name = switch (readName(addr_ptr, len)) {
+        .name => |n| n,
+        .err => |e| return fail(e),
+    };
+    // The family alone, for a socket with a name already: nothing to do,
+    // as Linux's.
+    if (name.len == 0 and slot.name.len != 0) return 0;
+    if (slot.name.len != 0) return fail(.INVAL);
+    const node = s.currentNode();
+    if (name.len == 0) {
+        // The family alone: an abstract name of five hex digits, the next
+        // one free, as Linux gives.
+        name.bytes[0] = 0;
+        name.len = 6;
+        while (true) {
+            autobinds +%= 1;
+            _ = std.fmt.bufPrint(name.bytes[1..6], "{x:0>5}", .{autobinds & 0xfffff}) catch unreachable;
+            if (!abstractTaken(node, &name)) break;
+        }
+    }
+    if (name.abstract()) {
+        if (abstractTaken(node, &name)) return fail(.ADDRINUSE);
+    } else {
+        const gen = slot.gen;
+        const inode = switch (sysemu.makeSocketFile(s, name.slice())) {
+            .inode => |i| i,
+            .err => |e| return fail(e),
+            .foreign => return null,
+        };
+        // Making the file is a scheduling point: the socket may have been
+        // closed, or named through a duplicate, meanwhile.
+        if (slot.gen != gen or slot.kind != .unix) return fail(.BADF);
+        if (slot.name.len != 0) return fail(.INVAL);
+        unixes[slot.object].inode = inode;
+        unixes[slot.object].node = node;
+    }
+    nameAll(slot, name);
+    return 0;
+}
+
+fn unixListen(s: *Sim, slot: *Slot, backlog_arg: u64) u64 {
+    if (slot.name.len == 0) return fail(.INVAL);
+    const u = &unixes[slot.object];
+    const backlog: i32 = @bitCast(@as(u32, @truncate(backlog_arg)));
+    // As Linux's: a negative backlog, taken unsigned, is the most.
+    u.backlog = if (backlog < 0) std.math.maxInt(u32) else @intCast(backlog);
+    u.listening = true;
+    s.wakeNetwork();
+    return 0;
+}
+
+fn unixConnect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) ?u64 {
+    const name = switch (readName(addr_ptr, len)) {
+        .name => |n| n,
+        .err => |e| return fail(e),
+    };
+    if (name.len == 0) return fail(.INVAL);
+    const gen = slot.gen;
+    const deadline = deadlineOf(s, slot.send_timeout);
+    // Linux's queue is full once it holds more than the backlog.
+    const listener = while (true) {
+        // Looking the path up is a scheduling point, as is a wait: the
+        // socket may have been closed, or connected through a duplicate,
+        // meanwhile.
+        const found = findListener(s, &name);
+        if (slot.gen != gen) return fail(.BADF);
+        // As Linux's: the name is looked up before the socket's state.
+        const at = switch (found) {
+            .slot => |i| i,
+            .err => |e| return fail(e),
+            .foreign => return null,
+        };
+        if (slot.kind == .pair) return fail(.ISCONN);
+        if (unixes[slot.object].listening) return fail(.INVAL);
+        const l = &unixes[slots[at].object];
+        if (l.shut) return fail(.CONNREFUSED);
+        if (l.len < backlog_cap and l.len <= l.backlog) break at;
+        if (slot.nonblock) return fail(.AGAIN);
+        if (deadline) |d| if (s.now_ns >= d) return fail(.AGAIN);
+        if (!wait(s, deadline)) return fail(.INTR);
+    };
+    const to_server = freePipe(0) orelse return fail(.MFILE);
+    const to_client = freePipe(to_server + 1) orelse return fail(.MFILE);
+    _ = pipeBytes(to_client) orelse return fail(.NFILE);
+    // Every descriptor of the client becomes one of the connection.
+    var holders: u8 = 0;
+    for (&slots) |*other| {
+        if (other.kind == .unix and other.description == slot.description) holders += 1;
+    }
+    pipes[to_server] = .{ .used = true, .readers = 1, .writers = holders };
+    pipes[to_client] = .{ .used = true, .readers = holders, .writers = 1 };
+    const l = &unixes[slots[listener].object];
+    l.pending[l.len] = .{ .reads = @intCast(to_server), .writes = @intCast(to_client), .peer = slot.name };
+    l.len += 1;
+    const peer = slots[listener].name;
+    const mine = slot.object;
+    const description = slot.description;
+    for (&slots) |*other| {
+        if (other.kind != .unix or other.description != description) continue;
+        other.kind = .pair;
+        other.object = @intCast(to_client);
+        other.out = @intCast(to_server);
+        other.peer = peer;
+    }
+    unixes[mine] = .{};
+    touchedListener(slots[listener].object);
+    s.wakeNetwork();
+    return 0;
+}
+
+/// A connection came to the listener `index`: an edge for whoever
+/// watches any of its descriptors.
+fn touchedListener(index: usize) void {
+    if (epoll_count == 0) return;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .unix and slot.object == index) touched(fdOf(i));
+    }
+}
+
+fn unixAccept(s: *Sim, slot: *Slot, addr_ptr: u64, len_ptr: u64, flags: u32) u64 {
+    if (flags & ~@as(u32, o_nonblock | o_cloexec) != 0) return fail(.INVAL);
+    if (!unixes[slot.object].listening) return fail(.INVAL);
+    // Linux takes the connection and loses it; this says so first.
+    if (addr_ptr != 0 and len_ptr == 0) return fail(.FAULT);
+    const gen = slot.gen;
+    const deadline = deadlineOf(s, slot.recv_timeout);
+    while (unixes[slot.object].len == 0) {
+        if (unixes[slot.object].shut) return fail(.INVAL);
+        if (slot.nonblock) return fail(.AGAIN);
+        if (deadline) |d| if (s.now_ns >= d) return fail(.AGAIN);
+        if (!wait(s, deadline)) return fail(.INTR);
+        if (slot.gen != gen) return fail(.BADF);
+    }
+    const u = &unixes[slot.object];
+    const i = take(s, .pair) orelse return fail(.MFILE);
+    const p = u.pending[0];
+    std.mem.copyForwards(Pending, u.pending[0 .. u.len - 1], u.pending[1..u.len]);
+    u.len -= 1;
+    slots[i].object = p.reads;
+    slots[i].out = p.writes;
+    slots[i].nonblock = flags & o_nonblock != 0;
+    slots[i].name = slot.name;
+    slots[i].peer = p.peer;
+    // The connection is taken whatever becomes of the address.
+    if (addr_ptr != 0) _ = writeName(&p.peer, addr_ptr, len_ptr);
+    s.wakeNetwork();
+    return @intCast(fdOf(i));
+}
+
+/// `shutdown` of a socket that is not connected: Linux's looks at no
+/// state and says 0. Of a listener, for reading, it ends the connections
+/// it takes: a waiting `accept` fails with `EINVAL`, a `connect` is
+/// refused.
+fn unixShutdown(s: *Sim, slot: *Slot, how: u64) u64 {
+    if (how > 2) return fail(.INVAL);
+    const u = &unixes[slot.object];
+    if (how != 1) u.shut = true;
+    s.wakeNetwork();
+    return 0;
+}
+
+/// The socket calls on a Unix-domain socket that is not connected.
+fn onUnix(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
+    return switch (number) {
+        49 => unixBind(s, slot, a[1], a[2]),
+        50 => unixListen(s, slot, a[1]),
+        42 => unixConnect(s, slot, a[1], a[2]),
+        43 => unixAccept(s, slot, a[1], a[2], 0),
+        288 => unixAccept(s, slot, a[1], a[2], @truncate(a[3])),
+        51 => writeName(&slot.name, a[1], a[2]), // getsockname
+        52 => fail(.NOTCONN), // getpeername
+        48 => unixShutdown(s, slot, a[1]),
+        // A destination named on a stream socket is not supported;
+        // without one there is no peer.
+        44 => if (a[4] != 0) fail(.OPNOTSUPP) else fail(.NOTCONN), // sendto
+        46 => blk: { // sendmsg
+            if (a[1] == 0) break :blk fail(.FAULT);
+            const msg: *align(1) const sysnet.Msghdr = @ptrFromInt(a[1]);
+            break :blk if (msg.name != 0 and msg.namelen != 0) fail(.OPNOTSUPP) else fail(.NOTCONN);
+        },
+        45, 47 => fail(.INVAL), // recvfrom, recvmsg
+        54, 55 => socketOption(slot, number, a),
+        else => unreachable,
+    };
 }
 
 // --- eventfd --------------------------------------------------------------------
@@ -992,6 +1424,7 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
         .pair => pipeRead(s, slot, buf, .{ .dontwait = dontwait }),
         .eventfd => eventRead(s, slot, buf),
         .timerfd => timerRead(s, slot, buf),
+        .unix => fail(.INVAL), // not connected
         .pipe_write => fail(.BADF),
         .epoll => fail(.INVAL),
         .free => unreachable,
@@ -1005,6 +1438,7 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
         .eventfd => eventWrite(s, slot, buf),
         .pipe_read => fail(.BADF),
         .epoll, .timerfd => fail(.INVAL),
+        .unix => fail(.NOTCONN),
         .free => unreachable,
     };
 }
@@ -1061,7 +1495,7 @@ fn fstat(slot: *const Slot, out_ptr: u64) u64 {
     out.* = @splat(0);
     const mode: u32 = switch (slot.kind) {
         .pipe_read, .pipe_write => 0o010600, // S_IFIFO
-        .pair => 0o140777, // S_IFSOCK
+        .pair, .unix => 0o140777, // S_IFSOCK
         else => 0o600, // an anonymous inode
     };
     std.mem.writeInt(u32, out[24..28], mode, .little);
@@ -1081,6 +1515,9 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
     slots[i].description = from.description;
     slots[i].recv_timeout = from.recv_timeout;
     slots[i].send_timeout = from.send_timeout;
+    slots[i].name = from.name;
+    slots[i].peer = from.peer;
+    slots[i].owns_name = from.owns_name;
     switch (from.kind) {
         .free => unreachable,
         .pipe_read => pipes[from.object].readers += 1,
@@ -1091,6 +1528,7 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
         },
         .eventfd => counters[from.object].holders += 1,
         .timerfd => timers[from.object].holders += 1,
+        .unix => unixes[from.object].holders += 1,
         .epoll => epolls[from.object].holders += 1,
     }
     return @intCast(fdOf(i));
@@ -1134,6 +1572,13 @@ fn ioctl(slot: *Slot, request: u32, arg: u64) ?u64 {
             return 0;
         },
         0x541B => { // FIONREAD
+            // Not connected: nothing to read; a listener: EINVAL, as Linux.
+            if (slot.kind == .unix) {
+                if (unixes[slot.object].listening) return fail(.INVAL);
+                if (arg == 0) return fail(.FAULT);
+                @as(*align(1) i32, @ptrFromInt(arg)).* = 0;
+                return 0;
+            }
             if (slot.kind != .pipe_read and slot.kind != .pipe_write and slot.kind != .pair) return fail(.NOTTY);
             if (arg == 0) return fail(.FAULT);
             @as(*align(1) i32, @ptrFromInt(arg)).* = @intCast(pipes[slot.object].len);
@@ -1193,6 +1638,14 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
             const t = &timers[slot.object];
             _ = t.settle(s);
             if (t.ticks > 0) m |= poll_in | rdnorm;
+        },
+        // Listening: a connection to accept. Otherwise, as Linux's, an
+        // unconnected stream socket is writable and hung up.
+        .unix => {
+            const u = &unixes[slot.object];
+            if (u.listening) {
+                if (u.len > 0) m |= poll_in | rdnorm;
+            } else m |= poll_out | wrnorm | poll_hup;
         },
         // An epoll set inside a `poll` is not emulated: the caller makes
         // the call a stray before asking.
