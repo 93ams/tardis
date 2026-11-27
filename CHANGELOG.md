@@ -5,6 +5,30 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 153 (core: SO_SNDTIMEO ends a blocking connect in system-call mode)
+
+A program bounds how long it waits to connect by setting `SO_SNDTIMEO` before a blocking `connect`. In system-call mode the timeout was ignored: a connect to a node cut off by a partition waited out the model's own connect timeout (10 seconds by default).
+
+**What it is** (`src/sim/sysnet.zig`, `connect`; `Sim.connectFrom` takes a timeout).
+- A blocking `connect` with `SO_SNDTIMEO` gives up when the timeout runs out, with `EINPROGRESS`, as Linux's does. A timeout longer than the model's own connect timeout leaves that one in charge.
+- The attempt ends there, as a failed non-blocking one does: `ETIMEDOUT` is left for `SO_ERROR`, `poll` and the next call at once. Linux's goes on trying, and may still connect, and a second `connect` there says `EALREADY`.
+- `getsockname` shows port 0, where Linux shows the port it chose for the attempt.
+- An `SO_SNDTIMEO` set with seconds below zero (no time at all) makes `connect` non-blocking, as on Linux.
+
+**Tested** (`src/tests/sysmode_test.zig`), with a partition between two nodes:
+- a fresh and a bound socket give up at their timeout, with `EINPROGRESS`; `poll` shows the error, and `SO_ERROR` gives `ETIMEDOUT` once, then none; no port is shown;
+- a timeout longer than the model's ends at the model's 10 seconds with `ETIMEDOUT`;
+- with the partition healed, a refusal comes at once; with no time at all, it is in progress and the refusal is left for `SO_ERROR`.
+
+**Review.** A fresh reviewer found three problems, now fixed and tested:
+- a stale port from an earlier connection shown after a timed-out attempt (the model chooses a port only once the way is open; now port 0);
+- a timeout of no time at all treated as a deadline of zero, where Linux makes the call non-blocking (now so);
+- a fault the plan injects as a timeout taken for this one (now only when the time has passed).
+
+Tested on Linux (WSL2, static musl, Debug): all 41 test binaries pass; Rust 18 of 18 on musl and on glibc 2.41; Windows, Debug: every step passed. Not run: the release configurations and `-Dsec`.
+
+**Limits.** A connect still completes within the call: a non-blocking one into a partition waits out the model's timeout before saying `EINPROGRESS`, which stalls an event loop on that thread.
+
 ## Revision 151 (core: select as a sleep, and sysinfo, in system-call mode)
 
 `select(0, NULL, NULL, NULL, &timeout)` is the portable sleep of older C code, and glibc's `select` is `pselect6`; both were strays. So was `sysinfo`, which glibc and musl call for `sysconf(_SC_PHYS_PAGES)` (and glibc's `qsort` before 2.37).

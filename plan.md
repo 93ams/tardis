@@ -806,6 +806,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 151: select as a sleep, and sysinfo, in system-call mode.** `select` and `pselect6` with no descriptor in any set are a virtual-time sleep as Linux has them (a descriptor in a set is still a stray: simulated descriptors are above `FD_SETSIZE`); `sysinfo` gives the node's uptime and a fixed 8 GiB machine.
 
+**Revision 153: SO_SNDTIMEO ends a blocking connect in system-call mode.** A blocking `connect` gives up at `SO_SNDTIMEO` with `EINPROGRESS`, as Linux's, leaving `ETIMEDOUT` for `SO_ERROR` and `poll` (its attempt ends there; Linux's goes on); a timeout of no time at all makes it non-blocking.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

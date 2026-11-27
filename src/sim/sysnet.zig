@@ -36,8 +36,14 @@
 //! that waits that long fails with `EAGAIN`, and a blocking stream write
 //! returns what it sent, or `EAGAIN` if nothing. A `writev` or `sendmsg`
 //! on a stream waits up to the timeout for each of its buffers, where
-//! Linux's waits once for all of them; `connect` does not look at
-//! `SO_SNDTIMEO`, where Linux's gives up with `EINPROGRESS`. A call that
+//! Linux's waits once for all of them. A blocking `connect` that is not
+//! answered gives up when `SO_SNDTIMEO` runs out with `EINPROGRESS`, as
+//! Linux's does (revision 153), but its attempt ends there: `ETIMEDOUT`
+//! is left for `SO_ERROR`, `poll` and the next call at once, where
+//! Linux's goes on trying and may connect (and a second `connect` says
+//! `EALREADY`), and `getsockname` shows port 0, where Linux's shows the
+//! port it chose for the attempt. An `SO_SNDTIMEO` set below zero (none
+//! at all) makes `connect` non-blocking, as on Linux. A call that
 //! found its socket ready, and lost what made it so to another task
 //! sharing the socket before it took it (a scheduling point lies
 //! between), then waits with no limit; a non-blocking call does the same.
@@ -563,11 +569,24 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
                 return fail(e);
             }
             const gen = slot.gen;
+            // An `SO_SNDTIMEO` of none at all (set with seconds below zero)
+            // is a non-blocking attempt, as Linux's `sock_sndtimeo` makes it.
+            const nonblock = slot.nonblock or slot.send_timeout == 0;
+            // `SO_SNDTIMEO` bounds a blocking attempt, where it would end
+            // before the model's own connect timeout; a longer one leaves
+            // that in charge.
+            const sndtimeo_at: ?u64 = blk: {
+                if (nonblock) break :blk null;
+                const t = slot.send_timeout orelse break :blk null;
+                const at = sysfd.after(s, t);
+                break :blk if (at >= s.now_ns +| s.config.net.connect_timeout_ns) null else at;
+            };
+            const timeout: Io.Timeout = if (sndtimeo_at == null) .none else .{ .duration = .{ .raw = .{ .nanoseconds = slot.send_timeout.? }, .clock = .awake } };
             // A bound socket connects from the port it reserved.
             const result = if (slot.kind == .bound)
-                s.connectFrom(slot.handle, address)
+                s.connectFrom(slot.handle, address, timeout)
             else
-                io.vtable.netConnectIp(io.userdata, &address, .{ .mode = .stream });
+                io.vtable.netConnectIp(io.userdata, &address, .{ .mode = .stream, .timeout = timeout });
             // Closed (by another task, or a crash) while it connected: the
             // connection belongs to no descriptor.
             if (slot.gen != gen) {
@@ -576,9 +595,18 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             }
             const sock = result catch |err| {
                 const after_port = err == error.ConnectionRefused or err == error.Timeout or err == error.ConnectionTimedOut;
+                // Out of `SO_SNDTIMEO`: Linux returns `EINPROGRESS` and goes
+                // on trying in the background. Here the attempt ends there,
+                // as a non-blocking one that failed: `ETIMEDOUT` is left
+                // for `SO_ERROR`, `poll` and the next call at once, as if
+                // every SYN had gone unanswered (where Linux would connect
+                // if the way opened before its own timeout).
+                // (A fault the plan injects as a timeout is not this one:
+                // no time has passed.)
+                const timed_out = err == error.Timeout and if (sndtimeo_at) |at| s.now_ns >= at else false;
                 // A blocking attempt that fails disconnects the socket
                 // (`tcp_disconnect`), which clears a recorded `shutdown`.
-                if (!slot.nonblock) {
+                if (!nonblock and !timed_out) {
                     slot.shut_send = false;
                     slot.shut_recv = false;
                 }
@@ -586,8 +614,10 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
                 if (slot.kind == .fresh and after_port) {
                     // Linux chose a port for the attempt, and gives it up;
                     // `getsockname` still shows it, with any address
-                    // `bind` named.
-                    slot.local.ip4.port = s.last_connect_port;
+                    // `bind` named. The model chooses one only once the
+                    // way is open: an attempt that timed out before then
+                    // had none, and shows port 0.
+                    slot.local.ip4.port = if (err == error.Timeout) 0 else s.last_connect_port;
                     slot.stale_port = true;
                 }
                 if (slot.kind == .bound and slot.chose_port) {
@@ -601,7 +631,7 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
                 // returns (POSIX allows it), but the call still says it is
                 // in progress, as Linux does on loopback: the error is left
                 // for `SO_ERROR`, `poll` and the next call.
-                if (slot.nonblock and after_port) {
+                if ((nonblock or timed_out) and after_port) {
                     // Not disconnected yet: the source address stays until
                     // the next call does that (`tcp_disconnect`).
                     slot.local.ip4.bytes = sourceFor(s, address);
@@ -624,7 +654,7 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             // A `shutdown` recorded before stays: `SHUT_WR` refuses sends
             // (no FIN goes), `SHUT_RD` ends reads.
             if (slot.shut_recv) io.vtable.netShutdown(io.userdata, slot.handle, .recv) catch {};
-            if (slot.nonblock) return fail(.INPROGRESS);
+            if (nonblock) return fail(.INPROGRESS);
         },
         .dgram => {
             if (ensureBound(s, slot)) |e| return fail(e);

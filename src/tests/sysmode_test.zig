@@ -5433,3 +5433,80 @@ test "system-call mode: a select that names a descriptor, waits forever or waits
         try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
     }
 }
+
+// --- connect and SO_SNDTIMEO (revision 153) ----------------------------------------
+
+fn socketError(fd: usize) !i32 {
+    var value: i32 = -1;
+    var len: u32 = @sizeOf(i32);
+    _ = try ok(sys6(.getsockopt, fd, 1, 4, @intFromPtr(&value), @intFromPtr(&len), 0)); // SO_ERROR
+    return value;
+}
+
+fn connectsWithTimeout(env: *Env) !void {
+    // Node 1 cannot be reached: its SYNs go unanswered.
+    env.partition(0, 1);
+    const far = sockaddr(.{ 10, 0, 0, 2 }, 7700);
+
+    // A blocking connect gives up when `SO_SNDTIMEO` runs out: in progress,
+    // as Linux says it, and the attempt's end is `ETIMEDOUT`.
+    const a = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(a);
+    _ = try ok(setTimeout(a, 21, 0, 100_000)); // SO_SNDTIMEO, 100 ms
+    var before = try monotonicNs();
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, a, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    var waited = try monotonicNs() - before;
+    try testing.expect(waited >= 100 * std.time.ns_per_ms and waited < 200 * std.time.ns_per_ms);
+    var pfd: [1]extern struct { fd: i32, events: i16, revents: i16 } = .{.{ .fd = @intCast(a), .events = 4, .revents = 0 }}; // POLLOUT
+    try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&pfd), 1, 0, 0));
+    try testing.expect(pfd[0].revents & 8 != 0); // POLLERR
+    try testing.expectEqual(@as(i32, @backingInt(linux.E.TIMEDOUT)), try socketError(a));
+    try testing.expectEqual(@as(i32, 0), try socketError(a));
+    // It chose no port: none is shown (found by review).
+    var name: SockaddrIn = undefined;
+    var name_len: u32 = @sizeOf(SockaddrIn);
+    _ = try ok(sys(.getsockname, a, @intFromPtr(&name), @intFromPtr(&name_len), 0));
+    try testing.expectEqual(@as(u16, 0), name.port_be);
+
+    // Bound first, the same.
+    const b = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(b);
+    const here = sockaddr(.{ 0, 0, 0, 0 }, 7701);
+    _ = try ok(sys(.bind, b, @intFromPtr(&here), @sizeOf(SockaddrIn), 0));
+    _ = try ok(setTimeout(b, 21, 0, 50_000));
+    before = try monotonicNs();
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, b, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    waited = try monotonicNs() - before;
+    try testing.expect(waited >= 50 * std.time.ns_per_ms and waited < 150 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i32, @backingInt(linux.E.TIMEDOUT)), try socketError(b));
+
+    // A timeout longer than the attempt's own: the attempt's end, at its
+    // own time, as without one.
+    const c = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(c);
+    _ = try ok(setTimeout(c, 21, 60, 0));
+    before = try monotonicNs();
+    try testing.expectEqual(errOf(.TIMEDOUT), sys(.connect, c, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    waited = try monotonicNs() - before;
+    try testing.expect(waited >= 10 * std.time.ns_per_s and waited < 11 * std.time.ns_per_s);
+
+    // Where the way is open, a timeout changes nothing: refused, at once.
+    env.healAll();
+    const d = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(d);
+    _ = try ok(setTimeout(d, 21, 0, 100_000));
+    try testing.expectEqual(errOf(.CONNREFUSED), sys(.connect, d, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    // A timeout set below zero is none at all (found by review): the
+    // attempt is a non-blocking one, in progress, its refusal left for
+    // `SO_ERROR`.
+    const f = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(f);
+    _ = try ok(setTimeout(f, 21, -1, 0));
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, f, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    try testing.expectEqual(@as(i32, @backingInt(linux.E.CONNREFUSED)), try socketError(f));
+}
+
+test "system-call mode: SO_SNDTIMEO ends a blocking connect that is not answered, as Linux does" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, connectsWithTimeout, .{ .iterations = 10, .mode = .syscalls, .nodes = 2 });
+}

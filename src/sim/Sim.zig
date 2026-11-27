@@ -4278,12 +4278,13 @@ pub fn listenBound(s: *Sim, handle: ionet.Socket.Handle, backlog: u31) ionet.IpA
 }
 
 /// `connect` of a bound stream socket: the connection takes its port.
-pub fn connectFrom(s: *Sim, handle: ionet.Socket.Handle, address: ionet.IpAddress) ionet.IpAddress.ConnectError!ionet.Socket {
+/// `timeout` as `ConnectOptions.timeout`: none for the model's own.
+pub fn connectFrom(s: *Sim, handle: ionet.Socket.Handle, address: ionet.IpAddress, timeout: Io.Timeout) ionet.IpAddress.ConnectError!ionet.Socket {
     const E = ionet.IpAddress.ConnectError;
     try s.enter(E);
     const slot = s.net.decode(handleValue(handle)) catch return error.Unexpected;
     if (s.net.sockets[slot].kind != .bound) return error.Unexpected;
-    return s.connectStream(&address, .{ .mode = .stream }, slot);
+    return s.connectStream(&address, .{ .mode = .stream, .timeout = timeout }, slot);
 }
 
 /// `from`: a bound socket whose port the connection takes, and whose
