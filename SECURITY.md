@@ -6,6 +6,13 @@ Please report it privately, through GitHub's "Report a vulnerability"
 button on this repository's Security tab, not in a public issue. Say what
 you found, how to reproduce it, and which version or commit you used.
 
+A report titled "Conduct" is not a security report: it is handled under
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Supported versions
+
+The latest release only (docs/stability.md). Fixes are not backported.
+
 ## What counts
 
 TARDIS is a testing tool. It runs the code under test in the same process,

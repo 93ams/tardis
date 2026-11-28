@@ -69,8 +69,9 @@ Contributors:
 ## Requirements
 
 - Zig 0.17.
-- Windows or Linux on x86_64. The suite compiles for `aarch64-macos`, but has
-  not been run there.
+- Windows or Linux on x86_64: the supported platforms. CI also runs the
+  suite on macOS (arm64) and Linux on arm64, where it does not yet pass in
+  full; they are not supported until it does (docs/stability.md).
 
 ## A first test
 

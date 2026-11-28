@@ -99,6 +99,19 @@ entries="$(grep -c '^## Revision' "$notes")"
 [ "$entries" -gt 0 ] || fail "the CHANGELOG has no entry newer than $last_tag"
 echo "release: notes for $entries revisions in $notes"
 
+# Seeds (docs/stability.md): when the pinned trace hash or an exact
+# benchmark number changed since the last release, existing seeds select
+# other runs, and the notes should say so. A warning, not a failure: the
+# notes are written by hand.
+if [ -n "$last_tag" ]; then
+  seed_files_changed="$(git diff --name-only "$last_tag" HEAD -- src/tests/determinism_test.zig scripts/bench_budgets.txt)"
+  hash_changed="$(git diff "$last_tag" HEAD -- src/tests/determinism_test.zig | grep -E '^[-+].*golden' || true)"
+  exact_changed="$(git diff "$last_tag" HEAD -- scripts/bench_budgets.txt | grep -E '^[-+]exact' || true)"
+  if [ -n "$seed_files_changed" ] && { [ -n "$hash_changed" ] || [ -n "$exact_changed" ]; } && ! grep -qi 'seed' "$notes"; then
+    echo "release: WARNING: the pinned trace hash or an exact benchmark number changed since $last_tag, and the notes never mention seeds; say whether existing seeds change (docs/stability.md)" >&2
+  fi
+fi
+
 if [ "$dry_run" = "1" ]; then
   restore
   echo "release: dry run; no commit, no tag"

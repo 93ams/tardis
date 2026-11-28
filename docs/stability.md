@@ -1,62 +1,152 @@
 # Stability and versioning
 
-This is the policy TARDIS intends to hold from version 1.0. Until then the
-version is `0.x`, and anything may change between releases; the
-[changelog](../CHANGELOG.md) says what did.
+This is the policy TARDIS holds from version 1.0. Until then the version
+is `0.x` and anything may change between releases. The
+[changelog](../CHANGELOG.md) says what did, including every revision known
+to change what existing seeds do, and 0.x release notes say so too.
+
+One person maintains TARDIS (plan3.md H2). Every promise on this page is
+that person's, and is sized to what one person can keep.
 
 ## Versions
 
-Semantic versioning. From 1.0:
+Semantic versioning, read for Zig. From 1.0:
 
-- **Patch** releases fix bugs. No test that passed stops compiling.
-- **Minor** releases add things. Existing tests compile and mean the same.
+- **Patch** releases fix bugs. A test that compiled still compiles.
+- **Minor** releases add things: declarations, struct fields with
+  defaults, enum tags, members of error sets, options, faults. A test that
+  compiled still compiles and checks the same properties, with two
+  exceptions you can avoid:
+  - a `switch` that names every tag of a TARDIS enum (`Persona`, `OpKind`,
+    `CrashMode`, `SimMode`, ...) or every member of `tardis.Error` stops
+    compiling when one is added. Give such a switch an `else` branch;
+  - the runs a seed selects may change (see Seeds below).
+
+  A new fault or behaviour in a minor release is off by default and draws
+  nothing from the seed while off, so existing seeds keep their runs.
 - **Major** releases may remove or change public declarations.
+- **Moving to a new Zig version** happens in a minor release (see The Zig
+  version). What Zig's own standard library changes in that move is
+  outside this promise; TARDIS's declarations stay compatible otherwise.
+
+Only the latest release is supported: fixes are not backported, and older
+Zig versions get no fixes.
 
 ## What is public
 
-- Everything a test reaches through `@import("tardis")` and
-  `@import("tardis_sec")` that has a doc comment, except what is marked
-  experimental.
-- `addInstrumentedObject` and the build options of `build.zig`.
-- The environment variables the README documents (`TARDIS_SEED`,
-  `TARDIS_REPLAY`, and the others).
-- The `tardis` program's commands and the evidence bundle's file formats.
+Public from 1.0, by name:
 
-Not public: anything under `src/` that those two modules do not export, the
-trace's event names, and the text of failure reports (people read them;
-programs should not).
+- From `@import("tardis")`: `check`, `sim` and `Simulation`, `exhaustive`
+  with `ExhaustiveOptions` and `ExhaustiveResult`, `traceHash`,
+  `traceJson`, `Env` (its methods; not its `sim` field), `Process`,
+  `Options` and the types its fields use (`Preset`, `Persona`,
+  `CrashMode`, `OpKind`, `FaultOptions`, `NetOptions`, `Limits`,
+  `Schedule`, `SimMode`, `Ppm`, `NodeId`, `ProgressBound`, the report
+  types), `Error`, `FailureLog`, `Chaos` and `Nemesis`, `atomic`, `lin`,
+  `elle`, `ledger` and `Histogram`, `fuzz.Generator` (as `Generator`),
+  `fuzzInput`, `assertSometimes`, `isSimulated`, `yield`, `threadId`,
+  `runSeed`, `default_campaign_seed`, `nodes_max`, and the `*_supported`
+  constants and `*Available` functions.
+- From `@import("tardis_sec")`: `SecurityConfig`, `withSecurity`,
+  `default_config`, the `assert*` functions, `verifyExhaustive`,
+  `Campaign`, `evidence`, `writeSarif`, `signEvidence` and `merkleRoot`,
+  and the functions a test calls to mark data or scope (`markSecret`,
+  `markSanitized`, `markTenant`, `withTenant`, `bindNodeTenant`,
+  `requirement`, `criticalCheck`, `criticalEql`, `Shared`, `Mutex`,
+  `work`, `untrustedInput`, `enterSandbox`).
+- In `build.zig`: `addInstrumentedObject` and the fields of
+  `InstrumentedObject`, and the options `-Dsec` and `-Dlibc`. The other
+  build options are for developing TARDIS itself.
+- The environment variables in the README's "When a test fails" table,
+  and `TARDIS_SEC`.
+- The `tardis` program's commands and their `-o json` output.
+- Three lines of a failure report, which programs read (`tardis scan`, the
+  reusable `.github/workflows/campaign.yml`): the `tardis: FAILED ...`
+  line with its `iteration`, `persona=` and `seed=` fields, and the two
+  `replay with:` lines, `TARDIS_SEED=... TARDIS_PERSONA=...` and
+  `TARDIS_REPLAY=<token>`. The rest of a report is for people and may
+  change in any release.
+- The replay token's syntax (`persona:seed:keys:forced`), so tools can
+  pass it on. Its meaning is not stable across releases (below).
+- The structure of the Chrome trace JSON (`traceJson`, `trace_dir`); not
+  its event names.
+- The inputs of `.github/workflows/campaign.yml`.
+- The file formats of an evidence bundle. A bundle replays only under the
+  release that made it: it holds trace hashes, which change when seeds do.
+
+Not public, although Zig lets a test reach them: `tardis.Sim` (and
+`Env.sim`), `decide`, `fault` (but for `FaultOptions` and `OpKind`),
+`vfs` and `net` (but for the types named above), `trace`, `shrink`,
+`explore`, `sec_seam`, `Options.task_locals_resolved`, and in
+`tardis_sec` the shadow-memory types, engine internals and constants.
+In `tardis` their doc comments say "Internal"; in `tardis_sec` whatever
+the list above does not name is internal. Anything under `src/` that the
+two modules do not export is internal too.
 
 ## Seeds and replay tokens
 
 This is the promise that matters most to a test suite, and the one most
-easily broken by accident:
+easily broken by accident. It holds for a test body that is itself
+deterministic (`check` re-runs every 16th iteration to find one that is
+not), with `Options.shrink_seconds_max` unset (a time budget makes which
+shrunk run you get depend on the machine's speed).
 
 - **Within one release, a seed means one run.** The same seed, persona and
-  options give the same decisions on every supported platform and build
-  mode. A test in the suite checks a recorded trace hash on each.
-- **Across releases, a seed may mean a different run.** New fault kinds and
-  new decision streams are added at the end of their tables so that old
-  seeds usually keep their meaning, but this is not promised. The release
-  notes say when a release changes what existing seeds do.
-- **A replay token is tied to the code under test.** It names the decisions
-  a failure needed. If the program changes how many decisions it draws
-  before the failure, the token may stop reproducing it;
-  `TARDIS_REPLAY_FUZZY` exists for that case.
+  options give the same decisions in every build mode and on every
+  platform the suite runs on. What pins this: a recorded trace hash of
+  one scenario in `src/tests/determinism_test.zig` (one node, the
+  `linux_ext4` persona, three tasks, a mutex, file writes and a power
+  loss), checked by CI in Debug and ReleaseSafe on Linux (x86_64 and
+  arm64), macOS and Windows; and the seed-derived numbers on the `exact`
+  lines of `scripts/bench_budgets.txt`, checked on Linux and at release.
+  Other features (the network, generated input, PCT, system-call mode)
+  are covered by the suite's replay tests, not by a pinned hash.
+- **Within one release, a replay token replays the run it was printed
+  for**, given the same code under test, options and Zig version.
+- **Across releases, a seed may mean a different run**, in any release,
+  patches included. New faults and decision streams are added so that old
+  seeds keep their meaning (off by default, drawing nothing while off),
+  but this is not promised. The release notes say when a release is known
+  to change what existing seeds do; the release script warns when the
+  pinned hash or an `exact` budget changed and the notes do not say so.
+- **A token from another release is not detected.** Tokens carry no
+  version: one from another release replays whatever run its decisions
+  now select, which may pass. Likewise a token stops reproducing its
+  failure when the code under test changes how many decisions it draws
+  before it; `TARDIS_REPLAY_FUZZY` exists for that case.
 
 So: commit seeds and tokens for regressions if you like, and expect to
 refresh them when you upgrade TARDIS or change the code they exercise. A
 regression test that states its property and runs a few hundred seeds is
 more durable than one pinned token.
 
+## Supported platforms
+
+Windows and Linux on x86_64, as the README's Requirements say. CI also
+runs the suite on macOS (arm64) and Linux on arm64; until those pass
+there in full they are not supported, and the promises above that name
+platforms mean the supported ones.
+
 ## The Zig version
 
 TARDIS implements `std.Io`, which is still changing. Each release names
-the one Zig version it supports. A new Zig release is followed by a
-TARDIS release; the previous Zig version is not supported after that.
+the one Zig version it supports. When a new Zig version is released, a
+TARDIS release for it follows as soon as practical; no date is promised.
+The previous Zig version is not supported after that. A scheduled build
+against Zig's master branch (`.github/workflows/zig-master.yml`) gives
+early warning of what the next version breaks.
 
 ## Experimental features
 
-Free to change in any release: the instrumented-object detectors (shadow
-memory, the race detector, lock order for `std.Io.Mutex`), the
-stray-system-call trap, the virtual time-stamp counter, and state merging
-in the exhaustive search.
+Free to change in any release, and marked "Experimental
+(docs/stability.md)" in their doc comments:
+
+- system-call mode (`Options.mode = .syscalls`) and what it emulates,
+  with `Options.processors`, `syscall_root_fd`, `syscallThreadsAvailable`
+  and `droppedInCallSeed`;
+- the stray-system-call trap (`Options.trap_syscalls`);
+- the virtual time-stamp counter (`Options.virtual_tsc`);
+- hostile peers (`tardis.peer`);
+- the instrumented-object detectors of `tardis_sec` (shadow memory, the
+  race detector, lock order for `std.Io.Mutex`);
+- state merging in the exhaustive search (`ExhaustiveOptions.merge`).

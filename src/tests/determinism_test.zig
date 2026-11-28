@@ -1,9 +1,11 @@
 //! Determinism tests (plan §3, §10 tier 3).
 //!
-//! The golden hash pins the decision sequence and trace encoding: it must be
-//! identical in Debug and Release builds and on every host. If it changes on
-//! purpose (trace format or Decider change), bump the replay-token version in
-//! plan §7.3 and update the constant.
+//! The golden hash pins the decision sequence and trace encoding of one
+//! scenario: it must be identical in Debug and Release builds and on every
+//! host. If it changes on purpose (trace format or Decider change), update
+//! the constant and say in the CHANGELOG entry that existing seeds change
+//! (docs/stability.md; replay tokens carry no version, and
+//! `scripts/release.sh` warns when this constant changed unannounced).
 
 const std = @import("std");
 const tardis = @import("../root.zig");

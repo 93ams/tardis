@@ -1,14 +1,11 @@
 # Code of conduct
 
-> **Draft.** Written for the owner of this repository to accept, change
-> or replace. It is not in force until this note is removed.
-
 ## What this is for
 
 People come here to make a testing tool better and to get help using it.
 This page says how we treat each other while doing that. It applies to
-the issues, pull requests, discussions and reviews of this repository,
-and to anyone acting for the project elsewhere.
+the issues, pull requests, reviews and any other spaces of this
+repository, and to messages sent to people because of their work here.
 
 ## What we ask
 
@@ -35,33 +32,54 @@ and to anyone acting for the project elsewhere.
 - Deliberately derailing a discussion, or wearing people down until they
   give in.
 
+GitHub's own terms apply here as everywhere on GitHub: anything that
+breaks them can be reported to GitHub, whatever this page says.
+
 ## Reporting a problem
 
 If something here has crossed these lines, toward you or someone else,
-report it privately. Do not open a public issue about it. Use the same
-private route as for vulnerabilities, described in
-[SECURITY.md](SECURITY.md): the "Report a vulnerability" button on this
-repository's Security tab. Start the title with "Conduct" so it is not
-read as a security report. Say what happened, where (a link helps), and
-when.
+report it privately. Do not open a public issue about it.
 
-Reports are read by the maintainers of the repository. They are kept
-private, and the person who reports is not named to the person reported
-without their agreement. A maintainer who is the subject of a report
-takes no part in handling it.
+GitHub has no private messages, and this project has no email address
+for this. The one private channel it has is the vulnerability report
+described in [SECURITY.md](SECURITY.md): the "Report a vulnerability"
+button on this repository's Security tab. Use it, and start the title
+with "Conduct" so it is not read as a security report. Say what
+happened, where (a link helps), and when. The form asks about affected
+versions and severity; leave those empty.
+
+You can also, at any time:
+
+- report the content or the account to GitHub ("Report content" in a
+  comment's menu, or "Block or report" on a profile). GitHub, not this
+  project, handles that. It is the route for a report about the
+  maintainer, since nobody else in the project can act on one;
+- block the person yourself, from their profile.
+
+## Who handles it
+
+The repository has one maintainer, its owner. That person reads
+conduct reports, keeps them private, and does not name the reporter to
+the person reported without the reporter's agreement. The reporter is
+told the report was received, and later what was done, normally within
+two weeks. This is one person's spare time, so it may take longer.
+
+Threats and someone's private information are hidden or removed at
+once, before anything else is decided.
 
 ## What happens then
 
-The maintainers look at what was said and its context, and choose the
+The maintainer looks at what was said and its context, and chooses the
 mildest response that stops the problem:
 
 1. A private word, saying what was wrong.
 2. A public correction, or hiding or removing the comment.
-3. A temporary block from the repository.
-4. A permanent block.
+3. A block, lifted by hand after a stated time.
+4. A block with no end.
 
 Serious or repeated cases skip steps. The person concerned is told what
-was decided and why.
+was decided and why. There is no second maintainer to appeal to; GitHub's
+report route above remains open to anyone.
 
 ## Scope of this page
 

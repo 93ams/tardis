@@ -722,6 +722,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
         n.crash_count = 0;
         n.drift_ppm = 0;
         n.heap.reset();
+        n.heap.clearWatches();
         n.heap.oom_ppm = if (s.plan.isEnabled(.oom)) s.config.faults.oom_ppm else 0;
         if (drift_on) {
             const span: u64 = 2 * @as(u64, drift_max);

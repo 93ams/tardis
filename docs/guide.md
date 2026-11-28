@@ -866,6 +866,113 @@ network bytes, datagrams), and `env.flushedBytes()` the bytes that
 reached the media. The same file compares the two for write
 amplification with `tardis.ledger.ratioPpm`.
 
+### Hostile peers: `tardis.peer`
+
+A server that speaks a protocol to the network (HTTP/2, HTTP/3, QUIC, DNS,
+a database's wire protocol) is attacked by whoever connects to it.
+`tardis.peer` is that attacker, written once per protocol and then
+reused by every test. It is experimental (docs/stability.md). You
+describe the protocol as a type:
+
+```zig
+const H2 = struct {
+    pub const Message = union(enum) { headers: ..., rst_stream: ..., settings: ..., raw: ... };
+    pub fn encode(msg: Message, w: *std.Io.Writer) std.Io.Writer.Error!void { ... }
+
+    // Optional:
+    pub const preface: []const u8 = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    pub const length_fields: []const tardis.peer.LengthField = &.{.{ .offset = 0, .bytes = 3 }};
+    pub fn replyLength(bytes: []const u8) ?usize { ... } // frame the server's replies
+    pub fn classify(frame: []const u8) tardis.peer.Reply { ... } // GOAWAY is terminal, DATA application
+    pub const attacks = struct {
+        // Every pub declaration here is a recipe; keep helpers outside.
+        pub fn rapid_reset(p: anytype) !void { ... }
+    };
+};
+```
+
+`Message` is generated from the run's decisions, as `env.fuzz` does, so
+every attack shrinks and replays. Then a test connects, attacks and
+judges:
+
+```zig
+var p: tardis.peer.Peer(H2) = undefined;
+try p.connect(env, 1, 8443, .{});
+defer p.finish(); // a second call does nothing
+try p.attack(); // generated, mutated, split and flooded frames, and the named attacks
+p.finish();
+try p.expectBounded(.{ .heap_growth_bytes_max = 192 * 1024 });
+try p.expectClosedAfterViolation(.{ .codes = &.{1} }); // PROTOCOL_ERROR
+try p.expectQuietAfterTerminal();
+try tardis.peer.expectServes(env, "an honest client is still served", 100 * std.time.ns_per_ms, honestRequest, .{env});
+```
+
+The primitives an attack is written with: `send` (a message), `sendRaw`
+(bytes), `sendMutated` (a message with one byte-level change: a flipped
+bit, a boundary byte, cut short, extended, a range repeated or removed,
+or a length field set to 0, its maximum or one off), `sendSplit` (cut at
+drawn places, for a parser that expects whole frames), `flood` (one
+message many times), `drip` (a byte at a time: slowloris), `draw` (a
+number from the run's decisions) and `violated` (what was just sent is a
+protocol violation, for `expectClosedAfterViolation`).
+
+**The random campaign is shallow for stateful protocols.** Each generated
+message is drawn on its own and a flood repeats the same bytes, so a
+sequence that only works in order (stream ids that increase, a
+handshake before data, a hundred open streams) is not reached by chance.
+Write such sequences as named attacks; the campaign then draws them
+among its steps, and mixes generated frames around them.
+
+The oracles:
+
+| Oracle | What it fails |
+|---|---|
+| `expectBounded` | the server node's heap grew past a limit at its peak since `connect` (even if it was freed again, and across a crash of the node), or faster than the bytes sent; or the server sent back more than a ratio of what it received (QUIC's anti-amplification limit is 3), checked from the first byte |
+| `expectClosedAfterViolation` | after `violated`, the server did not end the connection (a terminal frame, a close, a reset) within `within_ns` and before the peer half-closed; or ended it with a terminal frame whose code is not in the list. `finish` waits up to `close_wait_ns` for the ending before it half-closes, so keep `close_wait_ns` at least `within_ns`. A violation counts only before the campaign's first step: after arbitrary bytes, a correct server may have framed it as part of an earlier frame |
+| `expectQuietAfterTerminal` | an application frame came after the server's GOAWAY or CONNECTION_CLOSE: in arrival order over a stream; by `Reply.sequence` within each `Reply.space` (a QUIC packet-number space, a connection) where frames carry one, which over datagrams, which reorder, is the only order judged |
+| `expectServes` | an honest client's request, run as its own task, did not complete without an error in time: the attack starved the server |
+
+Every allocation on the server's node counts against `expectBounded`,
+whoever made it: keep other clients and the test's own memory off that
+node. Several peers on one server node each measure from their own
+`connect` (`Env.heapWatch`). The reply ratio is exact on a stream; over
+datagrams, duplication makes the server receive more than the peer sent,
+and loss or corruption hides replies, so judge amplification with those
+faults off.
+
+Over datagrams (`.transport = .datagram`), turn
+`FaultOptions.datagram_corrupt_ppm` on for the other oracles: the network
+then damages packets both ways, so a server that acts on a packet it did
+not authenticate is found, and `classify` must check a reply before it
+believes it.
+
+[`examples/h2_server.zig`](../examples/h2_server.zig) is an HTTP/2 server
+(real framing, a subset of HPACK; its comment lists what the subset
+leaves out) with three bugs that can be planted: rapid reset
+(CVE-2023-44487), a CONTINUATION flood and an HPACK bomb. Each is found
+by its named attack, judged by the heap bound alone; rapid reset is also
+found by the random campaign, which draws the named attacks among its
+steps; a fourth variant that ignores a misplaced CONTINUATION fails the
+violation oracle. The fixed server passes every attack, a legal client
+at its stream limit, and 200 runs of the campaign.
+[`src/tests/peer_test.zig`](../src/tests/peer_test.zig) is a QUIC-shaped
+handshake over datagrams that breaks the three-times amplification
+limit, and its fix, over a corrupting network.
+[`test/termancy.zig`](../test/termancy.zig) points the peer at a real
+server, termancy's web terminal (HTTP/1.1 and WebSocket), and its SSH
+server before login: no socket opens without the token; the campaign
+found that a spurious wakeup dropped a browser's connection before its
+request was read; and a stalled packet header made the SSH server set
+aside the 256 KiB it claimed, for each connection that had not logged
+in.
+
+What this does not see: CPU time (the simulation has none; count work
+with `tardis_sec.work` and the security layer's amplification ledger),
+timing side channels, and cryptography. TLS is not simulated: test the
+protocol layer under it, as these examples do. A clean campaign is
+evidence about the attacks it generated, not a proof that there are no
+others.
+
 ## 11. System-call mode, in brief
 
 Everything above is the default mode, `.std_io`: the code under test does

@@ -67,4 +67,4 @@ A vulnerability in TARDIS itself goes through the private route in
 ## Conduct
 
 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) says how people here are
-expected to treat each other. It is a draft until the owner accepts it.
+expected to treat each other, and how to report a problem privately.

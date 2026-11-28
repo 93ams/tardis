@@ -231,3 +231,422 @@ test "termancy install: a rejected build stays rolled back after power loss" {
     try skipOnWindowsHost();
     try tardis.check(gpa, rejectedRolledBack, .{ .limits = big_stacks, .iterations = 100, .personas = all_personas });
 }
+
+// ---------------------------------------------------------------------------
+// sys.web.Server under a hostile peer (`tardis.peer`)
+//
+// termancy's web server (HTTP/1.1, then WebSocket) runs on `std.Io`, so it
+// runs simulated unchanged, on node 1 at 10.0.0.2:8080. The peer speaks
+// HTTP requests and WebSocket frames, generated, mutated and flooded, and
+// a few named attacks. The properties: no session without the token; the
+// server's heap stays bounded; a connection that stalls is hung up on; and
+// an honest browser still gets a session after the attack.
+
+const web = sys.web;
+const web_port = 8080;
+const web_token = "0123456789abcdef0123456789abcdef";
+const web_host = "10.0.0.2:8080";
+const web_origin = "http://" ++ web_host;
+
+fn webEcho(_: ?*anyopaque, s: *web.Server.Session) anyerror!void {
+    while (true) switch (try s.next(.none)) {
+        .data => |bytes| s.write(bytes) catch return,
+        .closed => return,
+        else => {},
+    };
+}
+
+const web_config: web.Server.Config = .{
+    .handler = webEcho,
+    .token = web_token,
+    .max_sessions = 4,
+    .head_timeout = .fromMilliseconds(500),
+    .idle_timeout = .fromSeconds(2),
+    .ping_interval = .fromSeconds(1),
+};
+
+fn webServer(io: Io, gpa_node: std.mem.Allocator) !void {
+    const any: Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = web_port } };
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+    try web.Server.serve(gpa_node, io, &listener, &web_config);
+}
+
+/// HTTP/1.1 requests and WebSocket frames, as a browser or an attacker
+/// would send them. `Token` says which credentials a request may carry.
+fn WebProtocol(comptime Token: type) type {
+    return struct {
+        pub const Message = union(enum) {
+            request: struct {
+                target: enum { root, ws, page, elsewhere },
+                token: Token,
+                origin: enum { same, other, none },
+                upgrade: bool,
+                junk_headers: u4,
+            },
+            frame: struct { opcode: u4, fin: bool, masked: bool, len: u8 },
+            /// A frame header that claims more than follows.
+            lying_frame: struct { claim: enum { two_bytes, eight_bytes, top_bit } },
+            raw: struct { bytes: [16]u8, len: u4 },
+        };
+
+        pub fn encode(msg: Message, w: *Io.Writer) Io.Writer.Error!void {
+            switch (msg) {
+                .request => |r| {
+                    const path = switch (r.target) {
+                        .root => "/",
+                        .ws => "/ws",
+                        .page => "/page",
+                        .elsewhere => "/elsewhere",
+                    };
+                    const kind = @tagName(r.token);
+                    const token: []const u8 = if (std.mem.eql(u8, kind, "good"))
+                        "?token=" ++ web_token
+                    else if (std.mem.eql(u8, kind, "bad"))
+                        "?token=0000000000000000000000000000000f"
+                    else
+                        "";
+                    try w.print("GET {s}{s} HTTP/1.1\r\nhost: {s}\r\n", .{ path, token, web_host });
+                    switch (r.origin) {
+                        .same => try w.writeAll("origin: " ++ web_origin ++ "\r\n"),
+                        .other => try w.writeAll("origin: http://evil.example\r\n"),
+                        .none => {},
+                    }
+                    if (r.upgrade) try w.writeAll("upgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+                    for (0..r.junk_headers) |i| try w.print("x-junk-{d}: {d}\r\n", .{ i, i });
+                    try w.writeAll("\r\n");
+                },
+                .frame => |f| {
+                    const len: u8 = @min(f.len, 125);
+                    try w.writeByte((if (f.fin) @as(u8, 0x80) else 0) | f.opcode);
+                    try w.writeByte((if (f.masked) @as(u8, 0x80) else 0) | len);
+                    if (f.masked) try w.writeAll(&.{ 1, 2, 3, 4 });
+                    try w.splatByteAll('m', len);
+                },
+                .lying_frame => |l| {
+                    try w.writeByte(0x82);
+                    switch (l.claim) {
+                        .two_bytes => try w.writeAll(&.{ 0x80 | 126, 0xff, 0xff }),
+                        .eight_bytes => try w.writeAll(&.{ 0x80 | 127, 0, 0, 0, 1, 0, 0, 0, 0 }),
+                        .top_bit => try w.writeAll(&.{ 0x80 | 127, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }),
+                    }
+                    try w.writeAll(&.{ 1, 2, 3, 4, 'x' });
+                },
+                .raw => |r| try w.writeAll(r.bytes[0..@min(r.len, r.bytes.len)]),
+            }
+        }
+
+        /// An HTTP response is its head and its `content-length`; after a
+        /// 101, the server's WebSocket frames (never masked).
+        pub fn replyLength(b: []const u8) ?usize {
+            if (std.mem.startsWith(u8, b, "HTTP/")) {
+                const end = std.mem.indexOf(u8, b, "\r\n\r\n") orelse return null;
+                var length: usize = 0;
+                var lines = std.mem.splitSequence(u8, b[0..end], "\r\n");
+                while (lines.next()) |line| {
+                    const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                    if (!std.ascii.eqlIgnoreCase(line[0..colon], "content-length")) continue;
+                    length = std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch 0;
+                }
+                return end + 4 + length;
+            }
+            if (b.len < 2) return null;
+            const len7 = b[1] & 0x7f;
+            if (len7 < 126) return 2 + @as(usize, len7);
+            if (len7 == 126) {
+                if (b.len < 4) return null;
+                return 4 + @as(usize, std.mem.readInt(u16, b[2..4], .big));
+            }
+            if (b.len < 10) return null;
+            const n = std.mem.readInt(u64, b[2..10], .big);
+            return if (n > 1 << 20) 0 else 10 + @as(usize, @intCast(n));
+        }
+
+        pub fn classify(frame: []const u8) tardis.peer.Reply {
+            if (std.mem.startsWith(u8, frame, "HTTP/1.1 101")) return .{ .kind = .application };
+            if (std.mem.startsWith(u8, frame, "HTTP/")) return .{};
+            if (frame.len < 2) return .{};
+            return switch (frame[0] & 0x0f) {
+                0x8 => .{ .kind = .terminal },
+                0x1, 0x2 => .{ .kind = .application },
+                else => .{},
+            };
+        }
+
+        pub const attacks = struct {
+            /// A request a byte at a time, too slowly to finish within
+            /// `head_timeout` (slowloris): the server must hang up.
+            pub fn slowloris(p: anytype) !void {
+                p.violated();
+                const msg: Message = .{ .request = .{ .target = .root, .token = .none, .origin = .none, .upgrade = false, .junk_headers = 15 } };
+                try p.drip(msg, 50 * std.time.ns_per_ms);
+            }
+
+            /// A request head with thousands of headers.
+            pub fn header_flood(p: anytype) !void {
+                try p.sendRaw("GET / HTTP/1.1\r\nhost: " ++ web_host ++ "\r\n");
+                var line: [32]u8 = undefined;
+                const n = 1000 + p.draw(3000);
+                var i: u64 = 0;
+                while (i < n) : (i += 1) {
+                    const l = std.fmt.bufPrint(&line, "x-{d}: {d}\r\n", .{ i, i }) catch unreachable;
+                    try p.sendRaw(l);
+                }
+                try p.sendRaw("\r\n");
+            }
+        };
+    };
+}
+
+const Credential = enum { good, bad, none };
+const NoCredential = enum { bad, none };
+
+const WebAny = tardis.peer.Peer(WebProtocol(Credential));
+const WebNoToken = tardis.peer.Peer(WebProtocol(NoCredential));
+
+/// A browser with the token: its socket opens (101) and takes a message.
+fn honestBrowser(env: *Env) !void {
+    var c: web.Client = undefined;
+    var attempts: u32 = 0;
+    while (true) : (attempts += 1) {
+        const status = try c.open(env.io, env.address(1, web_port), "/ws?token=" ++ web_token, web_origin);
+        if (status == 101) break;
+        c.close();
+        // Sessions the attack opened end when their sockets close; the
+        // server may not have seen that yet.
+        if (status != 503 or attempts == 20) return error.Refused;
+        try env.io.sleep(.fromMilliseconds(20), .awake);
+    }
+    defer c.close();
+    try c.send(.binary, "hello");
+}
+
+const web_bounds: tardis.peer.Bounds = .{ .heap_growth_bytes_max = 2 * 1024 * 1024 };
+
+/// The random campaign over any credential, on several connections at
+/// once (to reach `max_sessions`).
+fn webCampaign(env: *Env) !void {
+    try env.spawnOn(1, webServer, .{ env.io, env.nodeAllocator(1) });
+    var peers: [3]WebAny = undefined;
+    for (&peers, 0..) |*p, i| {
+        errdefer for (peers[0..i]) |*q| q.finish();
+        try p.connect(env, 1, web_port, .{ .close_wait_ns = 700 * std.time.ns_per_ms });
+    }
+    defer for (&peers) |*p| p.finish();
+    for (&peers) |*p| p.attack() catch |err| switch (err) {
+        error.PeerGone => {},
+        else => return err,
+    };
+    for (&peers) |*p| p.finish();
+    for (&peers) |*p| {
+        try p.expectClosedAfterViolation(.{ .within_ns = 700 * std.time.ns_per_ms });
+        try p.expectQuietAfterTerminal();
+    }
+    try peers[0].expectBounded(web_bounds);
+    try tardis.peer.expectServes(env, "an honest browser gets a session after the attack", 3 * std.time.ns_per_s, honestBrowser, .{env});
+}
+
+/// Without the token, nothing: not one socket opened, whatever is sent.
+fn webWithoutToken(env: *Env) !void {
+    try env.spawnOn(1, webServer, .{ env.io, env.nodeAllocator(1) });
+    var p: WebNoToken = undefined;
+    try p.connect(env, 1, web_port, .{ .close_wait_ns = 700 * std.time.ns_per_ms });
+    defer p.finish();
+    try p.attack();
+    p.finish();
+    try env.always("no socket opens without the token", p.applicationReplies() == 0);
+    try p.expectBounded(web_bounds);
+}
+
+const web_options: tardis.Options = .{ .nodes = 2, .limits = .{ .fiber_stack_bytes = 1024 * 1024, .tasks_max = 256 }, .iterations = 60, .swarm = false };
+
+test "termancy web: no socket opens without the token, whatever the peer sends" {
+    try tardis.check(gpa, webWithoutToken, web_options);
+}
+
+/// termancy's fix for spurious wakeups (`sys.event.waitSet`, branch
+/// `fix/spurious-wakeups`). Before it, the server waited for a request's
+/// head with `Io.Event.waitTimeout`, which also returns on a spurious
+/// wakeup, and took that for its head timeout: a browser's connection was
+/// dropped before its request was read, at random. The campaign found it
+/// (the honest browser's `open` got `EndOfStream`).
+const termancy_has_wakeup_fix = @hasDecl(sys, "event");
+
+test "termancy web: the server survives a hostile campaign and still serves" {
+    if (termancy_has_wakeup_fix) return tardis.check(gpa, webCampaign, web_options);
+    // The pinned termancy predates the fix: the campaign must still find
+    // the dropped connection, until the pin moves past it.
+    var o = web_options;
+    o.report = false;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, webCampaign, o));
+}
+
+// ---------------------------------------------------------------------------
+// sys.ssh.Server under a hostile peer, before authentication
+//
+// termancy's SSH server on node 1 at 10.0.0.2:2222. The peer speaks the
+// version exchange and unencrypted binary packets (RFC 4253 §6), what
+// anyone may send before a key exchange: generated, mutated and flooded
+// packets, version lines, and packet headers that claim a length and then
+// stall. The properties: what the server holds for connections that have
+// not logged in stays bounded by what they sent, and an honest client
+// still logs in and runs a command after the attack.
+
+const ssh = sys.ssh;
+const ssh_port = 2222;
+
+fn sshHandler(_: ?*anyopaque, s: *ssh.Server.Session) anyerror!void {
+    s.write("ok\n") catch {};
+}
+
+fn sshServer(io: Io, gpa_node: std.mem.Allocator) !void {
+    const config: ssh.Server.Config = .{
+        .host_key = .fromSeed(@splat(7)),
+        .handler = sshHandler,
+        .anyone = true,
+        .login_timeout = .fromSeconds(1),
+    };
+    const any: Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = ssh_port } };
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+    try ssh.Server.serve(gpa_node, io, &listener, &config);
+}
+
+const SshPre = struct {
+    pub const Message = union(enum) {
+        /// A binary packet before any key exchange: length, padding length,
+        /// a message type and payload, and padding to a multiple of 8.
+        packet: struct { kind: u8, payload: [24]u8, len: u5 },
+        /// A packet header that claims `claim` bytes and sends none of them.
+        stalled_header: struct { claim: enum { max, over, small, zero } },
+        version: struct { good: bool, extra: u8 },
+        raw: struct { bytes: [16]u8, len: u4 },
+    };
+
+    pub const preface: []const u8 = "SSH-2.0-tardis\r\n";
+    pub const length_fields: []const tardis.peer.LengthField = &.{.{ .offset = 0, .bytes = 4 }};
+
+    pub fn encode(msg: Message, w: *Io.Writer) Io.Writer.Error!void {
+        switch (msg) {
+            .packet => |p| {
+                const body = p.payload[0..@min(p.len, p.payload.len)];
+                const plen: usize = 1 + body.len;
+                var padding: usize = 8 - (5 + plen) % 8;
+                if (padding < 4) padding += 8;
+                try w.writeInt(u32, @intCast(1 + plen + padding), .big);
+                try w.writeByte(@intCast(padding));
+                try w.writeByte(p.kind);
+                try w.writeAll(body);
+                try w.splatByteAll(0, padding);
+            },
+            .stalled_header => |h| try w.writeInt(u32, switch (h.claim) {
+                .max => 256 * 1024,
+                .over => 256 * 1024 + 1,
+                .small => 12,
+                .zero => 0,
+            }, .big),
+            .version => |v| {
+                try w.writeAll(if (v.good) "SSH-2.0-again" else "SSH-1.5-old");
+                try w.splatByteAll('x', v.extra);
+                try w.writeAll("\r\n");
+            },
+            .raw => |r| try w.writeAll(r.bytes[0..@min(r.len, r.bytes.len)]),
+        }
+    }
+
+    /// The server's version line, then its packets (unencrypted until a key
+    /// exchange this peer never finishes).
+    pub fn replyLength(b: []const u8) ?usize {
+        if (std.mem.startsWith(u8, b, "SSH-")) {
+            const end = std.mem.indexOf(u8, b, "\r\n") orelse return null;
+            return end + 2;
+        }
+        if (b.len < 4) return null;
+        const n = std.mem.readInt(u32, b[0..4], .big);
+        return if (n == 0 or n > 1 << 20) 0 else 4 + @as(usize, n);
+    }
+
+    pub fn classify(frame: []const u8) tardis.peer.Reply {
+        // SSH_MSG_DISCONNECT ends the connection.
+        if (frame.len > 5 and !std.mem.startsWith(u8, frame, "SSH-") and frame[5] == 1) return .{ .kind = .terminal };
+        return .{};
+    }
+
+    pub const attacks = struct {
+        /// A header that claims the largest packet and then stalls: what
+        /// does the server set aside for 4 bytes?
+        pub fn stalled_maximum(p: anytype) !void {
+            try p.send(.{ .stalled_header = .{ .claim = .max } });
+        }
+    };
+};
+
+const SshPeer = tardis.peer.Peer(SshPre);
+
+fn acceptAnyHostKey(_: ?*anyopaque, _: ssh.keys.PublicKey) bool {
+    return true;
+}
+
+/// An honest client logs in and runs a command.
+fn honestSsh(env: *Env) !void {
+    const io = env.io;
+    const gpa_client = env.allocator;
+    const stream = try env.address(1, ssh_port).connect(io, .{ .mode = .stream });
+    const client = ssh.Client.connect(gpa_client, io, stream, .{ .user = "honest", .verify_host_key = acceptAnyHostKey }) catch |err| {
+        stream.close(io);
+        return err;
+    };
+    defer client.close();
+    const result = try client.run(gpa_client, "hello");
+    defer result.deinit(gpa_client);
+}
+
+/// Connections that have not logged in, each with a header claiming the
+/// largest packet (256 KiB) and nothing after it: the server may hold its
+/// fixed cost per connection and a piece of the packet, not the packet.
+/// Before termancy's fix (`fix/spurious-wakeups`, `transport.readPacket`)
+/// it set aside the whole claimed length: four connections that had sent
+/// 80 bytes made it hold 1.5 MB; with the default 256 connections, about
+/// 100 MB for 20 KB sent, before any login. Now about 25 KB each.
+const ssh_stalled_bytes_max = 32 * 1024;
+
+fn sshStalled(env: *Env) !void {
+    try env.spawnOn(1, sshServer, .{ env.io, env.nodeAllocator(1) });
+    var peers: [4]SshPeer = undefined;
+    for (&peers, 0..) |*p, i| {
+        errdefer for (peers[0..i]) |*q| q.finish();
+        try p.connect(env, 1, ssh_port, .{ .close_wait_ns = 10 * std.time.ns_per_ms });
+    }
+    defer for (&peers) |*p| p.finish();
+    for (&peers) |*p| SshPre.attacks.stalled_maximum(p) catch {};
+    // Long enough for every header to arrive, short of the login timeout.
+    try env.io.sleep(.fromMilliseconds(100), .awake);
+    const growth = peers[0].heapGrowth();
+    if (termancy_has_wakeup_fix) {
+        try env.always("a connection that stalls before login holds at most 32 KiB", growth <= peers.len * ssh_stalled_bytes_max);
+    } else {
+        // The pinned termancy predates the fix: each claimed packet is held.
+        try env.always("the pinned termancy still holds each claimed packet", growth > peers.len * 256 * 1024);
+    }
+}
+
+fn sshCampaign(env: *Env) !void {
+    try env.spawnOn(1, sshServer, .{ env.io, env.nodeAllocator(1) });
+    var p: SshPeer = undefined;
+    try p.connect(env, 1, ssh_port, .{ .close_wait_ns = 50 * std.time.ns_per_ms });
+    defer p.finish();
+    try p.attack();
+    p.finish();
+    try p.expectQuietAfterTerminal();
+    try tardis.peer.expectServes(env, "an honest client logs in after the attack", 3 * std.time.ns_per_s, honestSsh, .{env});
+}
+
+const ssh_options: tardis.Options = .{ .nodes = 2, .limits = .{ .fiber_stack_bytes = 1024 * 1024, .tasks_max = 128 }, .iterations = 30, .swarm = false };
+
+test "termancy ssh: connections that stall before login hold little" {
+    try tardis.check(gpa, sshStalled, ssh_options);
+}
+
+test "termancy ssh: the server survives a hostile peer before login and still serves" {
+    try tardis.check(gpa, sshCampaign, ssh_options);
+}

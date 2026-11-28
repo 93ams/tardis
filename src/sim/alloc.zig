@@ -76,6 +76,12 @@ pub const SutAllocator = struct {
     budget_bytes: u64,
     live_bytes: u64,
     live_count: u64,
+    /// Peak watchers (`watchStart`): each slot in `watch_mask` holds the
+    /// most `live_bytes` has been since it started. They outlive a crash's
+    /// `reset` (a burst before the crash still counts) and end with the run
+    /// (`clearWatches`).
+    watch_peaks: [watches_max]u64 = @splat(0),
+    watch_mask: u8 = 0,
     oom_count: u64,
     /// Freed blocks (guard included), oldest at `quarantine_next` once the
     /// FIFO is full. Allocated by `init`, so a free never allocates.
@@ -165,6 +171,40 @@ pub const SutAllocator = struct {
         s.quarantine_next = 0;
         s.crash_kept = false;
         if (s.sec) |a| a.provider.heap_reset(a.ctx, s.sec_node);
+    }
+
+    pub const watches_max = 8;
+
+    fn updateWatches(s: *SutAllocator) void {
+        var m = s.watch_mask;
+        while (m != 0) : (m &= m - 1) {
+            const i = @ctz(m);
+            s.watch_peaks[i] = @max(s.watch_peaks[i], s.live_bytes);
+        }
+    }
+
+    /// Starts a peak watcher from what the heap holds now; null when all
+    /// `watches_max` are taken.
+    pub fn watchStart(s: *SutAllocator) ?u3 {
+        if (s.watch_mask == 0xff) return null;
+        const i: u3 = @intCast(@ctz(~s.watch_mask));
+        s.watch_mask |= @as(u8, 1) << i;
+        s.watch_peaks[i] = s.live_bytes;
+        return i;
+    }
+
+    /// The most bytes the heap has held since watcher `i` started.
+    pub fn watchPeak(s: *const SutAllocator, i: u3) u64 {
+        return s.watch_peaks[i];
+    }
+
+    pub fn watchStop(s: *SutAllocator, i: u3) void {
+        s.watch_mask &= ~(@as(u8, 1) << i);
+    }
+
+    /// Ends every watcher: a new run.
+    pub fn clearWatches(s: *SutAllocator) void {
+        s.watch_mask = 0;
     }
 
     /// Records each allocation's size and stack from the next run on
@@ -267,6 +307,7 @@ pub const SutAllocator = struct {
         writeGuard(p, len);
         s.live_bytes += len;
         s.live_count += 1;
+        if (s.watch_mask != 0) s.updateWatches();
         if (s.tracking) s.trackAlloc(p, len, ret_addr);
         s.secAlloc(p[0..len]);
         return p;
@@ -296,6 +337,7 @@ pub const SutAllocator = struct {
     /// poisoned, then the guard moves to the new end.
     fn resized(s: *SutAllocator, memory: []u8, new_len: usize) void {
         s.live_bytes = s.live_bytes - memory.len + new_len;
+        if (s.watch_mask != 0) s.updateWatches();
         if (s.tracking) if (s.live.getPtr(@intFromPtr(memory.ptr))) |l| {
             l.len = new_len;
         };

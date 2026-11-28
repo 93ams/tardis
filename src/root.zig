@@ -13,20 +13,29 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
+/// The simulator itself. Internal: not covered by docs/stability.md.
 pub const Sim = @import("sim/Sim.zig");
 /// The seam an optional security layer plugs into (plan2.md §2.2).
+/// Internal: not covered by docs/stability.md.
 pub const sec_seam = @import("sim/sec_seam.zig");
 /// `src/sim/sec_default.zig`, or `tardis_sec` under `TARDIS_SEC=1` (seam 4).
 const sec_default = @import("tardis_sec_default");
 /// True when this build attaches a security layer to every simulator whose
 /// options name none (`TARDIS_SEC=1 zig build test`, seam 4).
 pub const security_by_default = @TypeOf(sec_default.default_security) != @TypeOf(null);
+/// Decisions drawn from the seed. Internal: not covered by docs/stability.md.
 pub const decide = @import("sim/decide.zig");
+/// The fault plan; `FaultOptions` and `OpKind` are public. Internal: not covered by docs/stability.md.
 pub const fault = @import("sim/fault.zig");
+/// The filesystem model; `Persona` and `CrashMode` are public. Internal: not covered by docs/stability.md.
 pub const vfs = @import("model/vfs.zig");
+/// Structure-aware input; `Generator` is public.
 pub const fuzz = @import("search/fuzz.zig");
+/// The trace ring. Internal: not covered by docs/stability.md.
 pub const trace = @import("sim/trace.zig");
+/// Shrinking. Internal: not covered by docs/stability.md.
 pub const shrink = @import("search/shrink.zig");
+/// Guided exploration. Internal: not covered by docs/stability.md.
 pub const explore = @import("search/explore.zig");
 const persist = @import("search/persist.zig");
 const crash = @import("sim/crash.zig");
@@ -39,6 +48,9 @@ pub const task_locals_supported = tasktls.supported;
 pub const lin = @import("check/lin.zig");
 pub const elle = @import("check/elle.zig");
 pub const ledger = @import("check/ledger.zig");
+/// Hostile peers for testing a protocol server, and their oracles
+/// (docs/guide.md §10, "Hostile peers"). Experimental (docs/stability.md).
+pub const peer = @import("check/peer.zig");
 const oracle = @import("check/oracle.zig");
 const forkserver = @import("sim/forkserver.zig");
 const syscalls = @import("sim/syscalls.zig");
@@ -68,7 +80,7 @@ pub fn syscallModeAvailable() bool {
 /// calls `pthread_create` or `std.Thread.spawn`. It needs, beside
 /// `syscallModeAvailable`, a processor and a kernel that let user code set
 /// the thread pointer (FSGSBASE: 2012 and Linux 5.9). Where it is false,
-/// starting a thread is a stray call.
+/// starting a thread is a stray call. Experimental (docs/stability.md).
 pub fn syscallThreadsAvailable() bool {
     return syscalls.threadsAvailable();
 }
@@ -77,7 +89,7 @@ pub fn syscallThreadsAvailable() bool {
 /// task inside a system call in system-call mode, if any. A C library's
 /// state outlives runs: later runs may inherit a lock or state that run
 /// left behind, and a failure report says so. (A daemon parked when a
-/// run ends is normal for a server, and not counted.)
+/// run ends is normal for a server, and not counted.) Experimental (docs/stability.md).
 pub fn droppedInCallSeed() ?u64 {
     return syscalls.dropped_in_call_seed;
 }
@@ -94,11 +106,12 @@ pub const SimMode = enum {
     /// `error.StraySyscall`. `env.io` and `env.dir` work as before, on the
     /// same simulated files. Linux on x86_64 (`syscall_mode_supported`);
     /// elsewhere `check` returns `error.SyscallModeUnsupported`.
+    /// Experimental (docs/stability.md).
     syscalls,
 };
 
 /// The root directory as a descriptor for system-call mode: what
-/// `AT_FDCWD` also means there.
+/// `AT_FDCWD` also means there. Experimental (docs/stability.md).
 pub const syscall_root_fd: i32 = 0x7FFF_FFFF;
 
 /// Whether `Options.fork` forks on this target (Linux; macOS and the BSDs
@@ -107,6 +120,7 @@ pub const fork_supported = forkserver.supported;
 /// The most `Options.nodes` can be.
 pub const nodes_max = net.nodes_limit;
 pub const Histogram = ledger.Histogram;
+/// The network model; `NetOptions` and `NodeId` are public. Internal: not covered by docs/stability.md.
 pub const net = @import("model/net.zig");
 /// Atomics that the simulator schedules around, with store buffers for
 /// weak orderings (`sim/atomic.zig`).
@@ -289,13 +303,14 @@ pub const Options = struct {
     /// decides: `TARDIS_TRAP_SYSCALLS=1` turns it on for every check of a
     /// test run that did not say. `false` keeps it off whatever the
     /// environment says, for a check whose body makes real calls on
-    /// purpose (system-call mode traps regardless).
+    /// purpose (system-call mode traps regardless). Experimental (docs/stability.md).
     trap_syscalls: ?bool = null,
     /// How the code under test reaches the simulation: through `env.io`
     /// alone (`.std_io`, the default), or through its own system calls as
     /// well (`.syscalls`, Linux on x86_64). See `SimMode`. System-call mode
     /// implies `trap_syscalls`, runs iterations in this process whatever
-    /// `fork` says, and does not apply to `sim`'s loop form.
+    /// `fork` says, and does not apply to `sim`'s loop form. `.syscalls` is
+    /// experimental (docs/stability.md).
     mode: SimMode = .std_io,
     /// How many processors system-call mode tells the code under test it
     /// has (`sched_getaffinity`, and through it `sysconf`, C++'s
@@ -305,7 +320,7 @@ pub const Options = struct {
     /// the count (a thread pool, tokio's workers) is the same size
     /// everywhere. It changes what the program is told and nothing else:
     /// its threads are simulated tasks, one running at a time, whatever
-    /// the count.
+    /// the count. Experimental (docs/stability.md).
     processors: u8 = 1,
     /// Run the body once before any run that counts, and throw that run
     /// away: its result, its trace and whatever it prints. For code with
@@ -327,7 +342,7 @@ pub const Options = struct {
     /// nanoseconds (plus the number of reads so far), so code that times
     /// itself with the processor's counter follows the seed. Linux on
     /// x86_64 (`PR_SET_TSC`); ignored elsewhere, in forked iterations and
-    /// in `sim`'s loop form.
+    /// in `sim`'s loop form. Experimental (docs/stability.md).
     virtual_tsc: bool = false,
     /// Fill each block freed through `env.allocator` with `0xAA`, so code
     /// that reads it after the free reads that instead of what it left
@@ -351,7 +366,8 @@ pub const Options = struct {
     /// `check` returns `error.TaskLocalsUnsupported`. docs/threads.md.
     task_locals: []const []u8 = &.{},
     /// Set by `check` from `task_locals` for the simulators of its worker
-    /// threads; not for callers.
+    /// threads; not for callers. Internal: not covered by
+    /// docs/stability.md.
     task_locals_resolved: ?tasktls.Resolved = null,
     /// An optional security layer such as `tardis_sec` (plan2.md §2.2).
     /// A violation it reports fails the run with `error.SecurityViolation`.
@@ -959,6 +975,45 @@ pub const Env = struct {
     /// and leak-checked when no daemon is left on the node.
     pub fn nodeAllocator(env: *Env, node: NodeId) Allocator {
         return env.sim.nodes[node].heap.allocator();
+    }
+
+    /// Bytes now allocated on `node`'s heap.
+    pub fn heapLiveBytes(env: *const Env, node: NodeId) u64 {
+        return env.sim.nodes[node].heap.live_bytes;
+    }
+
+    /// A heap peak watcher: `heapWatch` starts one on a node, `peak` is
+    /// the most bytes that node's heap has held since (what a burst cost,
+    /// even if it was freed again, and even across a crash of the node),
+    /// and `stop` ends it. Watchers are independent of one another; every
+    /// allocation on the node counts, whoever made it. All end with the run.
+    pub const HeapWatch = struct {
+        node: NodeId,
+        slot: u3,
+        start: u64,
+
+        /// The most bytes the node's heap has held since the watch began.
+        pub fn peak(w: HeapWatch, env: *const Env) u64 {
+            return env.sim.nodes[w.node].heap.watchPeak(w.slot);
+        }
+
+        /// The peak's growth over what the heap held at the start.
+        pub fn growth(w: HeapWatch, env: *const Env) u64 {
+            return w.peak(env) -| w.start;
+        }
+
+        /// Ends the watch, freeing its slot.
+        pub fn stop(w: HeapWatch, env: *Env) void {
+            env.sim.nodes[w.node].heap.watchStop(w.slot);
+        }
+    };
+
+    /// Starts a `HeapWatch` on `node`; `error.TooManyHeapWatches` past
+    /// eight at once on one node.
+    pub fn heapWatch(env: *Env, node: NodeId) error{TooManyHeapWatches}!HeapWatch {
+        const h = &env.sim.nodes[node].heap;
+        const slot = h.watchStart() orelse return error.TooManyHeapWatches;
+        return .{ .node = node, .slot = slot, .start = h.live_bytes };
     }
 
     /// `Options.nodes`.
@@ -3395,7 +3450,7 @@ pub const ExhaustiveOptions = struct {
     /// by what each node and each datagram inbox has seen (`Sim.History`),
     /// so two executions merge when they did the same things in another
     /// order. Same assumption as `reduce`, which it goes beyond (not only
-    /// adjacent steps); with a security layer attached nothing merges.
+    /// adjacent steps); with a security layer attached nothing merges. Experimental (docs/stability.md).
     merge: bool = false,
     persona: Persona = .linux_ext4,
     seed: u64 = 0,
@@ -3889,6 +3944,7 @@ test {
     _ = @import("check/lin.zig");
     _ = @import("check/elle.zig");
     _ = @import("check/ledger.zig");
+    _ = @import("check/peer.zig");
     _ = @import("sim/forkserver.zig");
     _ = @import("tests/scheduler_test.zig");
     _ = @import("tests/liveness_test.zig");
@@ -3913,6 +3969,7 @@ test {
     _ = @import("tests/net_test.zig");
     _ = @import("tests/dir_lock_test.zig");
     _ = @import("tests/udp_test.zig");
+    _ = @import("tests/peer_test.zig");
     _ = @import("tests/link_test.zig");
     _ = @import("tests/atomic_test.zig");
     _ = @import("tests/shrink_test.zig");
