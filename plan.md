@@ -828,6 +828,10 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 162: leads-to properties.** `Env.promise(name, key, bound)` and `Env.fulfil(name, key)`: something that happened for a key must be followed by its answer within the bound, or the run fails with `error.Livelock` naming the key (plan3.md F5); docs/guide.md §3.
 
+**Revision 166: the dropped-in-call note on several workers.** The seed of a run that dropped a task inside a system call is published atomically, first noted kept, so runs on several workers no longer race on it.
+
+**Revision 168: security findings in the trace.** Each finding of a run is a `security_finding` event on its own track, at its time, with CWE, kind and the SARIF sentence (seam hook `trace_findings`; plan3.md C9).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.

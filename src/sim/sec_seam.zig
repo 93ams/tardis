@@ -177,6 +177,11 @@ pub const Provider = struct {
     /// What orders one task's steps after another's (plan2.md §4.5), for
     /// a layer that tracks happens-before. Null: not wanted.
     task_sync: ?*const fn (ctx: *anyopaque, op: TaskSync, a: usize, b: usize) void = null,
+    /// The run's findings in its Chrome trace: called when the trace is
+    /// written, after the simulator's own events, to write whole JSON
+    /// objects of the trace's array, each after a comma unless `first`.
+    /// Null: the trace has only core's one note per violation.
+    trace_findings: ?*const fn (ctx: *anyopaque, w: *std.Io.Writer, first: bool) std.Io.Writer.Error!void = null,
 };
 
 pub const TaskSync = enum(u8) {

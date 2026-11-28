@@ -699,7 +699,37 @@ pub inline fn parkedInCall(saved: u8) bool {
 
 /// The seed of a run that dropped a task inside an emulated system call,
 /// if one has. The process's, as a C library's state is: it outlives runs.
-pub var dropped_in_call_seed: ?u64 = null;
+/// Runs on several workers note it at once, so it is published atomically:
+/// the first to note one keeps it, and a reader sees a seed only once it is
+/// stored whole. Two `check`s on two threads at once share it: one's clear
+/// can drop the other's note, or let a run of the other's be named.
+var dropped_in_call_state: std.atomic.Value(u8) = .init(dropped_none);
+/// Atomic too: after a clear by a `check` on another thread, two notes can
+/// store it at once.
+var dropped_in_call_seed: std.atomic.Value(u64) = .init(0);
+const dropped_none = 0;
+const dropped_writing = 1;
+const dropped_published = 2;
+
+/// Notes that the run of `seed` dropped a task inside a system call. True
+/// for the first note since the last `droppedInCallClear`.
+pub fn droppedInCallNote(seed: u64) bool {
+    if (dropped_in_call_state.cmpxchgStrong(dropped_none, dropped_writing, .acquire, .monotonic) != null) return false;
+    dropped_in_call_seed.store(seed, .monotonic);
+    dropped_in_call_state.store(dropped_published, .release);
+    return true;
+}
+
+/// The seed noted first, if any.
+pub fn droppedInCallSeed() ?u64 {
+    if (dropped_in_call_state.load(.acquire) != dropped_published) return null;
+    return dropped_in_call_seed.load(.monotonic);
+}
+
+/// Forgets the note (a new check starts; no run of it is going on).
+pub fn droppedInCallClear() void {
+    dropped_in_call_state.store(dropped_none, .release);
+}
 
 /// A new fiber starts in the code under test.
 pub inline fn fiberEntry() void {

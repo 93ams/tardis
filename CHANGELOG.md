@@ -5,6 +5,20 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 168 (core and tardis_sec: security findings in the trace)
+
+A run that `tardis_sec` failed left one `note` in its Chrome trace: the node, the CWE and a label of 40 bytes at most; what the finding was stayed in the layer's report. Each finding of the run is now an event of its own, `security_finding`, on a track named `security layer`, at the virtual time the layer saw it, with its CWE, its kind and the sentence the SARIF carries (the sink, the nodes, the offset, the two tasks of a race); findings dropped past the layer's limit are counted in a last event. The seam has a new optional hook, `trace_findings`, that writes them when the trace is written (`TARDIS_TRACE_DIR`, `traceJson`); a layer without it gives the trace as before. `Trace.writeChromeTrace` takes the extra writer. docs/trace.md, plan3.md C9. Test in `pillar1_test.zig`: the trace of a run that logs a key parses, has the track, and has one CWE-200 finding of kind `secret` within the run's time.
+
+The trace's structure, which docs/stability.md keeps, is extended: objects on the security track have a `thread_name` metadata object (no `ts`) and arguments of their own in place of `a`, `b`, `c` and `label`; a trace without a finding is as before. `limits.tasks_max` must now be below 65535, the track's id.
+
+**Review.** A fresh reviewer found the JSON valid in every case it tried (no events, no findings, findings dropped, text cut at 512 bytes before escaping), the findings always those of the run the ring holds on every path that writes a trace, and the trace's hash untouched. It found, and these were fixed: docs/security.md still said findings were not in the trace; docs/trace.md's format section said every object was a task's event with `a`, `b`, `c` and `label`; a task with id 65535 could share the security track.
+
+## Revision 166 (core: the note of a task dropped inside a system call, on several workers)
+
+Since revision 165 runs in system-call mode go on several workers at once, and each could note, in one plain process-wide variable, that a crash dropped a task inside an emulated system call (the seed `tardis.droppedInCallSeed` returns, and that a later failure report names as the likely cause of a failure that does not come back on replay). Two runs noting it at once raced: a reader could see a seed half written, and both could print the note. The note is now published atomically: the first run to note one keeps it and prints it, and a reader sees a seed only once it is stored whole. A new `check` clears it, as before.
+
+**Review.** A fresh reviewer found the ordering of the handoff right, and no clear able to race a writer within one check (every worker is joined before the report, and the clear comes before the check's first run). It found that two `check`s on two threads at once could still store the seed together, a plain 64-bit store racing another, as the old variable could: the seed is now atomic too, and the doc says the note is the process's, shared by checks running at once.
+
 ## Revision 167 (core: IP_PKTINFO on IPv4 datagram sockets in system-call mode)
 
 A UDP server bound to the wildcard answers from the address a request was sent to, which `IP_PKTINFO` tells it: a DNS server, a QUIC endpoint. In system-call mode the option changed nothing, and ancillary data on an IPv4 socket was a stray.

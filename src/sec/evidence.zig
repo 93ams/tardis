@@ -193,7 +193,7 @@ pub const host = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
 // ---------------------------------------------------------------------------
 // Writing
 
-fn jsonString(w: *Io.Writer, s: []const u8) !void {
+pub fn jsonString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
     try w.writeByte('"');
     for (s) |c| switch (c) {
         '"' => try w.writeAll("\\\""),
@@ -388,7 +388,8 @@ fn writeLockClass(w: *Io.Writer, class: u16) !void {
     return w.print("class {d}", .{class});
 }
 
-fn describe(w: *Io.Writer, f: engine.Finding) !void {
+/// One sentence on what `f` is (the SARIF message, the trace's text).
+pub fn describe(w: *Io.Writer, f: engine.Finding) Io.Writer.Error!void {
     switch (f.kind) {
         .lock_order => {
             try w.writeAll("locks taken in inverted order: ");

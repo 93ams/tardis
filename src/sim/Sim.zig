@@ -483,6 +483,9 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     if (!fiber.supported) return error.FibersUnsupported;
     const limits = config.limits;
     assert(limits.tasks_max >= 1);
+    // Task ids are u16 and slot `tasks_max` exists; 65535 is the trace's
+    // security track (`tardis_sec` engine.trace_track).
+    assert(limits.tasks_max < std.math.maxInt(u16));
     assert(limits.fiber_stack_bytes >= 16 * 1024);
     assert(limits.fiber_stack_bytes % 16 == 0);
 
@@ -946,8 +949,7 @@ fn abandonAllExcept(s: *Sim, keep_a: TaskId, keep_b: TaskId) void {
 /// the process's: later runs inherit it (plan §9.2).
 fn noteDropped(s: *Sim, t: *const Task) void {
     if (t.state == .finished or !t.in_call) return;
-    if (syscalls.dropped_in_call_seed == null) {
-        syscalls.dropped_in_call_seed = s.seed;
+    if (syscalls.droppedInCallNote(s.seed)) {
         if (s.config.report) std.debug.print("tardis: a task was dropped inside a system call (seed=0x{x}): a C library it was in may keep a lock or half-changed state into later runs\n", .{s.seed});
     }
 }
@@ -2338,6 +2340,14 @@ pub fn securityFailed(s: *Sim, cwe: u16, what: []const u8) void {
     const text = std.fmt.bufPrint(&label, "security: {s}", .{what[0..@min(what.len, label.len - 10)]}) catch unreachable;
     s.record(.note, s.tasks[s.current].node, cwe, 0, text);
     if (s.daemon_error == null) s.daemon_error = error.SecurityViolation;
+}
+
+/// The run's trace as a Chrome trace, with the security layer's findings
+/// of the run when it writes them (`trace_findings`).
+pub fn writeChromeTrace(s: *Sim, w: *std.Io.Writer) !void {
+    const a = s.sec orelse return s.trace.writeChromeTrace(w, null);
+    const f = a.provider.trace_findings orelse return s.trace.writeChromeTrace(w, null);
+    return s.trace.writeChromeTrace(w, .{ .ctx = a.ctx, .write = f });
 }
 
 /// The constants the run compared against, from the security layer

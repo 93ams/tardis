@@ -522,7 +522,9 @@ file. It has not been run on GitHub yet.
   alarm counted so far (the 0xAA fill above). `plan2.md` records that
   the repository's whole suite passes with `-Dsec`; that was not re-run
   for this guide.
-- **The findings are not in the Chrome trace**, except as one note event
+- **The Chrome trace has what a finding says, not what it holds.** Each
+  finding is a `security_finding` event at its time, with its CWE, kind
+  and the SARIF's sentence; the bytes and addresses stay in `Report`
   ([trace.md](trace.md)).
 
 `plan2.md` tags every capability as verified by a test, designed, or a

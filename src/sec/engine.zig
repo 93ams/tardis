@@ -53,6 +53,7 @@ pub const campaign = @import("campaign.zig");
 pub const edges = @import("edges.zig");
 pub const shadow = @import("shadow.zig");
 pub const datarace = @import("datarace.zig");
+const evidence = @import("evidence.zig");
 
 /// The build fills `undefined` memory with 0xAA (Debug, ReleaseSafe).
 pub const safe_fill = std.debug.runtime_safety;
@@ -1438,7 +1439,6 @@ fn onCampaignEnd(ctx: *anyopaque, end: *const seam.CampaignEnd) void {
         owned = std.Io.Dir.cwd().createDirPathOpen(io, path, .{}) catch return;
         break :blk owned.?;
     };
-    const evidence = @import("evidence.zig");
     const location = evidence.locate(gpa, io, end.caller);
     var h = std.hash.Wyhash.init(0x5EC0_5A21);
     if (location) |*l| {
@@ -1485,7 +1485,36 @@ pub const provider: seam.Provider = .{
     .fork_import = forkImport,
     .campaign_end = onCampaignEnd,
     .task_sync = onTaskSync,
+    .trace_findings = traceFindings,
 };
+
+/// The Chrome trace's track for the layer's findings (docs/trace.md): a
+/// finding is not tied to a task, and `Sim.create` keeps task ids below it.
+pub const trace_track = std.math.maxInt(u16);
+
+/// Seam 4: the run's findings in its Chrome trace, one `security_finding`
+/// event each on a track of their own, at the virtual time the layer saw
+/// it, with the CWE, the kind and the sentence the SARIF carries.
+fn traceFindings(ctx: *anyopaque, w: *std.Io.Writer, first: bool) std.Io.Writer.Error!void {
+    const e = engineOf(ctx);
+    const found = e.findingsSlice();
+    if (found.len == 0) return;
+    if (!first) try w.writeAll(",");
+    try w.print("\n{{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":0,\"tid\":{d},\"args\":{{\"name\":\"security layer\"}}}}", .{trace_track});
+    for (found) |f| {
+        try w.print(",\n{{\"name\":\"security_finding\",\"ph\":\"i\",\"s\":\"t\",\"pid\":0,\"tid\":{d},\"ts\":{d}.{d:0>3},\"args\":{{\"cwe\":{d},\"kind\":\"{t}\",\"text\":", .{
+            trace_track, f.at_ns / 1000, f.at_ns % 1000, f.cwe, f.kind,
+        });
+        var buf: [512]u8 = undefined;
+        var text: std.Io.Writer = .fixed(&buf);
+        evidence.describe(&text, f) catch {};
+        try evidence.jsonString(w, text.buffered());
+        try w.writeAll("}}");
+    }
+    if (e.findings_dropped > 0) try w.print(",\n{{\"name\":\"security_findings_dropped\",\"ph\":\"i\",\"s\":\"t\",\"pid\":0,\"tid\":{d},\"ts\":{d}.{d:0>3},\"args\":{{\"count\":{d}}}}}", .{
+        trace_track, found[found.len - 1].at_ns / 1000, found[found.len - 1].at_ns % 1000, e.findings_dropped,
+    });
+}
 
 /// The engine of the simulator running on this thread, if it has one.
 pub fn active() ?*Engine {

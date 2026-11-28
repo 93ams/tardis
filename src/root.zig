@@ -86,12 +86,14 @@ pub fn syscallThreadsAvailable() bool {
 }
 
 /// The seed of the first run of the latest `check` whose crash dropped a
-/// task inside a system call in system-call mode, if any. A C library's
+/// task inside a system call in system-call mode, if any (on several
+/// workers, the first noted). Process-wide: two `check`s running at once
+/// on two threads share it. A C library's
 /// state outlives runs: later runs may inherit a lock or state that run
 /// left behind, and a failure report says so. (A daemon parked when a
 /// run ends is normal for a server, and not counted.) Experimental (docs/stability.md).
 pub fn droppedInCallSeed() ?u64 {
-    return syscalls.dropped_in_call_seed;
+    return syscalls.droppedInCallSeed();
 }
 
 /// How the code under test reaches the simulation.
@@ -561,7 +563,7 @@ fn writeFailureTrace(s: *Sim, persona: Persona, seed: u64, shrunk: bool, print: 
     const io = s.config.trace_io orelse return;
     var out: std.Io.Writer.Allocating = .init(s.gpa);
     defer out.deinit();
-    s.trace.writeChromeTrace(&out.writer) catch return;
+    s.writeChromeTrace(&out.writer) catch return;
     // The name of the function that called `check` when the program has
     // debug info (its last 64 bytes: the test's own name is at the end).
     var who_buf: [256]u8 = undefined;
@@ -1605,7 +1607,7 @@ fn reportFailure(s: *Sim, err: anyerror, iteration: u32, iterations: u32, seed: 
     writeFailureTrace(s, persona, seed, false, true);
     s.printLimitsHit();
     s.printRefused();
-    if (syscalls.dropped_in_call_seed) |earlier| if (earlier != seed) std.debug.print(
+    if (syscalls.droppedInCallSeed()) |earlier| if (earlier != seed) std.debug.print(
         "tardis: an earlier run (seed=0x{x}) dropped a task inside a system call, and a C library's state outlives a run: if this failure does not come back on replay, that run's leftovers are the likely cause\n",
         .{earlier},
     );
@@ -2468,7 +2470,7 @@ fn checkOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opti
     crash.replay_command = replayCommand();
     crash.install();
     // Notes on C state left behind are about this check's own runs.
-    syscalls.dropped_in_call_seed = null;
+    syscalls.droppedInCallClear();
     if (options.replay) |text| return runToken(gpa, s, body, text, options);
     if (replayTokenFromEnv(gpa)) |text| {
         defer gpa.free(text);
@@ -3443,7 +3445,7 @@ pub fn traceJson(gpa: Allocator, comptime body: fn (*Env) anyerror!void, seed: u
     if (tok != null) s.overlay = &overlay;
     const out = runOnce(s, body, run_seed, run_persona, null, options.leak_check);
     s.overlay = null;
-    try s.trace.writeChromeTrace(w);
+    try s.writeChromeTrace(w);
     try out.result;
 }
 

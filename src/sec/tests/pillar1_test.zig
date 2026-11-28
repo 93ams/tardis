@@ -280,6 +280,46 @@ test "secrets: 16 bytes of a key in a log file are CWE-200" {
     try std.testing.expectEqual(@as(u16, 200), report.findings[0].cwe);
 }
 
+test "trace: a finding is an event of its own, with its CWE and what it is, at the time it was seen" {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try std.testing.expectError(error.SecurityViolation, tardis.traceJson(gpa, keyLogged, 1, .linux_ext4, sec.withSecurity(.{
+        .base = .{ .report = false },
+    }), &out.writer));
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+    defer parsed.deinit();
+    var findings: usize = 0;
+    var named = false;
+    var last_ts: f64 = 0;
+    for (parsed.value.array.items) |e| {
+        const name = e.object.get("name").?.string;
+        const tid = e.object.get("tid").?.integer;
+        if (std.mem.eql(u8, name, "thread_name")) {
+            named = named or (tid == sec.engine.trace_track and std.mem.eql(u8, e.object.get("args").?.object.get("name").?.string, "security layer"));
+            continue;
+        }
+        const ts: f64 = switch (e.object.get("ts").?) {
+            .float => |f| f,
+            .integer => |n| @floatFromInt(n),
+            else => return error.TestUnexpectedResult,
+        };
+        if (tid != sec.engine.trace_track) {
+            last_ts = @max(last_ts, ts);
+            continue;
+        }
+        try std.testing.expectEqualStrings("security_finding", name);
+        const args = e.object.get("args").?.object;
+        try std.testing.expectEqual(@as(i64, 200), args.get("cwe").?.integer);
+        try std.testing.expectEqualStrings("secret", args.get("kind").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, args.get("text").?.string, "secret bytes reached a "));
+        // Seen during the run, not after its last event.
+        try std.testing.expect(ts <= last_ts);
+        findings += 1;
+    }
+    try std.testing.expect(named);
+    try std.testing.expectEqual(@as(usize, 1), findings);
+}
+
 test "secrets: a zeroized key passes; an unzeroized one is CWE-226 where its bytes survive the free" {
     try tardis.check(gpa, keyZeroized, sec.withSecurity(.{ .base = .{ .iterations = 8 } }));
     if (sec.engine.safe_fill) {

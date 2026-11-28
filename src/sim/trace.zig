@@ -130,8 +130,23 @@ pub const Trace = struct {
     /// (the JSON array form, which Perfetto and `chrome://tracing` open):
     /// one instant event per simulator event, on a track per task, at its
     /// virtual time. The arguments are the event's three integers and its
-    /// label.
-    pub fn writeChromeTrace(t: *const Trace, w: *std.Io.Writer) !void {
+    /// label. `extra` writes events of its own after them (the security
+    /// layer's findings).
+    pub fn writeChromeTrace(t: *const Trace, w: *std.Io.Writer, extra: ?Extra) !void {
+        try t.writeChromeEvents(w);
+        if (extra) |x| try x.write(x.ctx, w, t.count == 0 or t.ring.len == 0);
+        try w.writeAll("\n]\n");
+    }
+
+    /// Events a Chrome trace carries besides the ring's: `write` writes
+    /// whole JSON objects of the array, each after a comma unless `first`
+    /// (nothing came before it).
+    pub const Extra = struct {
+        ctx: *anyopaque,
+        write: *const fn (ctx: *anyopaque, w: *std.Io.Writer, first: bool) std.Io.Writer.Error!void,
+    };
+
+    fn writeChromeEvents(t: *const Trace, w: *std.Io.Writer) !void {
         try w.writeAll("[");
         const stored: usize = @intCast(@min(t.count, t.ring.len));
         var i: usize = 0;
@@ -149,7 +164,6 @@ pub const Trace = struct {
             };
             try w.writeAll("\"}}");
         }
-        try w.writeAll("\n]\n");
     }
 
     /// The event with number `index` (the run's first is 0), if the ring
@@ -292,7 +306,7 @@ test "chrome trace: one instant event per ring entry, oldest first, with escaped
     t.record(3_000_000, 1, .sleep, 5, 0, 0, "");
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try t.writeChromeTrace(&w);
+    try t.writeChromeTrace(&w, null);
     try std.testing.expectEqualStrings(
         \\[
         \\{"name":"write","ph":"i","s":"t","pid":0,"tid":3,"ts":2000.250,"args":{"a":7,"b":8,"c":9,"label":"a\"b\\c"}},

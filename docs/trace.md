@@ -81,7 +81,8 @@ Then open <https://ui.perfetto.dev>, choose "Open trace file", and pick
 
 ## What the file holds
 
-A JSON array with one object per simulator event, oldest first:
+A JSON array with one object per simulator event, oldest first, and,
+after them, the security layer's findings when it is attached (below):
 
 ```json
 {"name":"write","ph":"i","s":"t","pid":0,"tid":3,"ts":2000.250,
@@ -97,6 +98,16 @@ A JSON array with one object per simulator event, oldest first:
 | `ts` | virtual time in microseconds, with the nanoseconds as three decimals |
 | `args.a`, `args.b`, `args.c` | three integers whose meaning depends on the kind |
 | `args.label` | a short text: a path, a property's name, an error's name. Cut at 40 bytes. |
+
+When `tardis_sec` found something in the run, the simulator's events are
+followed by objects of the security layer's own track, `tid` 65535 (the
+simulator refuses `limits.tasks_max` that high, so no task has it): one
+`thread_name` metadata object (`"ph":"M"`, no `ts`) that names the track
+`security layer`, then one `security_finding` instant per finding with
+`args.cwe`, `args.kind` and `args.text` in place of `a`, `b`, `c` and
+`label`, and, when findings were dropped past the layer's limit, one
+`security_findings_dropped` instant with `args.count`. A reader that
+expects `args.a` on every object should skip that track.
 
 Time is the simulation's, not the host's. It moves only when the
 simulator moves it (a sleep, a latency, a `clock_advance` when nothing can
@@ -145,16 +156,23 @@ release ([stability.md](stability.md)).
 - **Integers without names.** `a`, `b` and `c` are raw: an inode number, a
   handle, an enum's value. The table above and the source say which.
 - **Labels are cut at 40 bytes**, so a long path loses its end.
-- **The security layer's findings are not in the trace.** When
+- **Security findings: what the layer says, not what it holds.** When
   `tardis_sec` fails a run, the trace gets one `note` event on the task
   that was running: the node in `a`, the CWE number in `b`, and a label
   that starts with `security:` and names the kind of finding where the
   engine knows it (`security: data_race`, `security: lock_order`) or else
   where it was seen (`security: in a path`,
-  `security: in bytes leaving the node`). Nothing else of the finding is
-  there: not its message, not the addresses or tainted bytes, not the two
-  accesses of a race. The layer keeps those itself; a `certify` campaign
-  writes them to the evidence bundle's SARIF.
+  `security: in bytes leaving the node`). Each finding of the run is also
+  an event of its own, `security_finding`, on a track named
+  `security layer` (thread id 65535), at the virtual time the layer saw
+  it. Its arguments are `cwe`, `kind` (the engine's name for the kind of
+  finding) and `text`, the sentence the SARIF carries (the sink, the nodes,
+  the offset, the two tasks of a race). When the layer dropped findings
+  past its limit, a last `security_findings_dropped` event counts them.
+  The bytes themselves and the addresses are not there; the layer's report
+  (`Report`) and a `certify` campaign's evidence bundle keep what the layer
+  keeps. Another layer through the same seam writes its findings only if
+  it implements `trace_findings`.
 - **Only what the simulator saw.** Code that left the simulation
   ([threads.md](threads.md)) leaves no events.
 - **A run of its own.** `traceJson` runs the body again; it does not dump
