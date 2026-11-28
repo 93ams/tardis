@@ -326,6 +326,33 @@ when the bound runs out. From
 catches tasks that spin without sleeping. Choose bounds far above what
 progress takes on a fair schedule. A run can hold up to eight watches.
 
+### `promise`
+
+`expectProgress` asks that something happen now and then. A server that
+keeps answering requests but forgets one passes it. A promise is a
+leads-to property, one instance per key: this request is answered within
+the bound. From [`src/tests/liveness_test.zig`](../src/tests/liveness_test.zig):
+
+```zig
+        env.promise("each request is answered", id, .{ .within_ns = 50 * std.time.ns_per_ms });
+        try inbox.putOne(env.io, id);
+```
+
+and where the server answers:
+
+```zig
+        env.fulfil("each request is answered", id);
+```
+
+A promise not fulfilled within its bound fails the run with
+`error.Livelock`, and the report names the key. Promising a key again
+starts its bound again; fulfilling one with nothing outstanding does
+nothing, so the code under test can call it unconditionally. A promise
+still outstanding when the run ends is not a failure, since its bound had
+not run out; `env.promisesOutstanding(name)` counts them for a test that
+wants none. There is no limit on how many a run makes, and when several
+run out at once the report names the one whose bound ran out first.
+
 ## 4. Faults
 
 The simulator injects faults by itself. `Options.faults` is a

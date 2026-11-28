@@ -198,3 +198,135 @@ fn waitsForEver(env: *Env) !void {
     var f = try env.io.concurrent(neverSet, .{ env.io, &flag });
     f.await(env.io);
 }
+
+// ---------------------------------------------------------------------------
+// Leads-to: `Env.promise` and `Env.fulfil`
+
+const Variant = enum { answers_all, drops_some };
+
+/// A server that answers each request by its id after a while, and, as a
+/// variant, forgets the ones whose id ends in 3 when it is busy: the
+/// server stays busy and answers others, so no progress watch would see
+/// it; only the promise of that one request does.
+fn server(env: *Env, inbox: *Io.Queue(u32), variant: Variant) !void {
+    var busy: u32 = 0;
+    while (true) {
+        const id = try inbox.getOne(env.io);
+        busy += 1;
+        try env.io.sleep(.fromMilliseconds(1 + (try env.fuzz(u8)) % 4), .awake);
+        if (variant == .drops_some and id % 10 == 3 and busy % 2 == 0) continue;
+        env.fulfil("each request is answered", id);
+    }
+}
+
+fn serverTask(env: *Env, inbox: *Io.Queue(u32), variant: Variant) Io.Cancelable!void {
+    server(env, inbox, variant) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => {},
+    };
+}
+
+fn requests(env: *Env, variant: Variant) !void {
+    var buf: [64]u32 = undefined;
+    var inbox: Io.Queue(u32) = .init(&buf);
+    var group: Io.Group = .init;
+    defer group.cancel(env.io);
+    try group.concurrent(env.io, serverTask, .{ env, &inbox, variant });
+    for (0..40) |i| {
+        const id: u32 = @intCast(i);
+        env.promise("each request is answered", id, .{ .within_ns = 50 * std.time.ns_per_ms });
+        try inbox.putOne(env.io, id);
+        // Slower than the server's 1 to 4 ms per request: a queue that
+        // grew would break promises in either variant.
+        try env.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    // Long enough for every promise to be kept or broken.
+    try env.io.sleep(.fromMilliseconds(100), .awake);
+    try env.always("no request is still waiting", env.promisesOutstanding("each request is answered") == 0);
+}
+
+fn answersAll(env: *Env) !void {
+    return requests(env, .answers_all);
+}
+
+fn dropsSome(env: *Env) !void {
+    return requests(env, .drops_some);
+}
+
+test "leads-to: a request never answered breaks its promise, though the server keeps answering others" {
+    var o = quiet;
+    o.iterations = 40;
+    try testing.expectError(error.Livelock, tardis.check(gpa, dropsSome, o));
+}
+
+test "leads-to: a server that answers every request keeps every promise" {
+    try tardis.check(gpa, answersAll, .{ .iterations = 40 });
+}
+
+fn promiseBookkeeping(env: *Env) !void {
+    const b: tardis.ProgressBound = .{ .within_ns = std.time.ns_per_s };
+    env.fulfil("p", 1); // none outstanding: nothing
+    env.promise("p", 1, b);
+    env.promise("p", 2, b);
+    env.promise("p", 1, b); // again: still one promise for key 1
+    env.promise("q", 1, b); // another name, the same key
+    try env.always("three of p and q", env.promisesOutstanding("p") == 2 and env.promisesOutstanding("q") == 1);
+    env.fulfil("p", 1);
+    env.fulfil("p", 1); // twice: nothing more
+    try env.always("one of p left", env.promisesOutstanding("p") == 1 and env.promisesOutstanding("q") == 1);
+    env.fulfil("p", 2);
+    env.fulfil("q", 1);
+    try env.always("none left", env.promisesOutstanding("p") == 0 and env.promisesOutstanding("q") == 0);
+    // A promise left outstanding at the end, its bound not run out, is
+    // not a failure.
+    env.promise("p", 9, b);
+}
+
+test "leads-to: promises are counted per name and key, and fulfilling one twice is harmless" {
+    try tardis.check(gpa, promiseBookkeeping, .{ .iterations = 3 });
+}
+
+fn renewed(env: *Env) !void {
+    // Promised again before its bound runs out, a key's bound starts again.
+    for (0..10) |_| {
+        env.promise("renewed", 7, .{ .within_ns = 20 * std.time.ns_per_ms });
+        try env.io.sleep(.fromMilliseconds(15), .awake);
+    }
+    env.fulfil("renewed", 7);
+}
+
+test "leads-to: promising a key again starts its bound again" {
+    try tardis.check(gpa, renewed, .{ .iterations = 3 });
+}
+
+fn manyPromises(env: *Env) !void {
+    const b: tardis.ProgressBound = .{ .within_ns = std.time.ns_per_s };
+    // Far more than any fixed table would hold, outstanding at once.
+    for (0..500) |i| env.promise("many", i, b);
+    try env.always("500 outstanding", env.promisesOutstanding("many") == 500);
+    for (0..500) |i| env.fulfil("many", i);
+    try env.always("none outstanding", env.promisesOutstanding("many") == 0);
+    // And again, one at a time, past any small counter's range.
+    for (0..1000) |i| {
+        env.promise("one at a time", i, b);
+        env.fulfil("one at a time", i);
+    }
+    try env.always("none left", env.promisesOutstanding("one at a time") == 0);
+    // With nothing outstanding the run is as if none were ever made: time
+    // passes and nothing is checked.
+    try env.io.sleep(.fromSeconds(5), .awake);
+}
+
+test "leads-to: hundreds of promises outstanding at once, and a thousand made and kept one by one" {
+    try tardis.check(gpa, manyPromises, .{ .iterations = 3 });
+}
+
+fn manyBroken(env: *Env) !void {
+    // Hundreds outstanding and none fulfilled: a failed run, not a crash.
+    for (0..300) |i| env.promise("never kept", i, .{ .within_ns = std.time.ns_per_ms });
+    try env.io.sleep(.fromMilliseconds(10), .awake);
+}
+
+test "leads-to: hundreds of broken promises fail the run cleanly" {
+    try testing.expectError(error.Livelock, tardis.check(gpa, manyBroken, quiet));
+}

@@ -426,13 +426,18 @@ deadlocked: bool,
 /// Progress watches (`Env.expectProgress`): a run that goes on without
 /// feeding one for longer than its bound is a livelock.
 watches: [watches_max]Watch = @splat(.{}),
-watches_armed: u8 = 0,
+/// Watches armed and promises outstanding together: the steps that look at
+/// either run only while this is not 0.
+watches_armed: u32 = 0,
+/// Outstanding promises (`Env.promise`), as many as a run makes: they
+/// grow with load, not with the names a test declares.
+promises: std.ArrayList(Watch) = .empty,
 /// In a forked iteration's child: reports the run's failure to the parent
 /// and exits. The driver the child inherited belongs to the parent's
 /// campaign; a deadlock or a livelock must not return through it.
 child_abort: ?*const fn (s: *Sim, err: anyerror) noreturn = null,
 /// The watch that ran out, once: `drive` then ends the run.
-stalled: ?u8 = null,
+stalled: ?Watch = null,
 /// The `std.Io` calls this run made that the simulator does not model
 /// (the first `refused.len` distinct names) and how many such calls.
 refused: [4][]const u8 = undefined,
@@ -629,6 +634,7 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     s.root_bounds = .{ .base = 0, .limit = 0 };
     s.free_len = 0;
     s.deadlocked = false;
+    s.promises = .empty;
     s.watchReset();
     s.child_abort = null;
     s.control = 0;
@@ -643,6 +649,7 @@ pub fn destroy(s: *Sim) void {
     const gpa = s.gpa;
     if (tls_sim == s) tls_sim = null;
     gpa.free(s.free_ids);
+    s.promises.deinit(gpa);
     gpa.free(s.runq_words);
     gpa.free(s.timers);
     gpa.free(s.timer_heap);
@@ -1719,11 +1726,16 @@ fn reschedule(s: *Sim) void {
 
 pub const watches_max = 8;
 
-/// One progress watch. A bound of 0 is not checked.
+/// One progress watch, or one promise (`Env.promise`): a watch fed once,
+/// by its fulfilment. A bound of 0 is not checked.
 pub const Watch = struct {
     armed: bool = false,
+    /// The name's hash.
     label: u64 = 0,
     name: []const u8 = "",
+    /// A promise, and its key.
+    promise: bool = false,
+    key: u64 = 0,
     within_ns: u64 = 0,
     within_steps: u64 = 0,
     last_ns: u64 = 0,
@@ -1734,12 +1746,14 @@ fn watchReset(s: *Sim) void {
     s.refused_len = 0;
     s.refused_calls = 0;
     s.watches = @splat(.{});
+    s.promises.clearRetainingCapacity();
     s.watches_armed = 0;
     s.stalled = null;
     s.sched_points = 0;
 }
 
 fn watchSlot(s: *Sim, label: u64) ?*Watch {
+    if (s.watches_armed == 0) return null;
     for (&s.watches) |*w| if (w.armed and w.label == label) return w;
     return null;
 }
@@ -1754,6 +1768,41 @@ pub fn watchArm(s: *Sim, label: u64, name: []const u8, within_ns: u64, within_st
         @panic("tardis: too many progress watches in one run (8)");
     };
     w.* = .{ .armed = true, .label = label, .name = name, .within_ns = within_ns, .within_steps = within_steps, .last_ns = s.now_ns, .last_step = s.sched_points };
+}
+
+fn promiseIndex(s: *const Sim, label: u64, key: u64) ?usize {
+    for (s.promises.items, 0..) |*p, i| if (p.label == label and p.key == key) return i;
+    return null;
+}
+
+/// Promises (`Env.promise`) that `key` of `label` is fulfilled within the
+/// bounds; promising it again starts its bounds again. As many as memory
+/// holds.
+pub fn promiseArm(s: *Sim, label: u64, name: []const u8, key: u64, within_ns: u64, within_steps: u64) void {
+    const p: Watch = .{ .armed = true, .label = label, .name = name, .promise = true, .key = key, .within_ns = within_ns, .within_steps = within_steps, .last_ns = s.now_ns, .last_step = s.sched_points };
+    if (s.promiseIndex(label, key)) |i| {
+        s.promises.items[i] = p;
+        return;
+    }
+    s.promises.append(s.gpa, p) catch @panic("tardis: out of memory for promises");
+    s.watches_armed += 1;
+}
+
+/// Fulfils the promise `key` of `label`. False when none was outstanding.
+pub fn promiseFulfil(s: *Sim, label: u64, key: u64) bool {
+    const i = s.promiseIndex(label, key) orelse return false;
+    // Ordered: which promise the report names when several run out at
+    // once must not depend on which were fulfilled before.
+    _ = s.promises.orderedRemove(i);
+    s.watches_armed -= 1;
+    return true;
+}
+
+/// Promises of `label` not yet fulfilled.
+pub fn promisesOutstanding(s: *const Sim, label: u64) u32 {
+    var n: u32 = 0;
+    for (s.promises.items) |*p| n += @intFromBool(p.label == label);
+    return n;
 }
 
 /// Progress was made on `label`. False when no such watch is armed.
@@ -1773,12 +1822,12 @@ pub fn watchDisarm(s: *Sim, label: u64) void {
 /// Whether a watch has just run out: the driver is then runnable and must
 /// run next. Once per run, and only under `check` (a driver to end it).
 fn watchStalls(s: *Sim) bool {
-    if (s.stalled != null) return false;
+    if (s.stalled != null or s.watches_armed == 0) return false;
     const w = s.watchExpired() orelse return false;
     const root = &s.tasks[0];
     if (root.state != .blocked or root.block != .driver) return false;
     s.stalled = w;
-    s.record(.note, 0, 0, 0, "livelock");
+    s.record(.note, w.key, 0, 0, if (w.promise) "broken promise" else "livelock");
     s.wake(0);
     return true;
 }
@@ -1795,13 +1844,30 @@ fn watchStep(s: *Sim) void {
     s.switchToTask(0);
 }
 
-fn watchExpired(s: *Sim) ?u8 {
-    for (&s.watches, 0..) |*w, i| {
-        if (!w.armed) continue;
-        if (w.within_ns != 0 and s.now_ns - w.last_ns > w.within_ns) return @intCast(i);
-        if (w.within_steps != 0 and s.sched_points - w.last_step > w.within_steps) return @intCast(i);
-    }
-    return null;
+/// The watch or promise whose bound ran out first, of those that have run
+/// out: by virtual time, then by steps (a clock jump can pass several
+/// deadlines at once, and the report names the earliest).
+fn watchExpired(s: *Sim) ?Watch {
+    var best: ?Watch = null;
+    var best_ns: u64 = std.math.maxInt(u64);
+    var best_step: u64 = std.math.maxInt(u64);
+    const consider = struct {
+        fn f(w: *const Watch, now_ns: u64, points: u64, b: *?Watch, bn: *u64, bs: *u64) void {
+            const by_ns = w.within_ns != 0 and now_ns - w.last_ns > w.within_ns;
+            const by_step = w.within_steps != 0 and points - w.last_step > w.within_steps;
+            if (!by_ns and !by_step) return;
+            const dn = if (by_ns) w.last_ns + w.within_ns else std.math.maxInt(u64);
+            const ds = if (by_step) w.last_step + w.within_steps else std.math.maxInt(u64);
+            if (dn < bn.* or (dn == bn.* and ds < bs.*)) {
+                b.* = w.*;
+                bn.* = dn;
+                bs.* = ds;
+            }
+        }
+    }.f;
+    for (&s.watches) |*w| if (w.armed) consider(w, s.now_ns, s.sched_points, &best, &best_ns, &best_step);
+    for (s.promises.items) |*p| consider(p, s.now_ns, s.sched_points, &best, &best_ns, &best_step);
+    return best;
 }
 
 fn block(s: *Sim, reason: Block, deadline_ns: ?u64, cancelable: bool) void {
@@ -2078,10 +2144,19 @@ pub fn drive(s: *Sim, body: Body, ctx: *anyopaque) DriveResult {
             if (s.config.report) s.dumpTasks();
             return .{ .outcome = error.Deadlock, .control = id };
         }
-        if (s.stalled) |i| {
+        if (s.stalled) |*w| {
             if (s.child_abort) |abort| abort(s, error.Livelock);
-            const w = &s.watches[i];
-            if (s.config.report) {
+            if (s.config.report and w.promise) {
+                std.debug.print("tardis: livelock: the promise \"{s}\" of key {d} was not fulfilled: {d} ms of virtual time and {d} scheduling points since it was made (bounds: {d} ms, {d} points; 0 is unchecked)\n", .{
+                    w.name,
+                    w.key,
+                    (s.now_ns - w.last_ns) / std.time.ns_per_ms,
+                    s.sched_points - w.last_step,
+                    w.within_ns / std.time.ns_per_ms,
+                    w.within_steps,
+                });
+                s.dumpTasks();
+            } else if (s.config.report) {
                 std.debug.print("tardis: livelock: no progress on \"{s}\" for {d} ms of virtual time and {d} scheduling points (bounds: {d} ms, {d} points; 0 is unchecked)\n", .{
                     w.name,
                     (s.now_ns - w.last_ns) / std.time.ns_per_ms,

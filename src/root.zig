@@ -928,6 +928,37 @@ pub const Env = struct {
         env.sim.watchDisarm(explore.labelHash(name));
     }
 
+    /// A leads-to property, one instance per `key`: something that happened
+    /// now for `key` (a request sent, a lock asked for, an entry proposed)
+    /// must be followed by `fulfil(name, key)` (its answer, the grant, the
+    /// commit) within `bound`, or the run fails with `error.Livelock` and
+    /// the report names the key. `expectProgress` asks that something
+    /// happen now and then; a promise asks that this particular thing
+    /// happen. Promising a key again starts its bound again. A run may hold
+    /// as many promises as memory allows. A promise still outstanding when
+    /// the run ends is not a failure: its bound had not run out (ask
+    /// `promisesOutstanding` to require none). A crash that drops the task
+    /// that would have fulfilled one breaks it, as it should. Checked under
+    /// `check`, as `expectProgress`; `sim`'s loop form keeps promises but
+    /// never checks them.
+    pub fn promise(env: *Env, comptime name: []const u8, key: u64, bound: ProgressBound) void {
+        if (bound.within_ns == 0 and bound.within_steps == 0) @panic("tardis: promise needs a bound (within_ns or within_steps)");
+        env.sim.promiseArm(explore.labelHash(name), name, key, bound.within_ns, bound.within_steps);
+    }
+
+    /// Fulfils the promise `key` of `name`. Without one outstanding (never
+    /// made, fulfilled already, or made in another run) it does nothing, so
+    /// the code under test can call it unconditionally: an answer sent
+    /// twice is not a failure here.
+    pub fn fulfil(env: *Env, comptime name: []const u8, key: u64) void {
+        _ = env.sim.promiseFulfil(explore.labelHash(name), key);
+    }
+
+    /// Promises of `name` made and not yet fulfilled.
+    pub fn promisesOutstanding(env: *const Env, comptime name: []const u8) u32 {
+        return env.sim.promisesOutstanding(explore.labelHash(name));
+    }
+
     /// The `std.Io` operations this run has called that the simulator does
     /// not model (the first four distinct names, as `std.Io.VTable` spells
     /// them). Such a call gets the answer `std.Io.failing` gives it (an

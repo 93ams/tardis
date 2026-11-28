@@ -826,6 +826,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 161: a non-blocking connect into a partition goes on in the background in system-call mode.** `EINPROGRESS` at once and the attempt in a task of its own on the node, waiting for the way up to the connect timeout; `SYN_SENT` as Linux's meanwhile (`poll` empty, `EALREADY`, `EAGAIN`, blocking calls waiting up to their timeouts, `shutdown` and `close` ending it); an event loop on the thread goes on.
 
+**Revision 162: leads-to properties.** `Env.promise(name, key, bound)` and `Env.fulfil(name, key)`: something that happened for a key must be followed by its answer within the bound, or the run fails with `error.Livelock` naming the key (plan3.md F5); docs/guide.md §3.
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.
