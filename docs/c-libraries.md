@@ -240,6 +240,18 @@ pub extern "C" fn run() -> i32 {
 Build with `panic = "abort"`: a panic that unwinds into the Zig test is
 not defined behaviour.
 
+## 8. A program in Python
+
+CPython runs the same way, linked from the system's `libpython3.X.so`
+(`test/python.zig`, `zig build test-python -Dpython=<path>`, glibc).
+Start it before the run (`Py_InitializeEx(0)`), and import there every
+module the body uses: the standard library is on the host's disk, which
+a run cannot see, so an `import` inside the run finds nothing. Seed
+`random` from `os.urandom` at the start of the body, or its generator,
+seeded once from the host, carries its state from one run to the next.
+Then the body's files, clock, sleeps, sockets and threads are the
+simulation's (revision 165).
+
 ## What has been run
 
 One C library: SQLite 3.46.0, `zig build test-sqlite -Dsqlite`, six tests.

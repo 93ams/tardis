@@ -7092,3 +7092,92 @@ test "system-call mode: POSIX record locks are the process's, and meet open-file
     try tardis.check(gpa, posixLocks, .{ .iterations = 10, .mode = .syscalls });
     try tardis.check(gpa, posixLockEdges, .{ .iterations = 10, .mode = .syscalls });
 }
+
+// --- system-call mode on several workers and under guided exploration (revision 165) -----
+
+/// A bug that needs a crash between a write and its sync, and a size the
+/// run chooses: found on some seeds.
+fn loseUnsynced(env: *Env) !void {
+    const n = 1 + (try env.fuzz(u8)) % 64;
+    const f = try open("w", o_creat | o_rdwr);
+    var block: [64]u8 = @splat('w');
+    try writeAll(f, block[0..n]);
+    if (n > 32) try fsync(f);
+    close(f);
+    const root = try open(".", o_rdonly | o_directory);
+    try fsync(root);
+    close(root);
+    try env.crashAndReboot(.power_loss);
+    var back: [64]u8 = undefined;
+    const got = env.dir.readFile(env.io, "w", &back) catch &.{};
+    try env.always("what was written is there", got.len == n);
+}
+
+test "system-call mode: on several workers, the lowest failing iteration and its shrink match one thread" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    var one: tardis.ShrinkReport = .{};
+    var many: tardis.ShrinkReport = .{};
+    const base: tardis.Options = .{ .iterations = 200, .mode = .syscalls, .report = false, .personas = &.{.linux_ext4} };
+    var o1 = base;
+    o1.shrink_report = &one;
+    var o4 = base;
+    o4.shrink_report = &many;
+    o4.workers = 4;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, loseUnsynced, o1));
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, loseUnsynced, o4));
+    try testing.expectEqualStrings(one.token(), many.token());
+}
+
+test "system-call mode: a TCP echo, a pipe and a thread pass on several workers" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, tcpEcho, .{ .iterations = 40, .mode = .syscalls, .workers = 4 });
+    try tardis.check(gpa, selectsDescriptors, .{ .iterations = 20, .mode = .syscalls, .workers = 3 });
+    if (tardis.syscallThreadsAvailable()) try tardis.check(gpa, locksPi, .{ .iterations = 20, .mode = .syscalls, .workers = 3 });
+}
+
+/// Guided exploration on a body whose system calls go further as its input
+/// opens a four-digit lock, a 1-in-16 choice at each step (one run in
+/// 65,536 at random): each step reached is a coverage point, and the
+/// corpus keeps the runs that reach further (found by review: a one-byte
+/// input, random seeds find as soon).
+fn branchesOnInput(env: *Env) !void {
+    const code = [_]u8{ 7, 2, 13, 5 };
+    const f = try open("g", o_creat | o_rdwr);
+    defer close(f);
+    var depth: u64 = 0;
+    for (code) |digit| {
+        const d = (try env.fuzz(u8)) % 16;
+        if (d != digit) break;
+        depth += 1;
+        env.cover("depth", depth);
+    }
+    // What it reached, by system call (the steps draw nothing else, or
+    // the faults' decisions would outnumber the digits').
+    try writeAll(f, &.{@intCast(depth)});
+    try env.always("the lock stays shut", depth < code.len);
+}
+
+test "system-call mode: guided exploration finds what random seeds do not, and alike on two workers and on four" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    var report: tardis.ExploreReport = .{};
+    var two: tardis.ShrinkReport = .{};
+    var four: tardis.ShrinkReport = .{};
+    const base: tardis.Options = .{ .iterations = 6000, .mode = .syscalls, .explore = .guided, .report = false };
+    var o1 = base;
+    o1.explore_report = &report;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, branchesOnInput, o1));
+    try testing.expect(report.corpus > 0);
+    // The same budget of random seeds: not found.
+    var random = base;
+    random.explore = .random;
+    try tardis.check(gpa, branchesOnInput, random);
+    var o2 = base;
+    o2.workers = 2;
+    o2.shrink_report = &two;
+    var o4 = base;
+    o4.workers = 4;
+    o4.shrink_report = &four;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, branchesOnInput, o2));
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, branchesOnInput, o4));
+    try testing.expectEqualStrings(two.token(), four.token());
+}

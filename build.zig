@@ -388,6 +388,28 @@ pub fn build(b: *std.Build) void {
         sqlite_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sqlite_mod, .filters = test_filters })).step);
     }
 
+    // `zig build test-python -Dpython=<libpython3.X.so>`: CPython, from the
+    // system's shared library, run under system-call mode
+    // (`test/python.zig`). Linux on x86_64 with glibc. Behind an option:
+    // nothing else needs Python's library.
+    const python_lib = b.option([]const u8, "python", "With `test-python`: the path of the system's libpython3.X.so to test CPython under system-call mode (Linux x86_64, glibc)");
+    const python_step = b.step("test-python", "Run CPython under system-call mode (needs -Dpython=<libpython3.X.so>; Linux x86_64, glibc)");
+    if (python_lib == null) {
+        python_step.dependOn(&b.addFail("test-python needs -Dpython=<path of libpython3.X.so>").step);
+    } else if (target.result.os.tag != .linux or target.result.cpu.arch != .x86_64 or target.result.abi != .gnu) {
+        python_step.dependOn(&b.addFail("test-python needs Linux on x86_64 with glibc: the system's libpython is linked").step);
+    } else {
+        const python_mod = b.createModule(.{
+            .root_source_file = b.path("test/python.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tardis", .module = mod }},
+            .link_libc = true,
+        });
+        python_mod.addObjectFile(.{ .cwd_relative = python_lib.? });
+        python_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = python_mod, .filters = test_filters })).step);
+    }
+
     // `zig build test-rust -Drust=<libtardis_rust_probe.a>`: the Rust crate
     // in `test/rust`, built by cargo for `x86_64-unknown-linux-musl` (or
     // `-gnu`, with a glibc target here) as a

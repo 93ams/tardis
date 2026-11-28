@@ -5,6 +5,52 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 165 (core: system-call mode on several workers, under guided exploration and the security layer, and CPython; what cannot be done soundly)
+
+System-call mode had never run on several worker threads, under guided exploration or with the security layer attached, and no language runtime but Rust's and C++'s had run under it.
+
+**What was run.**
+- **Several workers** (`src/tests/sysmode_test.zig`). A bug that needs a crash between a write and its sync is found by a check on four workers at the same lowest failing iteration as on one, and shrinks to the same replay token. A TCP echo, a `select` loop and priority-inheritance locks between simulated threads pass on three and four workers. These tests link no C library. A C library's own process-wide locks (an allocator's, a thread-stack cache's) are shared by every worker's runs at once. A run that waits for one waits inside its own simulation, and another worker's real unlock answers in that worker's, so the wait can end only as a deadlock. Code linked with a C library is for one worker in system-call mode.
+- **Guided exploration.** A body that opens a four-digit lock (one run in 65,536 at random) and writes by system call what it reached keeps a corpus and opens the lock in 6,000 runs, where the same budget of random seeds does not. On two workers and on four it opens it alike, as guided exploration on several workers is made to. With an `fsync` at each step it did not open it: each sync draws the faults' decisions, which outnumber the digits', and the mutations spend themselves on those.
+- **The security layer.** Every Linux test binary was built with `-Dsec`, which attaches `tardis_sec` in audit mode to every check, system-call mode's among them. All 42 pass.
+- **CPython 3.13** (`test/python.zig`, `zig build test-python -Dpython=<libpython3.X.so>`), linked from the system's shared library, on glibc. Python starts before the run and imports there what the body uses: its standard library is on the host's disk, which a run cannot see. The body then runs Python code:
+  - files with `fsync`, and JSON written and read back;
+  - the clock, and sleeps in virtual time;
+  - randomness from the seed;
+  - a TCP echo between two Python threads, which are simulated threads;
+  - a power loss after which Python reads the unsynced write in some runs and finds it lost in others. In one run the file had the new length, holding the old byte and zeros: an ext4 outcome that a program assuming "the old text or the new" gets wrong, and the first draft of this test did.
+  Python's `random` module, seeded once from the host, carried its state from one run to the next and made a run differ from its repeat, as `docs/c-libraries.md` §4 says such state does. The body seeds it from the run's randomness.
+
+**What cannot be done soundly, and why.** Recorded here and in `plan.md` §9.2.
+- **`fork`, `vfork`, `clone` of a process.** The simulation lives in this process's memory: a child would carry a copy of the simulator, its files and sockets would split from the parent's, and nothing it did would be seen. Programs that start programs are tested through the commands a test registers (revision 111).
+- **Signals the kernel raises.**
+  - `SIGSEGV` is a real fault and ends the process with a report (revisions 131 and 132).
+  - `SIGPIPE` is not raised: a write to a broken pipe fails with `EPIPE`, as with the signal ignored, which most servers do.
+  - A timer's signal (`alarm`, `setitimer`, `timer_create`) would have to arrive at an arbitrary instruction. Tasks switch only at system calls, so its arrival could not be placed as Linux places it.
+  - A signal to the calling thread reaches the kernel; aimed elsewhere, it is a stray (revision 135).
+- **`MSG_OOB`.** Urgent data is a byte outside the stream, which the network model does not carry.
+- **TCP's simultaneous open.** Two sockets connecting to each other with no listener; the model connects to a listener only. Rare outside tests of TCP itself.
+- **`EFAULT` for a bad pointer.** A null pointer is `EFAULT`, as on Linux. The emulator reads and writes the program's memory directly, so any other bad pointer faults inside the handler and ends the process with a report. Linux returns `EFAULT` there, because its copies recover from the fault. The same here would mean a recovering copy for every access the emulator makes to the program's memory, across every call.
+- **Owners and permission bits.** One user owns every file. Modelling modes would need them in the file system and a check at every open, for programs that rarely meet them inside a test.
+- **Edge-triggered `epoll`** reports some edges Linux does not (revision 97): readiness is computed, and an arrival has no event of its own.
+- **A kernel without syscall user dispatch.** The mode is unavailable there (`syscallModeAvailable` says so) and its tests skip; there is no such kernel here to show it.
+- **Other C libraries.** Only glibc 2.41 is installed here. A glibc linked statically cannot be built: Zig links glibc dynamically only.
+- **Other runtimes.**
+  - Node is installed only as a program, not a library, and system-call mode answers calls made in the test's own process.
+  - Go and the JVM are not installed. Go's runtime installs a handler for every signal, `SIGSYS` among them, which would take the trap's place. It also preempts goroutines with a signal to another thread (a stray). The JVM handles its own `SIGSEGV`s.
+- **A name server.** None is simulated, but a test can run one: a UDP server on a node, named in the simulated file system's `/etc/resolv.conf`, which glibc's resolver then asks. Not run here.
+
+**Review.** A fresh reviewer found these, fixed:
+- the limit for a C library on several workers, above, was missing;
+- the reason given for `EFAULT` was wrong;
+- the Python crash test checked only that a write was lost, not what was read back or kept;
+- the guided test's input was found as soon by random seeds, and it claimed one worker matched several, which by design it need not (it is now a lock, and compares guided with random);
+- Go's reasons were incomplete.
+
+Not fixed: the note that a run's thread was dropped inside a call keeps its seed in one variable that every worker writes, so with several workers the note may name another worker's seed.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries, and all 42 again built with `-Dsec`; CPython 3.13 (`test-python`), 2 of 2; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (86 of 86). Not run: release builds.
+
 ## Revision 164 (core: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode)
 
 POSIX record locks (`F_SETLK`, `F_SETLKW`, `F_GETLK`) were granted without being recorded in system-call mode. One process's locks never conflict with one another, and the simulation's node is one process. But Linux's conflict with open-file-description locks, both ways, and a test of code that mixes the two (or of SQLite next to a program using `F_OFD_*`) met none of it.

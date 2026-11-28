@@ -830,6 +830,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.
 
+**Revision 165: system-call mode on several workers, under guided exploration and the security layer, and CPython.** The same failure and shrink on four workers as on one; guided exploration alike on two and four; every Linux test binary under `-Dsec`; CPython 3.13 from the system's library with files, clock, sleeps, sockets, threads and a power loss (`test-python`). What cannot be done soundly is recorded with why: `fork`, kernel-raised signals, `MSG_OOB`, simultaneous open, `EFAULT`, permissions, other runtimes.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 
