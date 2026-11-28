@@ -369,8 +369,8 @@ auto_chaos: ?@import("../root.zig").Chaos,
 heal_at_ns: u64,
 /// First error returned by a `spawnOn` task this run.
 daemon_error: ?anyerror,
-/// A crash armed by `Env.crashAt`: the node, the file operations still to
-/// go before it, and how it crashes.
+/// A crash armed by `Env.crashAt`: the node (or one process of it), the
+/// file operations still to go before it, and how it crashes.
 crash_at: ?CrashArm = null,
 /// The limits reached in this run, one bit per `Limit` (`limitHit`).
 limits_hit: u32 = 0,
@@ -2763,18 +2763,23 @@ pub fn generator(s: *Sim) fuzz.Generator {
 // ===========================================================================
 // Fault helpers
 
-pub const CrashArm = struct { node: NodeId, left: u32, mode: CrashMode };
+/// `proc` 0: the whole node crashes; otherwise only that process of it
+/// dies, and only its own file operations are counted.
+pub const CrashArm = struct { node: NodeId, left: u32, mode: CrashMode, proc: u8 = 0 };
 
 /// `Env.crashAt`: node `node` crashes as a task of it (not the body, not
 /// the driver) begins a file operation, after `after` such operations
 /// have begun (drawn from 0 to `within - 1` when null), in `mode` (drawn
-/// when null). Replaces a crash armed before and not yet come.
-pub fn armCrash(s: *Sim, node: NodeId, after: ?u32, within: u32, mode: ?CrashMode) void {
+/// when null). With `proc` not 0, only that process of the node dies, at
+/// its own `after`-th operation, as `killProcess` would kill it (`mode`
+/// is then not drawn: nothing but the process is lost). Replaces a crash
+/// armed before and not yet come.
+pub fn armCrash(s: *Sim, node: NodeId, proc: u8, after: ?u32, within: u32, mode: ?CrashMode) void {
     assert(node < s.nodes.len);
     const left: u32 = after orelse @intCast(s.decider.range(.fault, 0, @max(within, 1) - 1));
-    const m = mode orelse if (s.decider.boolean(.fault)) CrashMode.power_loss else CrashMode.process_crash;
-    s.crash_at = .{ .node = node, .left = left, .mode = m };
-    s.record(.note, node, left, @backingInt(m), "crash armed");
+    const m = if (proc != 0) CrashMode.process_crash else mode orelse if (s.decider.boolean(.fault)) CrashMode.power_loss else CrashMode.process_crash;
+    s.crash_at = .{ .node = node, .left = left, .mode = m, .proc = proc };
+    s.record(.note, node, left, @as(u64, @backingInt(m)) | @as(u64, proc) << 8, "crash armed");
 }
 
 /// Whether a crash armed by `armCrash` has yet to come.
@@ -2791,11 +2796,42 @@ fn crashCountdown(s: *Sim) void {
     // the body's tasks or on `spawnOn`'s.
     if (s.tasks[s.current].harness) return;
     if (s.tasks[s.current].node != c.node) return;
+    if (c.proc != 0 and s.tasks[s.current].proc != c.proc) return;
     if (c.left > 0) {
         c.left -= 1;
         return;
     }
+    if (c.proc != 0) s.crashProcessFromTask(c.node, c.proc);
     s.crashFromTask(c.node, c.mode);
+}
+
+/// Process `proc` of `node` dies in the middle of the running task's
+/// operation (the task is one of it): its other tasks and threads are
+/// dropped, and so is this one, and its exit closes what it had open, as
+/// after `killProcess`. The node and its other processes run on. Does not
+/// return to the operation.
+fn crashProcessFromTask(s: *Sim, node: NodeId, proc: u8) noreturn {
+    s.crash_at = null;
+    const id = s.current;
+    _ = s.dropTasksOf(node, proc);
+    s.record(.note, node, proc, 1, "process crashed");
+    // Its exit, a task of its own: the process has no other now.
+    s.startReaper(node, proc);
+    const t = &s.tasks[id];
+    if (t.group) |g| {
+        t.group = null;
+        g.state -|= 1;
+        if (g.state == 0) {
+            g.token.store(null, .release);
+            s.wakeGroupWaiters(g);
+        }
+    }
+    t.in_call = syscalls.parkedInCall(syscalls.selectorSave());
+    s.noteDropped(t);
+    systhread.dropTask(s, id);
+    s.freeTask(id);
+    s.reschedule();
+    unreachable; // a dropped task is never resumed
 }
 
 /// The node crashes in the middle of the running task's operation: its

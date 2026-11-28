@@ -777,6 +777,15 @@ pub const Env = struct {
         /// Null: drawn, a power loss or a process crash.
         mode: ?CrashMode = null,
         node: NodeId = 0,
+        /// Only this process dies (`spawnProcess`), not its node: only its
+        /// own file operations are counted, and at the crash it dies as
+        /// `killProcess` kills it, the task making the operation with
+        /// it. `mode` and `node` are not used (its node is the
+        /// process's), and `crashCount` does not count it. A process
+        /// already gone, or ended by a crash of its node, never makes
+        /// another operation: the crash stays armed (`crashArmed`) and
+        /// never comes. Experimental, as processes are.
+        process: ?ProcessId = null,
     };
 
     /// Arms a crash of `at.node` at a file operation (open, read, write,
@@ -798,7 +807,10 @@ pub const Env = struct {
     /// in it, among the dropped tasks', which stay allocated and are not
     /// leak-checked for the rest of the run.
     pub fn crashAt(env: *Env, at: CrashAt) void {
-        env.sim.armCrash(at.node, at.after_file_ops, at.within, at.mode);
+        if (at.process) |p| {
+            if (p.number == 0) @panic("tardis: crashAt of a node's own process (0): crash the node instead");
+            env.sim.armCrash(p.node, p.number, at.after_file_ops, at.within, null);
+        } else env.sim.armCrash(at.node, 0, at.after_file_ops, at.within, at.mode);
     }
 
     /// Whether a crash armed by `crashAt` has yet to come.

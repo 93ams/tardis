@@ -1045,6 +1045,12 @@ every process at once. From
     try testing.expect(!env.processAlive(a));
 ```
 
+To have it die at a point the seed draws, in the middle of its own work,
+arm the crash for the process: `env.crashAt(.{ .process = p })` counts
+only `p`'s file operations and kills it, as `killProcess` does, as the
+drawn one begins. The node and its other processes run on, and
+`crashCount` does not count it.
+
 In the default mode, `TARDIS_TRAP_SYSCALLS=1` (or `Options.trap_syscalls`)
 on the same platform fails a run that makes a real system call, and names
 the call. It is a cheap way to learn that some code escapes the

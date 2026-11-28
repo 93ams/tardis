@@ -7312,6 +7312,107 @@ test "system-call mode: processes on one node have their own numbers, pids and P
     try tardis.check(gpa, processesOnOneNode, .{ .iterations = 10, .mode = .syscalls });
 }
 
+// --- a crash of one process at a file operation (revision 171) ----------------------------
+
+var crash_writes: usize = 0;
+var crash_other_writes: usize = 0;
+
+/// Holds a POSIX lock on "shared", then appends to "journal" a byte at a
+/// time, counting each write that came back, and waits for ever.
+fn processJournals() void {
+    const lock = open("shared", o_creat | o_rdwr) catch return;
+    _ = lockRange(lock, f_setlk, f_wrlck, 0, 1);
+    const fd = open("journal", o_creat | o_rdwr) catch return;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        writeAll(fd, "j") catch return;
+        crash_writes += 1;
+    }
+    while (true) sleepsMs(500);
+}
+
+/// Another process of the same node: its file operations are not the
+/// crashing process's.
+fn processWritesOther() void {
+    const fd = open("other", o_creat | o_rdwr) catch return;
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        writeAll(fd, "o") catch return;
+        crash_other_writes += 1;
+    }
+    close(fd);
+}
+
+fn processCrashesAt(env: *Env, at: ?u32, writes: ?usize) !void {
+    crash_writes = 0;
+    crash_other_writes = 0;
+    proc_try_result = 1;
+    const other = try env.spawnProcess(0, processWritesOther, .{});
+    const p = try env.spawnProcess(0, processJournals, .{});
+    env.crashAt(.{ .process = p, .after_file_ops = at, .within = 8 });
+    try testing.expect(env.crashArmed());
+    sleepsMs(5);
+    // It died at one of its own operations, the other process ran on to
+    // its end, and the node did not crash.
+    try testing.expect(!env.crashArmed());
+    try testing.expect(!env.processAlive(p));
+    try testing.expect(!env.processAlive(other));
+    try testing.expectEqual(@as(usize, 20), crash_other_writes);
+    try testing.expect(crash_writes < 8);
+    if (writes) |n| try testing.expectEqual(n, crash_writes);
+    try testing.expectEqual(@as(usize, 0), env.crashCount());
+    // Its exit gave its lock up.
+    _ = try env.spawnProcess(0, processTriesLock, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(isize, 0), proc_try_result);
+    // What it wrote before it died is there, unsynced, in the page cache.
+    const fd = open("journal", o_rdwr) catch {
+        // It died before it made the journal.
+        try testing.expectEqual(@as(usize, 0), crash_writes);
+        return;
+    };
+    defer close(fd);
+    var content: [16]u8 = undefined;
+    const got = try ok(sys(.pread64, fd, @intFromPtr(&content), content.len, 0));
+    try testing.expectEqual(crash_writes, got);
+}
+
+fn processCrashesAtDrawn(env: *Env) !void {
+    try processCrashesAt(env, null, null);
+}
+
+/// Its operations: open "shared", open "journal", then a write each: the
+/// fourth (after three) is the second write, so one came back. The lock
+/// is no file operation.
+fn processCrashesAtThird(env: *Env) !void {
+    try processCrashesAt(env, 3, 1);
+}
+
+/// Truncates "trunc" for ever (a handle the call opens for itself, with
+/// no number, across the operation it crashes at).
+fn processTruncates() void {
+    const fd = open("trunc", o_creat | o_rdwr) catch return;
+    close(fd);
+    while (true) _ = sys(.truncate, @intFromPtr("trunc"), 0, 0, 0);
+}
+
+/// Found by review: a process crashed inside `truncate` left the handle
+/// the call had opened open for the rest of the run (a leak).
+fn processCrashesInTruncate(env: *Env) !void {
+    const p = try env.spawnProcess(0, processTruncates, .{});
+    env.crashAt(.{ .process = p, .after_file_ops = 4 });
+    sleepsMs(5);
+    try testing.expect(!env.crashArmed());
+    try testing.expect(!env.processAlive(p));
+}
+
+test "system-call mode: crashAt .process kills one process at one of its own file operations, and the node runs on" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, processCrashesAtDrawn, .{ .iterations = 20, .mode = .syscalls });
+    try tardis.check(gpa, processCrashesAtThird, .{ .iterations = 5, .mode = .syscalls });
+    try tardis.check(gpa, processCrashesInTruncate, .{ .iterations = 5, .mode = .syscalls });
+}
+
 // --- system-call mode on several workers and under guided exploration (revision 165) -----
 
 /// A bug that needs a crash between a write and its sync, and a size the

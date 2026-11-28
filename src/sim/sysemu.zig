@@ -294,6 +294,10 @@ fn resolve(s: *Sim, fd: i32) i32 {
 /// A node crashed (null: every node): its duplicates are gone with its
 /// handles.
 pub fn dropNode(node: ?u16) void {
+    // The node's file system is gone, and these handles with it.
+    for (&temps) |*t| {
+        if (node == null or t.node == node.?) t.* = .{};
+    }
     for ([_]*[dups_max]Held{ &dups, &orphans }) |table| {
         for (table) |*h| {
             if (node == null or h.node == node.?) h.* = .{};
@@ -840,6 +844,7 @@ pub fn resetRun() void {
     ranges = @splat(.{});
     waiters = @splat(.{});
     pi_waiters = @splat(.{});
+    temps = @splat(.{});
     boot_ids = @splat(null);
     dropBackings(null);
     for (&tables) |t| if (t) |table| table.newRun();
@@ -888,6 +893,13 @@ pub fn reapProcess(s: *Sim) void {
         }
         table.crashed();
     }
+    // A handle a call of it had open for itself, with no number yet, when
+    // its task was dropped (`holdTemp`).
+    for (&temps) |*t| if (t.used and t.node == node and t.proc == proc) {
+        const file = t.file;
+        t.* = .{};
+        file.close(s.io());
+    };
     // A lock no number of it still names (taken through a descriptor it
     // passed away, say) is the process's all the same.
     for (&ranges) |*r| if (r.live() and r.node == node and r.value == posixOwner(proc) and !r.flock) {
@@ -1336,10 +1348,15 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
             return fail(.ISDIR);
         }
         // Linux truncates a regular file even when it is opened read-only.
-        if (flags & o_trunc != 0) truncateAny(s, f.handle) catch |err| {
-            f.close(io);
-            return fail(errnoOf(err));
-        };
+        if (flags & o_trunc != 0) {
+            const held = holdTemp(s, f);
+            truncateAny(s, f.handle) catch |err| {
+                releaseTemp(held);
+                f.close(io);
+                return fail(errnoOf(err));
+            };
+            releaseTemp(held);
+        }
     }
     if (s.vfs.handle(@bitCast(@as(i32, handle)))) |h| {
         h.append = flags & o_append != 0;
@@ -1643,6 +1660,8 @@ fn fsync(s: *Sim, fd: i32, data_only: bool) u64 {
         const io = s.io();
         const root = Sim.rootDir().openFile(io, ".", .{}) catch |err| return fail(errnoOf(err));
         defer root.close(io);
+        const held = holdTemp(s, root);
+        defer releaseTemp(held);
         root.sync(io) catch |err| return fail(errnoOf(err));
         return 0;
     }
@@ -1676,6 +1695,8 @@ fn truncate(s: *Sim, path_ptr: u64, len: u64) ?u64 {
     const io = s.io();
     const f = Sim.rootDir().openFile(io, path, .{ .mode = .write_only, .allow_directory = false }) catch |err| return fail(errnoOf(err));
     defer f.close(io);
+    const held = holdTemp(s, f);
+    defer releaseTemp(held);
     if (backingFor(s, @bitCast(@as(u32, @bitCast(@as(i32, f.handle))) | fd_bit))) |m| _ = syncOut(s, m);
     f.setLength(io, len) catch |err| return fail(errnoOf(err));
     resizeNode(s);
@@ -2063,6 +2084,31 @@ threadlocal var ranges: [ofd_max]Range = @splat(.{});
 const Waiter = struct { used: bool = false, node: u16 = 0, proc: u8 = 0, value: u32 = 0, closed: bool = false, number: i32 = 0, number_closed: bool = false };
 pub const waiters_max = 64;
 threadlocal var waiters: [waiters_max]Waiter = @splat(.{});
+
+/// A handle a call opened for itself (`truncate`, `fsync` of the root, an
+/// `O_TRUNC` open before its number is given), held across a file
+/// operation where the calling task may be dropped (`Sim.killProcess`, a
+/// crash of its process): the process's exit closes it (`reapProcess`).
+const Temp = struct { used: bool = false, node: u16 = 0, proc: u8 = 0, file: std.Io.File = undefined };
+threadlocal var temps: [16]Temp = @splat(.{});
+
+/// Holds `file` for the running task's process until `releaseTemp`. Null
+/// in a node's own process, which only a node crash ends, and that takes
+/// the handle with the file system; or with every slot taken (a slot per
+/// task in such a call is far more than one process runs).
+fn holdTemp(s: *Sim, file: std.Io.File) ?*Temp {
+    const proc = s.currentProc();
+    if (proc == 0) return null;
+    for (&temps) |*t| if (!t.used) {
+        t.* = .{ .used = true, .node = s.currentNode(), .proc = proc, .file = file };
+        return t;
+    };
+    return null;
+}
+
+fn releaseTemp(t: ?*Temp) void {
+    if (t) |held| held.* = .{};
+}
 
 /// Frees the POSIX locks process `owner` (`posixOwner`) of the node held
 /// on `inode`; true if there were any.
