@@ -138,6 +138,18 @@ pub const Schedule = Sim.Schedule;
 pub const Ppm = decide.Ppm;
 pub const Generator = fuzz.Generator;
 pub const NodeId = net.NodeId;
+
+/// A process `Env.spawnProcess` started: its node, and its number there
+/// (from 1; the node's own process is 0). Experimental (docs/stability.md).
+pub const ProcessId = struct {
+    node: NodeId,
+    number: u8,
+
+    /// What `getpid` says in it (system-call mode).
+    pub fn pid(p: ProcessId) i32 {
+        return sysemu.pidOf(p.node, p.number);
+    }
+};
 pub const NetOptions = net.Options;
 
 /// `Options.campaign_seed` unless a test sets its own: every check of every
@@ -1080,6 +1092,66 @@ pub const Env = struct {
             }
         };
         try env.sim.spawnDaemon(node, Wrapper.start, std.mem.asBytes(&args), .of(Args));
+    }
+
+    /// Starts `function(args...)` as a new process on `node`, as
+    /// `spawnOn` starts a task, and returns its id. In system-call mode the
+    /// process has its own descriptor numbers (from 3; 0, 1 and 2 are the
+    /// test's, as a new process's are), its own `getpid` (`ProcessId.pid`),
+    /// and owns its POSIX record locks, which conflict with every other
+    /// process's as on Linux; every thread and task it starts is its own.
+    /// It shares the node's file system and page cache, its network
+    /// address, and its heap (`env.allocator`), with the node's other
+    /// processes. Its tasks are daemons, as `spawnOn`'s. A node crash ends
+    /// it with the rest of the node; `killProcess` ends it alone. When its last
+    /// task returns, it exits: what it left open is closed, its locks with
+    /// it. A task it starts with `spawnOn` on another node, or a program
+    /// it runs, belongs to that node's own process. Up to 15 per node in a
+    /// run (`error.TooManyProcesses`); ids are not reused.
+    /// Experimental (docs/stability.md).
+    pub fn spawnProcess(env: *Env, node: NodeId, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !ProcessId {
+        const Args = @TypeOf(args);
+        const Wrapper = struct {
+            fn start(context: *const anyopaque) void {
+                const a: *const Args = @ptrCast(@alignCast(context));
+                const R = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+                switch (@typeInfo(R)) {
+                    .error_union => @call(.auto, function, a.*) catch |err| {
+                        if (@as(anyerror, err) != error.Canceled) Sim.active().daemonFailed(err);
+                    },
+                    else => _ = @call(.auto, function, a.*),
+                }
+            }
+        };
+        const number = try env.sim.spawnProcess(node, Wrapper.start, std.mem.asBytes(&args), .of(Args));
+        return .{ .node = node, .number = number };
+    }
+
+    /// Kills `process` as `SIGKILL` would, from a task of another one
+    /// (the body, say): its tasks and threads stop wherever they are,
+    /// inside a system call too, and never run again. Then its exit runs,
+    /// as a task of its own process: its descriptors are closed one after
+    /// another as its own `close` calls would close them, so its POSIX
+    /// locks go, the locks of open files it held the last descriptor of go
+    /// with them, a priority-inheriting futex a thread of it (one started
+    /// with `clone`) held goes to its first waiter, and its peers see its
+    /// sockets and pipes close. Until the
+    /// exit has run the process is alive (`processAlive`), as a Linux
+    /// process is until its exit is done: give it a scheduling point (a
+    /// sleep) before counting on its locks being gone. What it wrote is in
+    /// the page cache, as it was: nothing is lost, nothing is synced, the
+    /// node does not reboot, and the node's other processes run on. Memory
+    /// it allocated stays allocated (the heap is the node's). A process
+    /// already gone is left alone.
+    /// Experimental (docs/stability.md).
+    pub fn killProcess(env: *Env, process: ProcessId) void {
+        env.sim.killProcess(process.node, process.number);
+    }
+
+    /// Whether `process` is alive: a task or thread of it still running, or
+    /// its exit still to close what it had open.
+    pub fn processAlive(env: *const Env, process: ProcessId) bool {
+        return env.sim.processAlive(process.node, process.number);
     }
 
     /// Registers a program for this run (plan3.md D4): a

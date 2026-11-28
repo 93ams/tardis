@@ -221,6 +221,13 @@ const Start = union(enum) {
 const Task = struct {
     state: State,
     node: NodeId,
+    /// The process of `node` it belongs to (system-call mode): 0, the
+    /// node's own, unless `spawnProcess` started it (or a task of such a
+    /// one). Its own descriptors, pid and POSIX lock owner.
+    proc: u8 = 0,
+    /// Closes what its process left open once the process is dead
+    /// (`startReaper`): the process's exit, not its work.
+    reaper: bool = false,
     /// Spawned by `spawnOn` (or by such a task): exempt from task leak checks.
     daemon: bool,
     /// The harness's own work (chaos's nemesis, and tasks it starts other
@@ -438,6 +445,8 @@ promises: std.ArrayList(Watch) = .empty,
 child_abort: ?*const fn (s: *Sim, err: anyerror) noreturn = null,
 /// The watch that ran out, once: `drive` then ends the run.
 stalled: ?Watch = null,
+/// The number the next process of each node gets (`spawnProcess`).
+procs_next: [net_mod.nodes_limit]u8 = @splat(1),
 /// The `std.Io` calls this run made that the simulator does not model
 /// (the first `refused.len` distinct names) and how many such calls.
 refused: [4][]const u8 = undefined,
@@ -638,6 +647,7 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     s.free_len = 0;
     s.deadlocked = false;
     s.promises = .empty;
+    s.procs_next = @splat(1);
     s.watchReset();
     s.child_abort = null;
     s.control = 0;
@@ -754,6 +764,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.crash_count = 0;
     s.deadlocked = false;
     s.watchReset();
+    s.procs_next = @splat(1);
     s.control = 0;
     s.root_bounds = fiber.currentBounds();
 
@@ -902,6 +913,8 @@ pub fn endRun(s: *Sim) void {
 fn resetTask(s: *Sim, id: TaskId) void {
     const t = &s.tasks[id];
     t.node = 0;
+    t.proc = 0;
+    t.reaper = false;
     t.daemon = false;
     t.harness = false;
     t.block = .none;
@@ -2029,6 +2042,7 @@ fn spawn(s: *Sim, start: Start, context: []const u8, group: ?*Io.Group, result_l
     s.resetTask(id);
     const t = &s.tasks[id];
     t.node = s.tasks[s.current].node;
+    t.proc = s.tasks[s.current].proc;
     t.daemon = s.tasks[s.current].daemon;
     t.harness = s.tasks[s.current].harness;
     const parent = &s.tasks[s.current];
@@ -2071,6 +2085,12 @@ fn finishCurrent(s: *Sim) noreturn {
     const id = s.current;
     const t = &s.tasks[id];
     s.record(.finish, id, 0, 0, "");
+    // The last task of a process of its own: the process exits, and what
+    // it left open is closed, as Linux's exit closes it, here on this task,
+    // which is the process's (it may wait, as a close may).
+    if (t.proc != 0 and !t.reaper and !s.processHasOther(t.node, t.proc, id)) {
+        if (syscalls.supported) sysemu.reapProcess(s);
+    }
     s.runq.remove(id);
     if (t.group) |g| s.secSync(.release, id, @intFromPtr(g)) else if (t.start != .daemon) s.secSync(.release, id, seam.futureKey(id));
     if (t.group) |g| {
@@ -2317,6 +2337,9 @@ pub fn spawnDaemon(s: *Sim, node: NodeId, start: *const fn (context: *const anyo
     if (!fitsBuffer(context.len, context_alignment)) return error.ConcurrencyUnavailable;
     const id = s.spawn(.{ .daemon = start }, context, null, 0) orelse return error.ConcurrencyUnavailable;
     s.tasks[id].node = node;
+    // On another node it is that node's own process's, not one of the
+    // same number there.
+    if (node != s.tasks[s.current].node) s.tasks[id].proc = 0;
     s.tasks[id].daemon = true;
     // Work of the node, even when the nemesis restarts it.
     s.tasks[id].harness = false;
@@ -2529,6 +2552,127 @@ pub fn activeOrNull() ?*Sim {
 
 pub fn currentNode(s: *const Sim) NodeId {
     return s.tasks[s.current].node;
+}
+
+/// The process of its node the running task belongs to (`Task.proc`).
+pub fn currentProc(s: *const Sim) u8 {
+    return s.tasks[s.current].proc;
+}
+
+/// Processes a node may have in one run, its own (0) among them.
+pub const procs_per_node = 16;
+
+/// Starts `start(context)` as the first task of a new process on `node`
+/// (system-call mode: its own descriptors, pid and POSIX lock owner; the
+/// node's file system, page cache and network shared). A daemon, as
+/// `spawnDaemon`'s, and so is every task and thread it starts. The
+/// process's number on its node, from 1; numbers are not reused in a run.
+pub fn spawnProcess(s: *Sim, node: NodeId, start: *const fn (context: *const anyopaque) void, context: []const u8, context_alignment: std.mem.Alignment) error{ ConcurrencyUnavailable, NoSuchNode, TooManyProcesses }!u8 {
+    if (node >= s.nodes.len) return error.NoSuchNode;
+    const proc = s.procs_next[node];
+    if (proc >= procs_per_node) return error.TooManyProcesses;
+    if (!fitsBuffer(context.len, context_alignment)) return error.ConcurrencyUnavailable;
+    const id = s.spawn(.{ .daemon = start }, context, null, 0) orelse return error.ConcurrencyUnavailable;
+    s.procs_next[node] = proc + 1;
+    s.tasks[id].node = node;
+    s.tasks[id].proc = proc;
+    s.tasks[id].daemon = true;
+    s.tasks[id].harness = false;
+    s.daemons_spawned += 1;
+    sysemu.processStarted();
+    s.record(.node_spawn, node, id, proc, "process");
+    return proc;
+}
+
+/// Whether process `proc` of `node` is alive: a task of it has not
+/// finished, or its exit (`startReaper`) has yet to close what it had open.
+pub fn processAlive(s: *const Sim, node: NodeId, proc: u8) bool {
+    for (s.tasks) |*t| {
+        if (t.state == .free or t.state == .finished) continue;
+        if (t.node == node and t.proc == proc) return true;
+    }
+    return false;
+}
+
+/// Whether process `proc` of `node` has a task besides `except` that has
+/// not finished (its exit's included).
+fn processHasOther(s: *const Sim, node: NodeId, proc: u8, except: TaskId) bool {
+    for (s.tasks, 0..) |*t, i| {
+        if (i == except or t.state == .free or t.state == .finished) continue;
+        if (t.node == node and t.proc == proc) return true;
+    }
+    return false;
+}
+
+/// The process's exit: a task of it, on its node, that closes what it had
+/// open (`sysemu.reapProcess`) and ends. It runs as the process's own, so
+/// whatever it does goes to the process's node and table, and it may wait
+/// as any close may. Without room for a task, nothing is closed (named as
+/// `tasks_max`).
+fn startReaper(s: *Sim, node: NodeId, proc: u8) void {
+    const id = s.spawn(.{ .daemon = reapStart }, &.{}, null, 0) orelse return;
+    const r = &s.tasks[id];
+    r.node = node;
+    r.proc = proc;
+    r.reaper = true;
+    r.daemon = true;
+    r.harness = true;
+}
+
+fn reapStart(_: *const anyopaque) void {
+    if (syscalls.supported) sysemu.reapProcess(active());
+}
+
+/// Kills process `proc` (from 1) of `node`, as `SIGKILL` would: its tasks
+/// and threads are dropped where they are, and its exit closes its
+/// descriptors (`startReaper`), so its locks go and its peers see its
+/// sockets close; until that has run the process is still alive
+/// (`processAlive`), as a Linux process is until its exit is done. The
+/// node's file system and page cache, and its other processes, are
+/// untouched. Called from a task of another process.
+pub fn killProcess(s: *Sim, node: NodeId, proc: u8) void {
+    assert(node < s.nodes.len);
+    if (proc == 0) @panic("tardis: killProcess of a node's own process (0): crash the node instead");
+    const t = &s.tasks[s.current];
+    if (t.node == node and t.proc == proc) @panic("tardis: killProcess called from a task of the process being killed");
+    const dropped = s.dropTasksOf(node, proc);
+    // One exit: a process killed again while its exit runs, or already
+    // gone, has nothing more to close.
+    if (dropped and !s.processHasOther(node, proc, 0)) s.startReaper(node, proc);
+    s.record(.note, node, proc, @intFromBool(dropped), "process killed");
+}
+
+/// `dropTasks` for the tasks of one process, with its threads, but its
+/// exit (`startReaper`). True if it dropped any that had not finished.
+fn dropTasksOf(s: *Sim, node: NodeId, proc: u8) bool {
+    // The waits its tasks are in end first: a lock a dropped thread held
+    // must not be handed to a waiter of its own process.
+    sysemu.dropProcessWaits(node, proc);
+    var any = false;
+    for (s.tasks, 0..) |*t, i| {
+        if (i == 0 or i == s.current or i == s.control) continue;
+        if (t.state == .free or t.state == .finished or t.reaper) continue;
+        if (t.node != node or t.proc != proc) continue;
+        const g = t.group orelse continue;
+        t.group = null;
+        g.state -|= 1;
+        if (g.state == 0) {
+            g.token.store(null, .release);
+            s.wakeGroupWaiters(g);
+        }
+    }
+    for (s.tasks, 0..) |*t, i| {
+        if (i == 0 or i == s.current or i == s.control) continue;
+        if (t.state == .free or t.reaper) continue;
+        if (t.node != node or t.proc != proc) continue;
+        if (t.state != .finished) any = true;
+        s.noteDropped(t);
+        systhread.dropTask(s, @intCast(i));
+        t.state = .free;
+        s.runq.remove(@intCast(i));
+    }
+    s.rebuildFreeList();
+    return any;
 }
 
 /// Registers `name` in virtual DNS as node `node`'s address.
@@ -4994,6 +5138,9 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
         return error.SystemResources;
     };
     p.task = id;
+    // A program is a process of the node's own, not of its parent's: it
+    // outlives a parent `killProcess` kills, as on Linux.
+    s.tasks[id].proc = 0;
     s.record(.spawn, id, 4, slot, "process");
     const v = procIdValue(slot, p.generation);
     const child: std.process.Child = .{

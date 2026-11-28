@@ -37,12 +37,19 @@
 //! change nothing).
 //!
 //! POSIX record locks (`F_SETLK`, `F_SETLKW`, `F_GETLK`, revision 164)
-//! are recorded, held by the node's process: they never conflict with
-//! one another (one process's never do), they do with
-//! open-file-description locks, both ways, as on Linux, and `F_GETLK`
-//! reports such a lock (`l_pid` -1). The process's locks on a file go when
-//! it closes any descriptor of that file, as POSIX has it, or with its
-//! node's crash.
+//! are recorded, held by the process that took them (the node's own, or
+//! one `Sim.spawnProcess` started, revision 170): one process's never
+//! conflict with one another, another process's do, and so do
+//! open-file-description locks, both ways, as on Linux. `F_GETLK` reports
+//! the holder: its pid for a POSIX lock, -1 for an open file's. A
+//! process's locks on a file go when it closes any descriptor of that
+//! file, as POSIX has it, when it is killed (`Sim.killProcess`), or with
+//! its node's crash.
+//!
+//! Processes (revision 170): each has its own table of numbers, its own
+//! `getpid` (the test's own in a node's own process, `pidOf`), and its own
+//! POSIX lock owner; the node's files, page cache, network and heap are
+//! shared. `SO_PEERCRED` still reports the test's pid.
 //!
 //! Open flags (revision 163): `O_NOFOLLOW` refuses a symbolic link as the
 //! last component (`ELOOP`; with `O_CREAT|O_EXCL`, `EEXIST` comes first);
@@ -305,7 +312,7 @@ pub fn dropNode(node: ?u16) void {
         b.* = null;
     };
     dropBackings(node);
-    for (&tables, 0..) |t, n| if (t) |table| if (node == null or node.? == n) table.crashed();
+    for (&tables, 0..) |t, n| if (t) |table| if (node == null or node.? == n / Sim.procs_per_node) table.crashed();
 }
 
 /// `dup` of a file or a directory.
@@ -422,12 +429,13 @@ fn maxFds(s: *Sim) usize {
     return @min(numbers_max, @max(128, std.math.ceilPowerOfTwoAssert(usize, @as(usize, t.high) + 1)));
 }
 
-/// One per node, made when the node's program is first given a number,
-/// and kept from run to run.
-threadlocal var tables: [@import("../model/net.zig").nodes_limit]?*Table = @splat(null);
+/// One per process of each node (`Sim.spawnProcess`; the node's own is
+/// process 0), made when the process is first given a number, and kept
+/// from run to run.
+threadlocal var tables: [@import("../model/net.zig").nodes_limit * Sim.procs_per_node]?*Table = @splat(null);
 
 fn tableOf(s: *Sim, make: bool) ?*Table {
-    const slot = &tables[s.currentNode()];
+    const slot = &tables[@as(usize, s.currentNode()) * Sim.procs_per_node + s.currentProc()];
     if (slot.* == null and make) {
         const t = std.heap.page_allocator.create(Table) catch return null;
         t.* = .{};
@@ -835,6 +843,57 @@ pub fn resetRun() void {
     boot_ids = @splat(null);
     dropBackings(null);
     for (&tables) |t| if (t) |table| table.newRun();
+    syscalls.setProcessCalls(false);
+}
+
+/// A process was started (`Sim.spawnProcess`): from now on in the run,
+/// `getpid` is the emulator's to answer.
+pub fn processStarted() void {
+    syscalls.setProcessCalls(true);
+}
+
+/// The tasks of process `proc` of `node` are being dropped (`Sim.killProcess`):
+/// the lock waits they were in end, before any lock a thread of it held
+/// is handed over (`piThreadExit`), which must not pick one of them.
+pub fn dropProcessWaits(node: u16, proc: u8) void {
+    for (&waiters) |*w| if (w.used and w.node == node and w.proc == proc) {
+        w.* = .{};
+    };
+    for (&pi_waiters) |*w| if (w.used and w.node == node and w.proc == proc) {
+        w.* = .{};
+    };
+}
+
+/// `getpid`: a process's own (`pidOf`); in a node's own process the
+/// test's, made for real.
+fn getpid(s: *Sim) ?u64 {
+    if (s.currentProc() == 0) return null;
+    return @intCast(pidOf(s.currentNode(), s.currentProc()));
+}
+
+/// The running task is the exit of its process (`Sim.startReaper`): the
+/// process was killed or its last task returned. What it had open is
+/// closed as its `close` calls would have closed it, one number after
+/// another, so its POSIX locks go, its last descriptor of a file takes
+/// that file's other locks, and its sockets and pipes close for their
+/// peers.
+pub fn reapProcess(s: *Sim) void {
+    const node = s.currentNode();
+    const proc = s.currentProc();
+    if (tableOf(s, false)) |table| {
+        for (0..numbers_max) |n| {
+            const e = table.entries[n];
+            if (e.gen != table.gen or e.closed) continue;
+            _ = closeNumber(s, @intCast(n), lookup(s, @intCast(n)));
+        }
+        table.crashed();
+    }
+    // A lock no number of it still names (taken through a descriptor it
+    // passed away, say) is the process's all the same.
+    for (&ranges) |*r| if (r.live() and r.node == node and r.value == posixOwner(proc) and !r.flock) {
+        r.* = .{};
+    };
+    s.wakeNetwork();
 }
 
 /// Entry point for `syscalls.zig`: the value for `rax`, or null for a
@@ -864,6 +923,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         if (number != 41) sysfd.touched(fd);
         return sysnet.emulate(s, number, a);
     }
+    if (number == 39) return getpid(s);
     // Threads, and what a thread asks of the kernel (`systhread.zig`).
     switch (number) {
         56, 435, 334, 273, 24, 14, 60, 186, 218, 131, 11, 200, 234 => return systhread.emulate(s, number, a),
@@ -1397,8 +1457,8 @@ fn closeFile(s: *Sim, raw: i32, by_process: bool) u64 {
     // descriptor of it, as POSIX has it; a POSIX lock that waits through
     // this number will find it closed.
     if (by_process) {
-        if (dropPosixLocks(node, closing.inode)) s.wakeNetwork();
-        for (&waiters) |*w| if (w.used and w.node == node and w.number == raw) {
+        if (dropPosixLocks(node, posixOwner(s.currentProc()), closing.inode)) s.wakeNetwork();
+        for (&waiters) |*w| if (w.used and w.node == node and w.proc == s.currentProc() and w.number == raw) {
             w.number_closed = true;
         };
     }
@@ -2000,16 +2060,16 @@ threadlocal var ranges: [ofd_max]Range = @splat(.{});
 /// close is noted here, where the waiter finds it.
 /// The number it waits through, too: a POSIX lock's wait ends with
 /// `EBADF` when that number is closed, whatever keeps the file open.
-const Waiter = struct { used: bool = false, node: u16 = 0, value: u32 = 0, closed: bool = false, number: i32 = 0, number_closed: bool = false };
+const Waiter = struct { used: bool = false, node: u16 = 0, proc: u8 = 0, value: u32 = 0, closed: bool = false, number: i32 = 0, number_closed: bool = false };
 pub const waiters_max = 64;
 threadlocal var waiters: [waiters_max]Waiter = @splat(.{});
 
-/// Frees the POSIX locks the node's process held on `inode`; true if
-/// there were any.
-fn dropPosixLocks(node: u16, inode: vfs_mod.InodeId) bool {
+/// Frees the POSIX locks process `owner` (`posixOwner`) of the node held
+/// on `inode`; true if there were any.
+fn dropPosixLocks(node: u16, owner: u32, inode: vfs_mod.InodeId) bool {
     var any = false;
     for (&ranges) |*r| {
-        if (r.live() and r.node == node and r.value == posix_owner and r.inode == inode and !r.flock) {
+        if (r.live() and r.node == node and r.value == owner and r.inode == inode and !r.flock) {
             r.* = .{};
             any = true;
         }
@@ -2041,9 +2101,30 @@ fn conflict(node: u16, value: u32, inode: vfs_mod.InodeId, start: u64, end: u64,
     return null;
 }
 
-/// The owner of the node's process's POSIX record locks in `ranges`: no
-/// handle's value is 0.
-const posix_owner: u32 = 0;
+/// The owner of a process's POSIX record locks in `ranges`: 0 for the
+/// node's own process, and from `posix_owner_base` for the others
+/// (`Sim.spawnProcess`). No handle's value is 0, or reaches `fd_bit`.
+fn posixOwner(proc: u8) u32 {
+    return if (proc == 0) 0 else posix_owner_base + proc;
+}
+const posix_owner_base: u32 = 0x7F00_0000;
+
+/// The process whose POSIX lock `value` is, if it is one.
+fn posixProc(value: u32) ?u8 {
+    if (value == 0) return 0;
+    if (value > posix_owner_base and value - posix_owner_base < Sim.procs_per_node) return @intCast(value - posix_owner_base);
+    return null;
+}
+
+/// The pid of process `proc` of `node`: the test process's own for a
+/// node's own process (as `getpid` there says), and from `pid_base` for
+/// the others.
+pub fn pidOf(node: u16, proc: u8) i32 {
+    if (!syscalls.supported) return pid_base + @as(i32, node) * Sim.procs_per_node + proc;
+    if (proc == 0) return @intCast(@as(u32, @truncate(syscalls.raw6(39, 0, 0, 0, 0, 0, 0))));
+    return pid_base + @as(i32, node) * Sim.procs_per_node + proc;
+}
+pub const pid_base: i32 = 0x2000_0000;
 
 /// `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW`, and with `posix` the
 /// process's `F_GETLK`, `F_SETLK`, `F_SETLKW` (by the OFD numbers).
@@ -2056,7 +2137,7 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
     if (cmd == 36 and fl.type == f_unlck) return fail(.INVAL);
     const h = handleOf(s, fd) orelse return fail(.BADF);
     const node = s.currentNode();
-    const value = if (posix) posix_owner else valueOf(fd);
+    const value = if (posix) posixOwner(s.currentProc()) else valueOf(fd);
     const inode = h.inode;
     // The range, from where `l_whence` says.
     const base: i64 = switch (fl.whence) {
@@ -2092,7 +2173,7 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
         fl.len = if (r.end == to_end) 0 else @intCast(r.end - r.start);
         // An open file's lock has no process (-1); a POSIX one is the
         // process's.
-        fl.pid = if (r.value == posix_owner) @intCast(@as(u32, @truncate(syscalls.raw6(39, 0, 0, 0, 0, 0, 0)))) else -1;
+        fl.pid = if (posixProc(r.value)) |p| pidOf(r.node, p) else -1;
         return 0;
     }
     const exclusive = fl.type == f_wrlck;
@@ -2106,7 +2187,7 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
             s.limitHit(.sys_lock_waiters, node);
             return fail(.NOLCK);
         };
-        w.* = .{ .used = true, .node = node, .value = valueOf(fd), .number = raw_number };
+        w.* = .{ .used = true, .node = node, .proc = s.currentProc(), .value = valueOf(fd), .number = raw_number };
         defer w.* = .{};
         while (conflict(node, value, inode, lo, end, exclusive, false) != null) {
             s.waitNetwork(null) catch return fail(.INTR);
@@ -2119,7 +2200,7 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
         // it would be granted, then finds the number gone, gives up the
         // process's locks on the file and says `EBADF` (`fcntl_setlk`).
         if (posix and w.number_closed) {
-            _ = dropPosixLocks(node, inode);
+            _ = dropPosixLocks(node, value, inode);
             s.wakeNetwork();
             return fail(.BADF);
         }
@@ -2237,7 +2318,7 @@ fn flock(s: *Sim, fd: i32, operation: u64) u64 {
         if (op & lock_nb != 0) return fail(.AGAIN);
         const w = waiter orelse for (&waiters) |*w| {
             if (w.used) continue;
-            w.* = .{ .used = true, .node = node, .value = value };
+            w.* = .{ .used = true, .node = node, .proc = s.currentProc(), .value = value };
             waiter = w;
             break w;
         } else {
@@ -2828,7 +2909,7 @@ const futex_tid_mask: u32 = 0x3fff_ffff;
 /// A task waiting in `FUTEX_LOCK_PI`: on which word, as which thread, in
 /// which order (Linux hands the lock to the waiter of highest priority,
 /// and among equals to the first; here all are equal).
-const PiWaiter = struct { used: bool = false, node: u16 = 0, word: usize = 0, tid: i32 = 0, order: u64 = 0 };
+const PiWaiter = struct { used: bool = false, node: u16 = 0, proc: u8 = 0, word: usize = 0, tid: i32 = 0, order: u64 = 0 };
 /// As many as the other locks' waiters (`waiters_max`), and named as
 /// they are when full (`Sim.Limit.sys_lock_waiters`).
 pub const pi_waiters_max = waiters_max;
@@ -2914,7 +2995,7 @@ fn lockPi(s: *Sim, word: *u32, try_only: bool, clock: Io.Clock, deadline: ?i128)
             me = for (&pi_waiters) |*slot| {
                 if (slot.used) continue;
                 pi_order += 1;
-                slot.* = .{ .used = true, .node = s.currentNode(), .word = @intFromPtr(word), .tid = tid, .order = pi_order };
+                slot.* = .{ .used = true, .node = s.currentNode(), .proc = s.currentProc(), .word = @intFromPtr(word), .tid = tid, .order = pi_order };
                 break slot;
             } else {
                 s.limitHit(.sys_lock_waiters, s.currentNode());
@@ -2978,11 +3059,14 @@ pub fn piThreadExit(s: *Sim, tid: i32) void {
             if (!w.used) continue;
             const word: *u32 = @ptrFromInt(w.word);
             if (@atomicLoad(u32, word, .seq_cst) & futex_tid_mask != @as(u32, @bitCast(tid))) continue;
-            var first = w;
+            // Never back to the thread that is exiting: a wait of its own is
+            // over.
+            var first: ?*PiWaiter = null;
             for (&pi_waiters) |*x| {
-                if (x.used and x.word == w.word and x.order < first.order) first = x;
+                if (!x.used or x.word != w.word or x.tid == tid) continue;
+                if (first == null or x.order < first.?.order) first = x;
             }
-            handOver(s, word, first);
+            handOver(s, word, first orelse continue);
             handed = true;
         }
     }

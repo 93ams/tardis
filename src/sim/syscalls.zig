@@ -96,6 +96,9 @@ threadlocal var frame_regs: ?[*]u64 = null;
 /// Threads made by `clone` exist (`systhread.zig`): some of the harness's
 /// own calls are then offered to the emulator first.
 threadlocal var thread_calls = false;
+/// A run has started a process of its own (`Sim.spawnProcess`): `getpid`
+/// goes to the emulator first.
+threadlocal var process_calls = false;
 /// This thread's `fs` base. 0 until `arm`, and where the processor has no
 /// FSGSBASE.
 threadlocal var fs_home: usize = 0;
@@ -206,6 +209,7 @@ fn emulatorFirst(number: u64) bool {
         // leaves it alone otherwise, and it is the test's own output.
         1, 20, 5, 16, 262 => true,
         60, 186, 131, 11, 200, 234 => thread_calls,
+        39 => process_calls,
         else => false,
     };
 }
@@ -423,6 +427,10 @@ pub fn frame() ?[*]u64 {
 
 pub fn setThreadCalls(on: bool) void {
     thread_calls = on;
+}
+
+pub fn setProcessCalls(on: bool) void {
+    process_calls = on;
 }
 
 /// Whether threads can be emulated on this machine (FSGSBASE).

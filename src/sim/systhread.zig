@@ -136,6 +136,28 @@ fn fail(e: E) u64 {
     return @bitCast(-@as(i64, @backingInt(e)));
 }
 
+/// The task `task` is dropped (its process was killed): if it is a
+/// thread, the thread is gone with it, and a priority-inheriting futex it
+/// held goes to its first waiter, as Linux's exit hands it over. Its stack
+/// stays mapped, as in a crash; whoever could join it was in its process
+/// too.
+pub fn dropTask(s: *Sim, task: Sim.TaskId) void {
+    if (task < masks.len) masks[task] = 0;
+    const t = threadOf(task) orelse return;
+    sysemu.piThreadExit(s, tidOf(t));
+    syscalls.unregisterThreadBase(t.entry.fs);
+    t.used = false;
+    live -= 1;
+    var i: usize = 0;
+    while (i < unmaps_len) {
+        if (unmaps[i].task == task) {
+            unmaps_len -= 1;
+            unmaps[i] = unmaps[unmaps_len];
+        } else i += 1;
+    }
+    if (live == 0) syscalls.setThreadCalls(false);
+}
+
 fn threadOf(task: Sim.TaskId) ?*Thread {
     if (live == 0) return null;
     for (&threads) |*t| {

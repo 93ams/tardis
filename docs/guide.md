@@ -1022,6 +1022,29 @@ table of what is simulated and the list of limits.
 worked example, and [c-libraries.md](c-libraries.md) is the guide to
 testing a C library this way.
 
+A node is one process unless the test starts more. `env.spawnProcess(node,
+function, args)` starts a process of its own on `node`: its own
+descriptor numbers, its own `getpid`, and POSIX record locks that
+conflict with every other process's, sharing the node's files and page
+cache. `env.killProcess(p)` kills it alone, as `SIGKILL` would: its
+threads stop wherever they are, its descriptors close and its locks go,
+and what it wrote stays in the page cache while the node's other
+processes run on. The process is alive until its exit, which closes
+what it had open, has run; one whose last task returns exits the same
+way. That is how to test a process recovering what a dead
+peer left, a SQLite hot journal or WAL say, without a crash taking
+every process at once. From
+[`src/tests/sysmode_test.zig`](../src/tests/sysmode_test.zig):
+
+```zig
+    const a = try env.spawnProcess(0, processHolds, .{});
+    sleepsMs(5);
+    // ...
+    env.killProcess(a);
+    sleepsMs(5);
+    try testing.expect(!env.processAlive(a));
+```
+
 In the default mode, `TARDIS_TRAP_SYSCALLS=1` (or `Options.trap_syscalls`)
 on the same platform fails a run that makes a real system call, and names
 the call. It is a cheap way to learn that some code escapes the

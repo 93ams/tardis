@@ -143,7 +143,9 @@ Free to change in any release, and marked "Experimental
 
 - system-call mode (`Options.mode = .syscalls`) and what it emulates,
   with `Options.processors`, `syscall_root_fd`, `syscallThreadsAvailable`
-  and `droppedInCallSeed`;
+  and `droppedInCallSeed`, and several processes per node
+  (`Env.spawnProcess`, `Env.killProcess`, `Env.processAlive`,
+  `ProcessId`);
 - the stray-system-call trap (`Options.trap_syscalls`);
 - the virtual time-stamp counter (`Options.virtual_tsc`);
 - hostile peers (`tardis.peer`);

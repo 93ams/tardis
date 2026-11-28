@@ -7088,6 +7088,230 @@ test "system-call mode: POSIX record locks are the process's, and meet open-file
     try tardis.check(gpa, posixLockEdges, .{ .iterations = 10, .mode = .syscalls });
 }
 
+// --- several processes on one node, and the death of one (revision 170) ------------------
+
+var proc_a_fd: usize = 0;
+var proc_a_pid: i32 = 0;
+var proc_b_result: isize = 1;
+
+/// Process A: its own numbers and pid, a POSIX lock, a write it never
+/// syncs, a pipe (whose close is a scheduling point), then a wait for
+/// ever (until it is killed).
+fn processHolds() void {
+    proc_a_fd = open("db", o_creat | o_rdwr) catch return;
+    proc_a_pid = @intCast(sys(.getpid, 0, 0, 0, 0));
+    _ = lockRange(proc_a_fd, f_setlk, f_wrlck, 0, 10);
+    writeAll(proc_a_fd, "hot journal") catch return;
+    var fds: [2]i32 = undefined;
+    _ = sys(.pipe2, @intFromPtr(&fds), 0, 0, 0);
+    while (true) sleepsMs(500);
+}
+
+/// Process B: waits for the lock A holds.
+fn processWaits() void {
+    const fd = open("db", o_rdwr) catch return;
+    proc_b_result = lockRange(fd, f_setlkw, f_wrlck, 0, 10);
+    close(fd);
+}
+
+fn processesOnOneNode(env: *Env) !void {
+    // The body's own number 3, which A's numbers do not see.
+    const mine = try open("mine", o_creat | o_rdwr);
+    try testing.expectEqual(@as(usize, 3), mine);
+    proc_a_fd = 0;
+    proc_a_pid = 0;
+    proc_b_result = 1;
+    const a = try env.spawnProcess(0, processHolds, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(usize, 3), proc_a_fd);
+    try testing.expectEqual(a.pid(), proc_a_pid);
+    try testing.expect(proc_a_pid != @as(i32, @intCast(sys(.getpid, 0, 0, 0, 0))));
+    // A's POSIX lock is another process's for the body: refused, and
+    // `F_GETLK` names A.
+    const db = try open("db", o_rdwr);
+    try testing.expectEqual(errOf(.AGAIN), lockRange(db, f_setlk, f_wrlck, 5, 1));
+    const seen = try getLock(db, f_getlk, f_wrlck, 5, 1);
+    try testing.expectEqual(@as(i16, f_wrlck), seen.type);
+    try testing.expectEqual(a.pid(), seen.pid);
+    // B waits for it, in virtual time.
+    const b = try env.spawnProcess(0, processWaits, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(isize, 1), proc_b_result);
+    try testing.expect(env.processAlive(a));
+    // A dies: once its exit has run its descriptors are closed, its lock
+    // is gone, and B has it; what A wrote is in the page cache; the node
+    // did not reboot.
+    env.killProcess(a);
+    sleepsMs(5);
+    try testing.expect(!env.processAlive(a));
+    try testing.expectEqual(@as(isize, 0), proc_b_result);
+    try testing.expect(!env.processAlive(b));
+    var content: [32]u8 = undefined;
+    const got = try ok(sys(.pread64, db, @intFromPtr(&content), content.len, 0));
+    try testing.expectEqualStrings("hot journal", content[0..got]);
+    try testing.expectEqual(@as(usize, 0), env.crashCount());
+    // The body's own number is as it was.
+    try writeAll(mine, "still mine");
+    close(db);
+    close(mine);
+}
+
+var proc_first_fd: usize = 0;
+
+/// Waits for ever (until it is killed or its node crashes).
+fn processSleeps() void {
+    while (true) sleepsMs(500);
+}
+
+var proc_try_result: isize = 1;
+
+/// Takes a POSIX write lock on "shared" and returns without closing or
+/// unlocking: its exit must give them up.
+fn processLocksAndReturns() void {
+    const fd = open("shared", o_creat | o_rdwr) catch return;
+    _ = lockRange(fd, f_setlk, f_wrlck, 0, 1);
+}
+
+/// Holds a POSIX write lock on "shared", then waits for ever.
+fn processLocksAndSleeps() void {
+    const fd = open("shared", o_creat | o_rdwr) catch return;
+    _ = lockRange(fd, f_setlk, f_wrlck, 0, 1);
+    while (true) sleepsMs(500);
+}
+
+/// Tries the lock on "shared" once.
+fn processTriesLock() void {
+    const fd = open("shared", o_creat | o_rdwr) catch return;
+    proc_try_result = lockRange(fd, f_setlk, f_wrlck, 0, 1);
+    close(fd);
+}
+
+/// Connects to the body's listener on port 7100, and waits for ever.
+fn processConnects() void {
+    const c = ok(sys(.socket, 2, 1, 0, 0)) catch return;
+    const to = sockaddr(.{ 127, 0, 0, 1 }, 7100);
+    if (sys(.connect, c, @intFromPtr(&to), @sizeOf(SockaddrIn), 0) == 0) proc_connected = true;
+    while (true) sleepsMs(500);
+}
+
+var proc_connected = false;
+
+/// Found by review (no test said so): a killed process's peer sees its
+/// connection close.
+fn processPeerSeesClose(env: *Env) !void {
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(listener);
+    const bound = sockaddr(.{ 0, 0, 0, 0 }, 7100);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&bound), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 8, 0, 0));
+    proc_connected = false;
+    const p = try env.spawnProcess(0, processConnects, .{});
+    const conn = try ok(sys(.accept, listener, 0, 0, 0));
+    defer close(conn);
+    // Killed once its connect has returned (a socket killed half way
+    // through its handshake is another matter).
+    while (!proc_connected) sleepsMs(1);
+    env.killProcess(p);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), sys(.read, conn, @intFromPtr(&buf), buf.len, 0));
+    try testing.expect(!env.processAlive(p));
+}
+
+test "system-call mode: the peer of a killed process sees its connection close" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, processPeerSeesClose, .{ .iterations = 10, .mode = .syscalls });
+}
+
+/// Found by review: a process killed from another node had the killer's
+/// node's files closed in its place; and a process that returned kept
+/// what it had open.
+fn processesExitAndKillAcross(env: *Env) !void {
+    // The body's own file on node 0, in the slot node 1's first file
+    // takes there.
+    const mine = try open("mine", o_creat | o_rdwr);
+    defer close(mine);
+    // On node 1: a process that returns holding a lock, then one that
+    // tries it.
+    _ = try env.spawnProcess(1, processLocksAndReturns, .{});
+    sleepsMs(5);
+    proc_try_result = 1;
+    _ = try env.spawnProcess(1, processTriesLock, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(isize, 0), proc_try_result);
+    // A process on node 1 holding the lock, killed from node 0.
+    const holder = try env.spawnProcess(1, processLocksAndSleeps, .{});
+    sleepsMs(5);
+    proc_try_result = 1;
+    _ = try env.spawnProcess(1, processTriesLock, .{});
+    sleepsMs(5);
+    try testing.expectEqual(errOf(.AGAIN), proc_try_result);
+    env.killProcess(holder);
+    sleepsMs(5);
+    try testing.expect(!env.processAlive(holder));
+    proc_try_result = 1;
+    _ = try env.spawnProcess(1, processTriesLock, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(isize, 0), proc_try_result);
+    // The body's own file on node 0 is open still.
+    try writeAll(mine, "still open");
+}
+
+test "system-call mode: a process that returns gives up what it held, and one killed from another node is closed on its own" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, processesExitAndKillAcross, .{ .iterations = 5, .mode = .syscalls, .nodes = 2 });
+}
+
+/// A new process: the first number it is given.
+fn processFirstNumber() void {
+    proc_first_fd = open("fresh", o_creat | o_rdwr) catch 0;
+    if (proc_first_fd != 0) close(proc_first_fd);
+}
+
+fn processesEnd(env: *Env) !void {
+    // Killing a process that holds a file leaves the body's own numbers
+    // (a pipe here) as they were.
+    var fds: [2]i32 = undefined;
+    _ = try ok(sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    const holder = try env.spawnProcess(0, processHolds, .{});
+    sleepsMs(5);
+    env.killProcess(holder);
+    env.killProcess(holder); // a process already gone is left alone
+    // The body's pipe works as before.
+    try writeAll(@intCast(fds[1]), "x");
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), sys(.read, @intCast(fds[0]), @intFromPtr(&byte), 1, 0));
+    close(@intCast(fds[0]));
+    close(@intCast(fds[1]));
+    // A new process gets 3 first, whatever the killed one had.
+    proc_first_fd = 0;
+    const fresh = try env.spawnProcess(0, processFirstNumber, .{});
+    sleepsMs(5);
+    try testing.expectEqual(@as(usize, 3), proc_first_fd);
+    try testing.expect(!env.processAlive(fresh));
+    try testing.expectEqual(@as(u8, 2), fresh.number);
+    // A crash of the node ends every process on it.
+    const waiter = try env.spawnProcess(1, processSleeps, .{});
+    sleepsMs(5);
+    try testing.expect(env.processAlive(waiter));
+    env.crashNode(1, .process_crash);
+    try testing.expect(!env.processAlive(waiter));
+    // Fifteen processes a node in a run, then no more.
+    var n: usize = 0;
+    while (n < 15 - 1) : (n += 1) _ = try env.spawnProcess(1, processFirstNumber, .{});
+    try testing.expectError(error.TooManyProcesses, env.spawnProcess(1, processFirstNumber, .{}));
+    sleepsMs(5);
+}
+
+test "system-call mode: a killed process is gone for good, its numbers with it; a node crash ends every process on it" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, processesEnd, .{ .iterations = 5, .mode = .syscalls, .nodes = 2 });
+}
+
+test "system-call mode: processes on one node have their own numbers, pids and POSIX locks, and one can be killed alone" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, processesOnOneNode, .{ .iterations = 10, .mode = .syscalls });
+}
+
 // --- system-call mode on several workers and under guided exploration (revision 165) -----
 
 /// A bug that needs a crash between a write and its sync, and a size the
