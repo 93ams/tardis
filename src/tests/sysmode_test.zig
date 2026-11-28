@@ -6593,3 +6593,132 @@ test "system-call mode: priority-inheritance futexes, as Linux's FUTEX_LOCK_PI a
     // With spurious wakeups, as every futex wait may have them.
     try tardis.check(gpa, locksPi, .{ .iterations = 20, .mode = .syscalls });
 }
+
+// --- /proc files answered from the simulation (revision 160) ------------------------------
+
+fn readProc(path: [*:0]const u8, buf: []u8) ![]u8 {
+    const fd = try open(path, o_rdonly);
+    defer close(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = try ok(sys(.read, fd, @intFromPtr(buf.ptr) + n, buf.len - n, 0));
+        if (got == 0) break;
+        n += got;
+    }
+    return buf[0..n];
+}
+
+fn readsProc(env: *Env) !void {
+    var buf: [4096]u8 = undefined;
+    // Memory as `sysinfo` says it: 8 GiB, all free, no swap.
+    const mem = try readProc("/proc/meminfo", &buf);
+    try testing.expect(std.mem.startsWith(u8, mem, "MemTotal:        8388608 kB\nMemFree:         8388608 kB\n"));
+    try testing.expect(std.mem.indexOf(u8, mem, "\nSwapTotal:             0 kB\n") != null);
+    try testing.expect(std.mem.indexOf(u8, mem, "\nHugepagesize:       2048 kB\n") != null);
+    // Uptime from the node's boot clock, moving with a sleep.
+    var up_text: [64]u8 = undefined;
+    const up_before = try std.fmt.parseFloat(f64, std.mem.sliceTo(try readProc("/proc/uptime", &up_text), ' '));
+    sleepsMs(900);
+    const up_after = try std.fmt.parseFloat(f64, std.mem.sliceTo(try readProc("/proc/uptime", &up_text), ' '));
+    try testing.expect(up_after - up_before >= 0.89 and up_after - up_before < 0.95);
+    // The processors the check says.
+    const cpu = try readProc("/proc/cpuinfo", &buf);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, cpu, "processor\t:"));
+    // `uname`'s name and release.
+    try testing.expectEqualStrings("6.1.0\n", try readProc("/proc/sys/kernel/osrelease", &buf));
+    try testing.expectEqualStrings("Linux\n", try readProc("/proc/sys/kernel/ostype", &buf));
+    try testing.expectEqualStrings("tardis\n", try readProc("/proc/sys/kernel/hostname", &buf));
+    try testing.expect(std.mem.startsWith(u8, try readProc("/proc/version", &buf), "Linux version 6.1.0 "));
+    try testing.expectEqualStrings("0.00 0.00 0.00 1/1 1\n", try readProc("/proc/loadavg", &buf));
+    // A new UUID at each read, of version 4; one boot id per boot.
+    var one: [64]u8 = undefined;
+    var two: [64]u8 = undefined;
+    const uuid_a = try readProc("/proc/sys/kernel/random/uuid", &one);
+    const uuid_b = try readProc("/proc/sys/kernel/random/uuid", &two);
+    try testing.expectEqual(@as(usize, 37), uuid_a.len);
+    try testing.expectEqual(@as(u8, '4'), uuid_a[14]);
+    try testing.expect(!std.mem.eql(u8, uuid_a, uuid_b));
+    const b1 = try readProc("/proc/sys/kernel/random/boot_id", &one);
+    const b2 = try readProc("/proc/sys/kernel/random/boot_id", &two);
+    try testing.expectEqualStrings(b1, b2);
+    // `/proc/self/exe`: a fixed path.
+    var link: [64]u8 = undefined;
+    const n = try ok(sys(.readlink, @intFromPtr("/proc/self/exe"), @intFromPtr(&link), link.len, 0));
+    try testing.expectEqualStrings("/bin/program", link[0..n]);
+    // A regular file of no size; read whole, then from the start again;
+    // from the end is `EINVAL`, as procfs's; not for writing; no epoll.
+    const fd = try open("/proc/loadavg", o_rdonly);
+    defer close(fd);
+    var st: [144]u8 = undefined;
+    _ = try ok(sys(.fstat, fd, @intFromPtr(&st), 0, 0));
+    try testing.expectEqual(@as(u32, 0o100444), std.mem.readInt(u32, st[24..28], .little));
+    try testing.expectEqual(@as(isize, 21), sys(.read, fd, @intFromPtr(&buf), buf.len, 0));
+    try testing.expectEqual(@as(isize, 0), sys(.read, fd, @intFromPtr(&buf), buf.len, 0));
+    try testing.expectEqual(@as(isize, 5), sys(.lseek, fd, 5, 0, 0));
+    try testing.expectEqual(@as(isize, 4), sys6(.pread64, fd, @intFromPtr(&buf), 4, 0, 0, 0));
+    try testing.expectEqualStrings("0.00", buf[0..4]);
+    try testing.expectEqual(@as(isize, 16), sys(.read, fd, @intFromPtr(&buf), buf.len, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.lseek, fd, 0, 2, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.write, fd, @intFromPtr("x"), 1, 0));
+    try testing.expectEqual(errOf(.NOTTY), sys(.ioctl, fd, 0x5401, @intFromPtr(&buf), 0));
+    // procfs's files have a `poll`: an epoll set takes one, always ready
+    // (found by review).
+    const ep = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    defer close(ep);
+    var ev: extern struct { events: u32 align(1), data: u64 align(1) } = .{ .events = 1, .data = 0 };
+    try testing.expectEqual(@as(isize, 0), sys(.epoll_ctl, ep, 1, fd, @intFromPtr(&ev)));
+    try testing.expectEqual(@as(isize, 1), sys(.epoll_wait, ep, @intFromPtr(&ev), 1, 0));
+    // Its own path, by its descriptor.
+    var fdlink: [64]u8 = undefined;
+    var fdpath: [32]u8 = undefined;
+    const fdn = try ok(sys(.readlink, @intFromPtr((try std.mem.printSentinel(&fdpath, "/proc/self/fd/{d}", .{fd}, 0)).ptr), @intFromPtr(&fdlink), fdlink.len, 0));
+    try testing.expectEqualStrings("/proc/loadavg", fdlink[0..fdn]);
+    // What is left to read.
+    _ = try ok(sys(.lseek, fd, 15, 0, 0));
+    var left: i32 = -1;
+    _ = try ok(sys(.ioctl, fd, 0x541B, @intFromPtr(&left), 0));
+    try testing.expectEqual(@as(i32, 6), left);
+    // Kept open and read from the start again, it is made anew (found by
+    // review): a monitor's uptime moves.
+    const upfd = try open("/proc/uptime", o_rdonly);
+    defer close(upfd);
+    _ = try ok(sys6(.pread64, upfd, @intFromPtr(&up_text), up_text.len, 0, 0, 0));
+    const first = try std.fmt.parseFloat(f64, std.mem.sliceTo(&up_text, ' '));
+    sleepsMs(500);
+    _ = try ok(sys6(.pread64, upfd, @intFromPtr(&up_text), up_text.len, 0, 0, 0));
+    const second = try std.fmt.parseFloat(f64, std.mem.sliceTo(&up_text, ' '));
+    try testing.expect(second - first >= 0.49);
+    // A `/proc/sys` file: sought from a size of 0, and writable by mode.
+    const host = try open("/proc/sys/kernel/hostname", o_rdonly);
+    defer close(host);
+    try testing.expectEqual(@as(isize, 3), sys(.lseek, host, 3, 2, 0));
+    _ = try ok(sys(.fstat, host, @intFromPtr(&st), 0, 0));
+    try testing.expectEqual(@as(u32, 0o100644), std.mem.readInt(u32, st[24..28], .little));
+    try testing.expectEqual(errOf(.NOTDIR), openAt(cwd, "/proc/meminfo", o_rdonly | o_directory));
+    // A new boot, a new boot id.
+    try env.crashAndReboot(.process_crash);
+    const b3 = try readProc("/proc/sys/kernel/random/boot_id", &two);
+    try testing.expect(!std.mem.eql(u8, b1, b3));
+}
+
+test "system-call mode: /proc files a runtime reads are answered from the simulation" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, readsProc, .{ .iterations = 5, .mode = .syscalls, .processors = 3 });
+}
+
+fn writesProc(env: *Env) !void {
+    _ = env;
+    _ = openAt(cwd, "/proc/sys/kernel/hostname", 1); // O_WRONLY
+}
+
+fn opensProcSelfMaps(env: *Env) !void {
+    _ = env;
+    _ = openAt(cwd, "/proc/self/maps", o_rdonly);
+}
+
+test "system-call mode: a /proc file written to, or one about the real process, is still a stray call" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    inline for (.{ writesProc, opensProcSelfMaps }) |body| {
+        try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
+    }
+}

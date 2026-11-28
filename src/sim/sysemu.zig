@@ -81,7 +81,9 @@
 //! or of the random device, any
 //! path under `/proc`, `/sys` or `/dev` (but `/dev/urandom`, and five
 //! files a runtime reads to learn about the machine, which are answered
-//! as missing: `libcProbe`) and any call
+//! as missing: `libcProbe`; the `/proc` files of `procText`, answered
+//! from the simulation, revision 160; and `readlink` of `/proc/self/exe`,
+//! which names `self_exe`) and any call
 //! relative to a directory descriptor the simulator did not issue. The
 //! root descriptor (`root_fd`) serves as a directory to be relative to,
 //! and can be stat-ed, synced and closed, not listed.
@@ -266,6 +268,9 @@ pub fn dropNode(node: ?u16) void {
     for (&pi_waiters) |*w| {
         if (node == null or w.node == node.?) w.* = .{};
     }
+    for (&boot_ids, 0..) |*b, n| if (node == null or node.? == n) {
+        b.* = null;
+    };
     dropBackings(node);
     for (&tables, 0..) |t, n| if (t) |table| if (node == null or node.? == n) table.crashed();
 }
@@ -788,6 +793,7 @@ pub fn resetRun() void {
     ranges = @splat(.{});
     waiters = @splat(.{});
     pi_waiters = @splat(.{});
+    boot_ids = @splat(null);
     dropBackings(null);
     for (&tables) |t| if (t) |table| table.newRun();
 }
@@ -1010,6 +1016,113 @@ fn ioctl(s: *Sim, fd: i32, request: u32) ?u64 {
     };
 }
 
+// --- /proc (revision 160) ---------------------------------------------------------
+
+/// What `/proc/self/exe` names: a fixed path, the same on every machine
+/// and in every run, where nothing is unless the test puts something
+/// there. The test binary's own path is the host's, and would make a run
+/// that prints or hashes it differ from machine to machine.
+pub const self_exe = "/bin/program";
+
+const proc_files = [_][]const u8{
+    "/proc/meminfo",
+    "/proc/uptime",
+    "/proc/loadavg",
+    "/proc/version",
+    "/proc/cpuinfo",
+    "/proc/sys/kernel/random/uuid",
+    "/proc/sys/kernel/random/boot_id",
+    "/proc/sys/kernel/hostname",
+    "/proc/sys/kernel/osrelease",
+    "/proc/sys/kernel/ostype",
+};
+
+/// Which of the `/proc` files the simulation answers `path` is.
+pub fn procIndex(path: []const u8) ?u8 {
+    for (proc_files, 0..) |f, i| if (std.mem.eql(u8, path, f)) return @intCast(i);
+    return null;
+}
+
+pub fn procName(which: u8) []const u8 {
+    return proc_files[which];
+}
+
+/// A `/proc/sys` file: made anew at every read, and sought from a size
+/// of 0.
+pub fn procSysctl(which: u8) bool {
+    return std.mem.startsWith(u8, proc_files[which], "/proc/sys/");
+}
+
+/// Its mode, as procfs gives it: the host name may be written (by one
+/// allowed to); the rest are read-only.
+pub fn procMode(which: u8) u32 {
+    return if (std.mem.eql(u8, proc_files[which], "/proc/sys/kernel/hostname")) 0o100644 else 0o100444;
+}
+
+/// Each node's boot id, drawn at its first asking and kept until it boots
+/// again (its crash), as Linux keeps one per boot.
+threadlocal var boot_ids: [@import("../model/net.zig").nodes_limit]?[16]u8 = @splat(null);
+
+/// The text of the `/proc` file `which`, into `buf`, consistent with the
+/// rest of what the simulation tells the program: `sysinfo`'s memory (all
+/// free, no swap), the node's boot clock for its uptime, `uname`'s name
+/// and release, the processors `Options.processors` says, randomness from
+/// the run's seed.
+pub fn procText(s: *Sim, which: u8, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    const path = proc_files[which];
+    if (std.mem.eql(u8, path, "/proc/meminfo")) {
+        const kb = sysinfo_ram / 1024;
+        w.print("MemTotal:       {d:>8} kB\nMemFree:        {d:>8} kB\nMemAvailable:   {d:>8} kB\n", .{ kb, kb, kb }) catch {};
+        for ([_][]const u8{ "Buffers", "Cached", "SwapCached", "Active", "Inactive", "SwapTotal", "SwapFree", "Dirty", "Writeback", "AnonPages", "Mapped", "Shmem", "Slab", "SReclaimable", "SUnreclaim", "CommitLimit", "Committed_AS" }) |name| {
+            w.print("{s}:", .{name}) catch {};
+            for (0..16 - name.len - 1) |_| w.writeByte(' ') catch {};
+            w.writeAll("       0 kB\n") catch {};
+        }
+        w.writeAll("HugePages_Total:       0\nHugePages_Free:        0\nHugepagesize:       2048 kB\n") catch {};
+    } else if (std.mem.eql(u8, path, "/proc/uptime")) {
+        const up: u64 = @intCast(@max(0, clockNs(s, 7).?));
+        const cs = up / (10 * std.time.ns_per_ms);
+        const idle = cs * @as(u64, @intCast(std.math.clamp(s.config.processors, 1, 64)));
+        w.print("{d}.{d:0>2} {d}.{d:0>2}\n", .{ cs / 100, cs % 100, idle / 100, idle % 100 }) catch {};
+    } else if (std.mem.eql(u8, path, "/proc/loadavg")) {
+        w.writeAll("0.00 0.00 0.00 1/1 1\n") catch {};
+    } else if (std.mem.eql(u8, path, "/proc/version")) {
+        w.writeAll("Linux version 6.1.0 (tardis@tardis) (gcc (GCC) 12.2.0, GNU ld (GNU Binutils) 2.40) #1 SMP\n") catch {};
+    } else if (std.mem.eql(u8, path, "/proc/cpuinfo")) {
+        const n: u64 = @intCast(std.math.clamp(s.config.processors, 1, 64));
+        for (0..n) |i| w.print("processor\t: {d}\nvendor_id\t: TARDIS\nmodel name\t: TARDIS simulated processor\ncpu MHz\t\t: 1000.000\nphysical id\t: 0\nsiblings\t: {d}\ncore id\t\t: {d}\ncpu cores\t: {d}\n\n", .{ i, n, i, n }) catch {};
+    } else if (std.mem.eql(u8, path, "/proc/sys/kernel/random/uuid")) {
+        var b: [16]u8 = undefined;
+        s.io().random(&b);
+        writeUuid(&w, b);
+    } else if (std.mem.eql(u8, path, "/proc/sys/kernel/random/boot_id")) {
+        const slot = &boot_ids[s.currentNode()];
+        if (slot.* == null) {
+            var b: [16]u8 = undefined;
+            s.io().random(&b);
+            slot.* = b;
+        }
+        writeUuid(&w, slot.*.?);
+    } else if (std.mem.eql(u8, path, "/proc/sys/kernel/hostname")) {
+        w.writeAll("tardis\n") catch {};
+    } else if (std.mem.eql(u8, path, "/proc/sys/kernel/osrelease")) {
+        w.writeAll("6.1.0\n") catch {};
+    } else if (std.mem.eql(u8, path, "/proc/sys/kernel/ostype")) {
+        w.writeAll("Linux\n") catch {};
+    } else unreachable;
+    return w.buffered();
+}
+
+/// A version 4 UUID, as the kernel's `uuid` file gives one.
+fn writeUuid(w: *std.Io.Writer, raw: [16]u8) void {
+    var b = raw;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(b, .lower);
+    w.print("{s}-{s}-{s}-{s}-{s}\n", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch {};
+}
+
 /// A file a language's runtime reads to learn about the machine, which
 /// is answered as missing: at once, with no event and no decision, so
 /// that the run in which the runtime happens to ask (often once in the
@@ -1049,6 +1162,12 @@ fn libcProbe(path: []const u8) bool {
 fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32) ?u64 {
     const path = cstr(path_ptr) orelse return fail(.FAULT);
     if (flags & (o_accmode | o_creat) == 0 and libcProbe(path)) return fail(.NOENT);
+    // A `/proc` file the simulation answers, opened for reading.
+    if (procIndex(path)) |which| {
+        if (flags & (o_accmode | o_creat) != 0) return null; // written to: not the simulation's
+        if (flags & o_directory != 0) return fail(.NOTDIR);
+        return sysfd.openText(s, which);
+    }
     const dir = switch (dirOf(s, dirfd, path)) {
         .dir => |d| d,
         .closed => return fail(.BADF),
@@ -2128,6 +2247,12 @@ fn readlink(s: *Sim, dirfd: i32, path_ptr: u64, buf_ptr: u64, len: u64) ?u64 {
     const path = cstr(path_ptr) orelse return fail(.FAULT);
     if (path.len == 0) return fail(.NOENT);
     var text: [path_bytes_max]u8 = undefined;
+    if (std.mem.eql(u8, path, "/proc/self/exe")) {
+        if (buf_ptr == 0) return fail(.FAULT);
+        const k = @min(self_exe.len, @as(usize, @intCast(size)));
+        @memcpy(@as([*]u8, @ptrFromInt(buf_ptr))[0..k], self_exe[0..k]);
+        return k;
+    }
     const answer: []const u8 = if (procFd(path)) |raw| switch (if (raw < 0) DescriptorPath{ .err = .NOENT } else descriptorPath(s, resolve(s, internalOf(s, raw)), &text)) {
         .path => |p| p,
         .err => |e| return fail(e),
@@ -2171,6 +2296,7 @@ const DescriptorPath = union(enum) { path: []const u8, err: E, foreign };
 fn descriptorPath(s: *Sim, fd: i32, buf: *[path_bytes_max]u8) DescriptorPath {
     if (fd == root_fd) return .{ .path = "/" };
     if (fd == random_fd) return .{ .path = "/dev/urandom" };
+    if (sysfd.textPath(fd)) |p| return .{ .path = p };
     if (sysfd.isFd(fd) or sysnet.isSocketFd(fd) or !simulated(fd)) return .foreign;
     const h = handleOf(s, fd) orelse return .{ .err = .NOENT };
     const v = s.vfs;

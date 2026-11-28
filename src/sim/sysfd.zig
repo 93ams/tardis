@@ -91,6 +91,17 @@
 //! Every call here is a point where the scheduler may switch tasks, as
 //! every simulated operation is.
 //!
+//! - `/proc` files the simulation answers (revision 160, `sysemu.procText`),
+//!   opened for reading. Its text is made where procfs makes it: at the
+//!   open, at a read from the start (after `lseek` to 0, or `pread` at 0),
+//!   and for a `/proc/sys` file at every read. `read`, `pread64`, `readv`,
+//!   `lseek` (from the end: `EINVAL` for a `seq_file`, from a size of 0
+//!   for a `/proc/sys` file), `fstat` (a regular file of no size, with
+//!   procfs's mode and an inode of its own), `fcntl`, `ioctl` `FIONREAD`,
+//!   `poll` and `epoll` (always ready) and `close` act on it; `isatty` is
+//!   `ENOTTY` and a write is `EBADF`. Divergence: procfs's inode is shared
+//!   by every open of a file, so two opens' `flock` locks would conflict;
+//!   here each is its own.
 //! - Named Unix-domain stream sockets (revision 145): `socket(AF_UNIX,
 //!   SOCK_STREAM)`, `bind` to a path or an abstract name (or, with the
 //!   family alone, a name of five hex digits), `listen`, `accept`,
@@ -172,7 +183,9 @@ const pipe_atomic_bytes = 4096;
 
 /// `unix`: a Unix-domain stream socket from `socket`, not connected
 /// (fresh, bound or listening). Connected, it is a `pair`.
-const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix };
+/// `text`: one of the `/proc` files the simulation answers (revision 160),
+/// opened for reading (`openText`).
+const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text };
 
 const Slot = struct {
     kind: Kind = .free,
@@ -322,6 +335,86 @@ fn inFlight(fd: i32) bool {
     return false;
 }
 
+/// A `/proc` file's text, made when it was opened, as procfs makes it at
+/// the first read; its position (shared by its duplicates); how many
+/// descriptors it has.
+const Text = struct {
+    holders: u8 = 0,
+    /// Which file (`sysemu.procIndex`).
+    which: u8 = 0,
+    len: u32 = 0,
+    pos: u64 = 0,
+};
+pub const text_bytes = 16384;
+/// One for each descriptor there may be: a text is never what runs out.
+threadlocal var texts: [slots_max]Text = @splat(.{});
+/// Their bytes, mapped on the first open of the thread and kept.
+threadlocal var text_buffers: ?[]u8 = null;
+
+fn textBytes(index: usize) []u8 {
+    return text_buffers.?[index * text_bytes ..][0..text_bytes];
+}
+
+/// Opens the `/proc` file `which`: a descriptor of the simulator's own, or
+/// `EMFILE`.
+pub fn openText(s: *Sim, which: u8) u64 {
+    if (text_buffers == null) {
+        text_buffers = std.heap.page_allocator.alloc(u8, slots_max * text_bytes) catch return fail(.NFILE);
+    }
+    const i = take(s, .text) orelse return fail(.MFILE);
+    // As many texts as slots, and each text has a slot: one is free.
+    const index = for (&texts, 0..) |*t, k| {
+        if (t.holders == 0) break k;
+    } else unreachable;
+    texts[index] = .{ .holders = 1, .which = which };
+    makeText(s, index);
+    slots[i].object = @intCast(index);
+    return @intCast(fdOf(i));
+}
+
+fn makeText(s: *Sim, index: usize) void {
+    const t = &texts[index];
+    t.len = @intCast(sysemu.procText(s, t.which, textBytes(index)).len);
+}
+
+/// A read: the text made anew where procfs makes it anew, at a read from
+/// the start (`seq_read` after `seq_lseek` to 0, or `pread` at 0) and, for
+/// a `/proc/sys` file, at every read (`proc_sys_read`).
+fn textRead(s: *Sim, slot: *Slot, buf: []u8, at: ?u64) u64 {
+    const t = &texts[slot.object];
+    const from = at orelse t.pos;
+    if (from == 0 or sysemu.procSysctl(t.which)) makeText(s, slot.object);
+    if (from >= t.len) return 0;
+    const n = @min(buf.len, t.len - from);
+    @memcpy(buf[0..n], textBytes(slot.object)[from..][0..n]);
+    if (at == null) t.pos = from + n;
+    return n;
+}
+
+/// `lseek` of a `/proc` file: from the start or from where it is; from
+/// the end is `EINVAL` for one procfs makes with `seq_file`, and from a
+/// size of 0 for a `/proc/sys` one (`default_llseek`).
+fn textSeek(slot: *Slot, offset: i64, whence: u32) u64 {
+    const t = &texts[slot.object];
+    const base: i64 = switch (whence) {
+        0 => 0,
+        1 => @intCast(t.pos),
+        2 => if (sysemu.procSysctl(t.which)) 0 else return fail(.INVAL),
+        else => return fail(.INVAL),
+    };
+    const to = base +| offset;
+    if (to < 0) return fail(.INVAL);
+    t.pos = @intCast(to);
+    return @intCast(to);
+}
+
+/// The path of a `/proc` file's descriptor (`/proc/self/fd/N`), or null.
+pub fn textPath(fd: i32) ?[]const u8 {
+    const slot = slotOf(fd) orelse return null;
+    if (slot.kind != .text) return null;
+    return sysemu.procName(texts[slot.object].which);
+}
+
 /// An eventfd's counter, and how many descriptors it has.
 const Counter = struct {
     holders: u8 = 0,
@@ -437,6 +530,7 @@ pub fn reset() void {
     counters = @splat(.{});
     timers = @splat(.{});
     unixes = @splat(.{});
+    texts = @splat(.{});
     locks = @splat(.{});
     rights = @splat(.{});
     autobinds = 0;
@@ -538,6 +632,7 @@ fn release(index: usize) void {
                 epoll_count -= 1;
             }
         },
+        .text => texts[slot.object].holders -= 1,
     }
     slot.* = .{};
     forget(fdOf(index));
@@ -751,11 +846,17 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             break :blk 0;
         },
         5 => fstat(slot, a[1]),
-        8, 17, 18 => fail(.SPIPE), // lseek, pread64, pwrite64
+        8 => if (slot.kind == .text) textSeek(slot, @bitCast(a[1]), @truncate(a[2])) else fail(.SPIPE),
+        17 => if (slot.kind == .text) blk: {
+            if (@as(i64, @bitCast(a[3])) < 0) break :blk fail(.INVAL);
+            break :blk textRead(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), a[3]);
+        } else fail(.SPIPE),
+        18 => if (slot.kind == .text) fail(.BADF) else fail(.SPIPE),
         16 => ioctl(s, slot, @truncate(a[1]), a[2]),
         32 => duplicate(s, slot),
         72 => fcntl(s, slot, @truncate(a[1]), a[2]),
-        74, 75, 77 => fail(.INVAL), // fsync, fdatasync, ftruncate
+        74, 75 => fail(.INVAL), // fsync, fdatasync
+        77 => if (slot.kind == .text) fail(.INVAL) else fail(.INVAL), // ftruncate: not open for writing either way
         73 => flock(s, slot, @truncate(a[1])),
         else => null,
     };
@@ -804,8 +905,9 @@ fn flock(s: *Sim, slot: *Slot, op: u32) u64 {
     const inode: ?u32 = switch (slot.kind) {
         .pipe_read, .pipe_write => pipes[slot.object].serial,
         .eventfd, .timerfd, .epoll => 0,
-        // A socket: no other open file shares its inode.
-        .pair, .unix => null,
+        // A socket: no other open file shares its inode. A `/proc` file:
+        // procfs's inode is shared by every open, not modelled.
+        .pair, .unix, .text => null,
         .free => unreachable,
     };
     const node = slot.node;
@@ -1932,6 +2034,7 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
         .unix => fail(.INVAL), // not connected
         .pipe_write => fail(.BADF),
         .epoll => fail(.INVAL),
+        .text => textRead(s, slot, buf, null),
         .free => unreachable,
     };
 }
@@ -1941,7 +2044,7 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
         .pipe_write => pipeWrite(s, slot, slot.object, buf, true, false),
         .pair => pipeWrite(s, slot, slot.out, buf, false, dontwait),
         .eventfd => eventWrite(s, slot, buf),
-        .pipe_read => fail(.BADF),
+        .pipe_read, .text => fail(.BADF),
         .epoll, .timerfd => fail(.INVAL),
         .unix => fail(.NOTCONN),
         .free => unreachable,
@@ -2009,9 +2112,12 @@ fn fstat(slot: *const Slot, out_ptr: u64) u64 {
     const mode: u32 = switch (slot.kind) {
         .pipe_read, .pipe_write => 0o010600, // S_IFIFO
         .pair, .unix => 0o140777, // S_IFSOCK
+        .text => sysemu.procMode(texts[slot.object].which), // S_IFREG, with no size
         else => 0o600, // an anonymous inode
     };
     std.mem.writeInt(u32, out[24..28], mode, .little);
+    // A `/proc` file's inode is its own: two of them are not one file.
+    if (slot.kind == .text) std.mem.writeInt(u64, out[8..16], 0xF000_0000 + @as(u64, texts[slot.object].which), .little);
     std.mem.writeInt(u64, out[16..24], 1, .little); // st_nlink
     std.mem.writeInt(u64, out[56..64], 4096, .little); // st_blksize
     return 0;
@@ -2043,6 +2149,7 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
         .timerfd => timers[from.object].holders += 1,
         .unix => unixes[from.object].holders += 1,
         .epoll => epolls[from.object].holders += 1,
+        .text => texts[from.object].holders += 1,
     }
     return @intCast(fdOf(i));
 }
@@ -2062,7 +2169,7 @@ fn fcntl(s: *Sim, slot: *Slot, cmd: u32, arg: u64) ?u64 {
         2 => 0, // F_SETFD
         3 => blk: { // F_GETFL
             const access: u64 = switch (slot.kind) {
-                .pipe_read => 0,
+                .pipe_read, .text => 0,
                 .pipe_write => 1,
                 else => 2,
             };
@@ -2078,6 +2185,21 @@ fn fcntl(s: *Sim, slot: *Slot, cmd: u32, arg: u64) ?u64 {
 }
 
 fn ioctl(s: *Sim, slot: *Slot, request: u32, arg: u64) ?u64 {
+    if (slot.kind == .text) return switch (request) {
+        0x5401, 0x802C542A, 0x5413 => fail(.NOTTY), // not a terminal
+        0x541B => blk: { // FIONREAD: what is left of the text
+            if (arg == 0) break :blk fail(.FAULT);
+            const t = &texts[slot.object];
+            @as(*align(1) i32, @ptrFromInt(arg)).* = @intCast(if (t.pos >= t.len) 0 else t.len - t.pos);
+            break :blk 0;
+        },
+        0x5421 => blk: { // FIONBIO
+            if (arg == 0) break :blk fail(.FAULT);
+            setNonblock(slot, @as(*align(1) const i32, @ptrFromInt(arg)).* != 0);
+            break :blk 0;
+        },
+        else => null,
+    };
     switch (request) {
         0x40085400 => { // TFD_IOC_SET_TICKS
             if (slot.kind != .timerfd) return null;
@@ -2179,6 +2301,7 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
         // An epoll set inside a `poll` is not emulated: the caller makes
         // the call a stray before asking.
         .epoll => m |= poll_nval,
+        .text => m |= poll_in | rdnorm | poll_out | wrnorm, // a regular file's
     }
     return m;
 }

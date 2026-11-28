@@ -822,6 +822,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 159: priority-inheritance futexes in system-call mode.** `FUTEX_LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI` and `UNLOCK_PI` as Linux's (owner numbers, `FUTEX_WAITERS`, `EDEADLK` on a chain, hand-off in order, a lock handed on by a thread's exit); robust lists and the requeue calls are not done.
 
+**Revision 160: /proc files a runtime reads, answered from the simulation, in system-call mode.** `meminfo`, `uptime`, `loadavg`, `cpuinfo`, `version`, the kernel's name, release and host name, a random UUID and a boot id per boot, consistent with `sysinfo`, `uname`, `Options.processors` and the run's seed, and `/proc/self/exe` as `/bin/program`; files about the real process stay strays.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

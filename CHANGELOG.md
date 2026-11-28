@@ -5,6 +5,61 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 160 (core: /proc files a runtime reads, answered from the simulation, in system-call mode)
+
+Language runtimes and libraries read a few `/proc` files to learn about the machine: libuv's memory, uptime and processors, a JVM's memory, a program's `uuid` or boot id. They also read `/proc/self/exe` to find their own path. In system-call mode each of these was a stray.
+
+**What it is** (`src/sim/sysemu.zig`, "/proc": `procText`, `self_exe`; `src/sim/sysfd.zig`, the `text` kind). Opened for reading, each of these files is made at the open, as procfs makes it at the first read, from what the simulation says elsewhere:
+
+| File | Its text |
+|---|---|
+| `/proc/meminfo` | `sysinfo`'s 8 GiB, all free, no swap |
+| `/proc/uptime` | the node's boot clock, and as idle time that times the processors |
+| `/proc/loadavg` | nothing running |
+| `/proc/cpuinfo` | one entry per processor `Options.processors` says |
+| `/proc/version`, `/proc/sys/kernel/osrelease`, `ostype`, `hostname` | `uname`'s |
+| `/proc/sys/kernel/random/uuid` | a new version-4 UUID at each open, from the run's seed |
+| `/proc/sys/kernel/random/boot_id` | one per node per boot, from the run's seed |
+
+- `readlink` of `/proc/self/exe` gives a fixed path, `/bin/program`, the same on every machine, where nothing is unless the test puts something there.
+- Its text is made where procfs makes it: at the open, at a read from the start (after `lseek` to 0, or `pread` at 0), and for a `/proc/sys` file at every read. A monitor that keeps `/proc/uptime` open sees it move.
+- On such a file:
+  - `read`, `pread64` and `readv`;
+  - `lseek`: from the end it is `EINVAL` for a `seq_file`, and counts from a size of 0 for a `/proc/sys` file;
+  - `fstat`: a regular file of no size, with procfs's mode and an inode of its own;
+  - `fcntl`, `FIONREAD`, `poll` and `epoll` (always ready), and `close`;
+  - its own path through `/proc/self/fd/N`;
+  - `isatty` is `ENOTTY`, and a write is `EBADF`.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- each file's text;
+- the uptime moving with a sleep;
+- three processors when the check says three;
+- two UUIDs differing, and the boot id the same within a boot and new after a reboot;
+- the link;
+- `fstat`, reading to the end, `lseek`, `pread64`, `FIONREAD`, epoll, the `/proc/self/fd` link, `EINVAL`, `EBADF`, `ENOTTY`, `ENOTDIR`;
+- `/proc/uptime` kept open and read again at 0, moving with a sleep;
+- a `/proc/sys` file's mode, and its seek from the end;
+- strays: a `/proc` file opened for writing, and `/proc/self/maps`.
+
+**Review.** A fresh reviewer found these, now fixed and tested:
+- the text was made only at the open, so a file kept open and read again from the start never changed;
+- epoll refused these files, where procfs gives them a `poll` (always ready);
+- a `/proc/sys` file's seek from the end was refused;
+- a 16 KiB buffer was put on the calling task's stack at every `open`;
+- a ninth open file was named as a full descriptor table (each descriptor now has room for a text);
+- `/proc/self/fd/N` of such a descriptor was a stray;
+- `FIONREAD`, the host name's mode, each file's inode, `/proc/version`'s compiler fields and `meminfo`'s other fields were missing.
+
+Verified: Linux (WSL2, kernel 6.18), all 41 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (84 of 84). Not run: release builds and `-Dsec`.
+
+**Limits.**
+- Files about the real process are still strays: `maps`, `status`, `stat`, `cmdline`, `environ`, `mountinfo`, the `/proc/self/fd` listing. So are `stat`, `access` and `realpath` of the answered files, and `/proc/thread-self` and `/proc/<pid>` forms.
+- Each file is up to 16 KiB.
+- procfs's inode is shared by every open of a file, so two opens' `flock` locks would conflict; here each is its own.
+- A node's crash gives it a new boot id, but its uptime goes on: the simulator's boot clock is the run's.
+- A runtime that reads one of these once and keeps the answer in a static for the life of the process makes the first run of a seed differ from its replay (the open is a scheduling point, and the UUIDs draw on the seed). `Options.prime` is the answer, as for a C library's lookup tables.
+
 ## Revision 159 (core: priority-inheritance futexes in system-call mode)
 
 glibc's mutexes made with `PTHREAD_PRIO_INHERIT` lock through `FUTEX_LOCK_PI` and unlock through `FUTEX_UNLOCK_PI`. In system-call mode both were strays.
