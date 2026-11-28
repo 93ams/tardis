@@ -148,6 +148,20 @@ fn tidOf(t: *const Thread) i32 {
     return t.tid;
 }
 
+/// The running task's thread number if it is a simulated thread.
+pub fn currentTid(s: *const Sim) ?i32 {
+    return if (threadOf(s.current)) |t| tidOf(t) else null;
+}
+
+/// Whether a simulated thread of this number is alive.
+pub fn tidAlive(tid: i32) bool {
+    if (live == 0) return false;
+    for (&threads) |*t| {
+        if (t.used and t.tid == tid) return true;
+    }
+    return false;
+}
+
 /// Unmaps the stacks put off, but not one whose thread (`running`) is
 /// still on it.
 fn flushUnmaps(running: ?Sim.TaskId) void {
@@ -264,6 +278,8 @@ fn start(context: *const anyopaque) void {
 fn exit(s: *Sim) ?u64 {
     const t = threadOf(s.current) orelse return null;
     const clear = t.clear_tid;
+    // A PI lock it holds goes to its first waiter (`exit_pi_state_list`).
+    sysemu.piThreadExit(s, tidOf(t));
     syscalls.unregisterThreadBase(t.entry.fs);
     // The task's number is given to a later task: not the mask with it.
     if (s.current < masks.len) masks[s.current] = 0;

@@ -6440,3 +6440,156 @@ test "system-call mode: descriptors passed through a Unix-domain socket, as Linu
     try tardis.check(gpa, sendsDescriptorsAfterWait, .{ .iterations = 20, .mode = .syscalls });
     try tardis.check(gpa, collectsCycle, .{ .iterations = 3, .mode = .syscalls });
 }
+
+// --- priority-inheritance futexes (revision 159) -------------------------------------
+
+const futex_lock_pi = 6 | 128;
+const futex_unlock_pi = 7 | 128;
+const futex_trylock_pi = 8 | 128;
+const futex_lock_pi2 = 13 | 128;
+const futex_waiters_bit: u32 = 0x8000_0000;
+const futex_owner_died_bit: u32 = 0x4000_0000;
+
+fn lockPi(word: *u32) isize {
+    return sys6(.futex, @intFromPtr(word), futex_lock_pi, 0, 0, 0, 0);
+}
+
+fn unlockPi(word: *u32) isize {
+    return sys6(.futex, @intFromPtr(word), futex_unlock_pi, 0, 0, 0, 0);
+}
+
+fn gettid() u32 {
+    return @intCast(sys(.gettid, 0, 0, 0, 0));
+}
+
+const PiShared = struct {
+    word: u32 = 0,
+    other: u32 = 0,
+    order: [2]u32 = .{ 0, 0 },
+    /// The word as each found it once handed the lock.
+    word_then: [2]u32 = .{ 0, 0 },
+    got: usize = 0,
+    tid: [2]u32 = .{ 0, 0 },
+    trylock: [2]isize = .{ 0, 0 },
+    timed: isize = 0,
+};
+
+fn piWaiter(shared: *PiShared, i: usize) void {
+    shared.tid[i] = gettid();
+    shared.trylock[i] = sys6(.futex, @intFromPtr(&shared.word), futex_trylock_pi, 0, 0, 0, 0);
+    if (lockPi(&shared.word) != 0) return;
+    shared.word_then[shared.got] = shared.word;
+    shared.order[shared.got] = shared.tid[i];
+    shared.got += 1;
+    sleepsMs(1);
+    _ = unlockPi(&shared.word);
+}
+
+fn piTimesOut(shared: *PiShared) void {
+    var deadline: Timespec = undefined;
+    _ = sys(.clock_gettime, 1, @intFromPtr(&deadline), 0, 0);
+    deadline.nsec += 5 * std.time.ns_per_ms;
+    if (deadline.nsec >= std.time.ns_per_s) {
+        deadline.sec += 1;
+        deadline.nsec -= std.time.ns_per_s;
+    }
+    shared.timed = sys6(.futex, @intFromPtr(&shared.word), futex_lock_pi2, 0, @intFromPtr(&deadline), 0, 0);
+}
+
+fn piTimesOutReal(shared: *PiShared) void {
+    var deadline: Timespec = undefined;
+    _ = sys(.clock_gettime, 0, @intFromPtr(&deadline), 0, 0);
+    deadline.sec += 1;
+    shared.timed = sys6(.futex, @intFromPtr(&shared.word), futex_lock_pi, 0, @intFromPtr(&deadline), 0, 0);
+}
+
+fn piExitsHolding(shared: *PiShared) void {
+    _ = lockPi(&shared.word);
+    sleepsMs(5);
+    // Exits holding it.
+}
+
+fn piHoldsOtherThenWants(shared: *PiShared) void {
+    _ = lockPi(&shared.other);
+    shared.tid[0] = gettid();
+    _ = lockPi(&shared.word); // waits for the body, which wants `other`
+    _ = unlockPi(&shared.word);
+    _ = unlockPi(&shared.other);
+}
+
+fn locksPi(env: *Env) !void {
+    _ = env;
+    var shared: PiShared = .{};
+    const me = gettid();
+    // Free: taken. Own: `EDEADLK`. Not owned: `EPERM`.
+    try testing.expectEqual(@as(isize, 0), lockPi(&shared.word));
+    try testing.expectEqual(me, shared.word);
+    try testing.expectEqual(errOf(.DEADLK), lockPi(&shared.word));
+    var free: u32 = 0;
+    try testing.expectEqual(errOf(.PERM), unlockPi(&free));
+    // Two threads wait, each trying first (`EAGAIN`), and are handed the
+    // lock in the order they came, the word marked while others wait.
+    var a = try std.Thread.spawn(.{}, piWaiter, .{ &shared, 0 });
+    sleepsMs(1);
+    var b = try std.Thread.spawn(.{}, piWaiter, .{ &shared, 1 });
+    sleepsMs(1);
+    try testing.expectEqual([2]isize{ errOf(.AGAIN), errOf(.AGAIN) }, shared.trylock);
+    try testing.expectEqual(me | futex_waiters_bit, shared.word);
+    try testing.expectEqual(@as(isize, 0), unlockPi(&shared.word));
+    a.join();
+    b.join();
+    try testing.expectEqual(@as(usize, 2), shared.got);
+    try testing.expectEqual(shared.tid[0], shared.order[0]);
+    try testing.expectEqual(shared.tid[1], shared.order[1]);
+    // Handed over, the word is marked, the last time too (found by
+    // review: Linux's `wake_futex_pi` always keeps the mark).
+    try testing.expectEqual(shared.tid[0] | futex_waiters_bit, shared.word_then[0]);
+    try testing.expectEqual(shared.tid[1] | futex_waiters_bit, shared.word_then[1]);
+    try testing.expectEqual(@as(u32, 0), shared.word);
+    // A time on the monotonic clock (LOCK_PI2): `ETIMEDOUT`.
+    _ = try ok(lockPi(&shared.word));
+    var t = try std.Thread.spawn(.{}, piTimesOut, .{&shared});
+    t.join();
+    try testing.expectEqual(errOf(.TIMEDOUT), shared.timed);
+    _ = try ok(unlockPi(&shared.word));
+    // An owner that is gone: `ESRCH`. One that died with the word marked
+    // so (the robust list's work): taken, the mark kept.
+    var gone: u32 = 0x1234;
+    try testing.expectEqual(errOf(.SRCH), lockPi(&gone));
+    try testing.expectEqual(@as(u32, 0x1234) | futex_waiters_bit, gone); // marked first, as Linux's
+    // A time that is none: `EINVAL`, before a word at 0 is read.
+    var bad: Timespec = .{ .sec = 0, .nsec = -1 };
+    try testing.expectEqual(errOf(.INVAL), sys6(.futex, 0, futex_lock_pi2, 0, @intFromPtr(&bad), 0, 0));
+    try testing.expectEqual(errOf(.INVAL), sys6(.futex, @intFromPtr(&gone), futex_lock_pi, 0, @intFromPtr(&bad), 0, 0));
+    // LOCK_PI's time is on the real clock, absolute.
+    _ = try ok(lockPi(&shared.word));
+    var r = try std.Thread.spawn(.{}, piTimesOutReal, .{&shared});
+    r.join();
+    try testing.expectEqual(errOf(.TIMEDOUT), shared.timed);
+    _ = try ok(unlockPi(&shared.word));
+    // A thread that exits holding a lock: its first waiter is handed it.
+    shared.word = 0;
+    var holder = try std.Thread.spawn(.{}, piExitsHolding, .{&shared});
+    sleepsMs(1);
+    try testing.expectEqual(@as(isize, 0), lockPi(&shared.word));
+    holder.join();
+    try testing.expectEqual(me | futex_waiters_bit, shared.word);
+    _ = try ok(unlockPi(&shared.word));
+    var died: u32 = futex_owner_died_bit;
+    try testing.expectEqual(@as(isize, 0), lockPi(&died));
+    try testing.expectEqual(futex_owner_died_bit | me, died);
+    // A chain of owners back to this thread: `EDEADLK`.
+    _ = try ok(lockPi(&shared.word));
+    var c = try std.Thread.spawn(.{}, piHoldsOtherThenWants, .{&shared});
+    sleepsMs(2);
+    try testing.expectEqual(errOf(.DEADLK), lockPi(&shared.other));
+    _ = try ok(unlockPi(&shared.word));
+    c.join();
+    try testing.expectEqual(@as(u32, 0), shared.other);
+}
+
+test "system-call mode: priority-inheritance futexes, as Linux's FUTEX_LOCK_PI and FUTEX_UNLOCK_PI" {
+    if (!supported or !tardis.syscallModeAvailable() or !tardis.syscallThreadsAvailable()) return error.SkipZigTest;
+    // With spurious wakeups, as every futex wait may have them.
+    try tardis.check(gpa, locksPi, .{ .iterations = 20, .mode = .syscalls });
+}

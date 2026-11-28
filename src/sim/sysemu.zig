@@ -263,6 +263,9 @@ pub fn dropNode(node: ?u16) void {
     for (&waiters) |*w| {
         if (node == null or w.node == node.?) w.* = .{};
     }
+    for (&pi_waiters) |*w| {
+        if (node == null or w.node == node.?) w.* = .{};
+    }
     dropBackings(node);
     for (&tables, 0..) |t, n| if (t) |table| if (node == null or node.? == n) table.crashed();
 }
@@ -784,6 +787,7 @@ pub fn resetRun() void {
     orphans = @splat(.{});
     ranges = @splat(.{});
     waiters = @splat(.{});
+    pi_waiters = @splat(.{});
     dropBackings(null);
     for (&tables) |t| if (t) |table| table.newRun();
 }
@@ -2442,7 +2446,10 @@ fn getdents(s: *Sim, fd: i32, buf_ptr: u64, len: u64) u64 {
 /// before 2.25), private or
 /// not, with `FUTEX_CLOCK_REALTIME`. A bitset is not compared and a
 /// requeue wakes instead of moving: both only add wakeups, which every
-/// futex caller must tolerate. Priority inheritance is below.
+/// futex caller must tolerate. Priority inheritance (revision 159) is
+/// `lockPi` and `unlockPi`; `FUTEX_WAIT_REQUEUE_PI` and
+/// `FUTEX_CMP_REQUEUE_PI` (a condition variable over a PI mutex) are not
+/// emulated.
 fn futex(s: *Sim, a: *const [6]u64) ?u64 {
     const futex_private = 128;
     const futex_clock_realtime = 256;
@@ -2458,6 +2465,10 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
         1, 10, 3 => 0, // a private wake looks for waiters and finds none
         // A shared one reads the word for its key, and faults.
         5 => if (op & futex_private == 0) fail(.FAULT) else wakeOp(s, 0, val, @truncate(a[3]), a[4], @truncate(a[5]), true),
+        // The PI calls read the word; LOCK_PI's and LOCK_PI2's time is
+        // looked at first.
+        6, 13 => if (a[3] != 0 and !validTimespec(a[3])) fail(.INVAL) else fail(.FAULT),
+        7, 8 => fail(.FAULT),
         else => null,
     };
     const ptr: *const u32 = @ptrFromInt(a[0]);
@@ -2478,6 +2489,19 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
         },
         1, 10 => futexWake(s, ptr, wakeCount(val)), // FUTEX_WAKE, FUTEX_WAKE_BITSET
         5 => wakeOp(s, a[0], val, @truncate(a[3]), a[4], @truncate(a[5]), op & futex_private != 0),
+        6, 8, 13 => { // FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI, FUTEX_LOCK_PI2
+            // LOCK_PI's time is absolute on the real clock; LOCK_PI2's on
+            // the monotonic one unless asked for the real.
+            const clock: Io.Clock = if (cmd == 6 or op & futex_clock_realtime != 0) .real else .awake;
+            var deadline: ?i128 = null;
+            if (cmd != 8 and a[3] != 0) {
+                const t = @as(*align(1) const Timespec, @ptrFromInt(a[3])).*;
+                if (t.sec < 0 or t.nsec < 0 or t.nsec >= std.time.ns_per_s) return fail(.INVAL);
+                deadline = @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+            }
+            return lockPi(s, @constCast(ptr), cmd == 8, clock, deadline);
+        },
+        7 => unlockPi(s, @constCast(ptr)), // FUTEX_UNLOCK_PI
         3, 4 => { // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE
             if (cmd == 4 and @atomicLoad(u32, ptr, .seq_cst) != @as(u32, @truncate(a[5]))) return fail(.AGAIN);
             // The waiters it would move to the second address are woken.
@@ -2486,6 +2510,180 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
         },
         else => null,
     };
+}
+
+// --- priority inheritance (revision 159) ------------------------------------------
+
+const futex_waiters: u32 = 0x8000_0000;
+const futex_owner_died: u32 = 0x4000_0000;
+const futex_tid_mask: u32 = 0x3fff_ffff;
+
+/// A task waiting in `FUTEX_LOCK_PI`: on which word, as which thread, in
+/// which order (Linux hands the lock to the waiter of highest priority,
+/// and among equals to the first; here all are equal).
+const PiWaiter = struct { used: bool = false, node: u16 = 0, word: usize = 0, tid: i32 = 0, order: u64 = 0 };
+/// As many as the other locks' waiters (`waiters_max`), and named as
+/// they are when full (`Sim.Limit.sys_lock_waiters`).
+pub const pi_waiters_max = waiters_max;
+threadlocal var pi_waiters: [pi_waiters_max]PiWaiter = @splat(.{});
+threadlocal var pi_order: u64 = 0;
+
+/// The calling thread's number as a PI futex word holds it: a simulated
+/// thread's own, or the process's first thread's (the host's), which
+/// every task that is not a simulated thread shares.
+fn piTid(s: *Sim) i32 {
+    return systhread.currentTid(s) orelse @bitCast(@as(u32, @truncate(syscalls.raw6(186, 0, 0, 0, 0, 0, 0))));
+}
+
+fn piAlive(s: *Sim, tid: i32) bool {
+    _ = s;
+    return systhread.tidAlive(tid) or tid == @as(i32, @bitCast(@as(u32, @truncate(syscalls.raw6(186, 0, 0, 0, 0, 0, 0)))));
+}
+
+fn piWaiting(word: usize, except: ?*const PiWaiter) bool {
+    for (&pi_waiters) |*w| {
+        if (w.used and w.word == word and w != except) return true;
+    }
+    return false;
+}
+
+/// Linux's deadlock check on the chain of owners (`rt_mutex`'s, with
+/// `max_lock_depth` 1024): the owner of `word` waits for a word whose
+/// owner waits ... for one this thread owns.
+fn piChainReaches(word: *const u32, tid: i32) bool {
+    var owner: i32 = @bitCast(@atomicLoad(u32, word, .seq_cst) & futex_tid_mask);
+    var depth: u32 = 0;
+    while (depth < 1024) : (depth += 1) {
+        if (owner == tid) return true;
+        const next = for (&pi_waiters) |*w| {
+            if (w.used and w.tid == owner) break w.word;
+        } else return false;
+        owner = @bitCast(@as(*const u32, @ptrFromInt(next)).* & futex_tid_mask);
+    }
+    return true;
+}
+
+/// `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2` and `FUTEX_TRYLOCK_PI`, as Linux's:
+/// a word with no owner is taken (an `FUTEX_OWNER_DIED` kept, waiters
+/// marked if any wait), one this thread owns is `EDEADLK`, one whose
+/// owner is gone is `ESRCH`, and otherwise the word is marked
+/// `FUTEX_WAITERS` and the call waits, in virtual time, until the lock is
+/// handed to it (`unlockPi`), or its time is up (`ETIMEDOUT`); a try is
+/// `EAGAIN`. A wait that would close a chain of owners back to this
+/// thread is `EDEADLK`. Divergences: every task that is not a simulated
+/// thread is the process's first thread, so two such tasks cannot hold
+/// and wait for one lock between them (`EDEADLK`); no priority is
+/// modelled, so the first waiter is the one handed the lock; a robust
+/// lock whose owner died is not marked `FUTEX_OWNER_DIED` (`set_robust_list`
+/// is not acted on), so the next locker gets `ESRCH` where Linux's gets
+/// the lock and glibc says `EOWNERDEAD`.
+fn lockPi(s: *Sim, word: *u32, try_only: bool, clock: Io.Clock, deadline: ?i128) u64 {
+    const tid = piTid(s);
+    var me: ?*PiWaiter = null;
+    defer if (me) |w| {
+        w.* = .{};
+    };
+    while (true) {
+        const w = @atomicLoad(u32, word, .seq_cst);
+        const owner: i32 = @bitCast(w & futex_tid_mask);
+        if (owner == tid) {
+            if (me != null) return 0; // handed over
+            return fail(.DEADLK);
+        }
+        if (owner == 0) {
+            var next = (w & futex_owner_died) | @as(u32, @bitCast(tid));
+            if (piWaiting(@intFromPtr(word), me)) next |= futex_waiters;
+            @atomicStore(u32, word, next, .seq_cst);
+            return 0;
+        }
+        // As Linux's `futex_lock_pi_atomic`, the word is marked before
+        // its owner is looked at: an `ESRCH`, a try that fails and a
+        // deadlock all leave it marked.
+        @atomicStore(u32, word, w | futex_waiters, .seq_cst);
+        if (!piAlive(s, owner)) return fail(.SRCH);
+        if (try_only) return fail(.AGAIN);
+        if (me == null) {
+            if (piChainReaches(word, tid)) return fail(.DEADLK);
+            me = for (&pi_waiters) |*slot| {
+                if (slot.used) continue;
+                pi_order += 1;
+                slot.* = .{ .used = true, .node = s.currentNode(), .word = @intFromPtr(word), .tid = tid, .order = pi_order };
+                break slot;
+            } else {
+                s.limitHit(.sys_lock_waiters, s.currentNode());
+                return fail(.NOLCK);
+            };
+        }
+        const marked = w | futex_waiters;
+        @atomicStore(u32, word, marked, .seq_cst);
+        var timeout: Io.Timeout = .none;
+        if (deadline) |d| {
+            if (nowNs(s, clock) >= d) return fail(.TIMEDOUT);
+            timeout = .{ .deadline = .{ .raw = .{ .nanoseconds = @intCast(d) }, .clock = clock } };
+        }
+        switch (s.futexWaitSyscall(word, marked, timeout)) {
+            .woken => {},
+            .timed_out => if (@atomicLoad(u32, word, .seq_cst) & futex_tid_mask != @as(u32, @bitCast(tid))) return fail(.TIMEDOUT),
+        }
+    }
+}
+
+/// `FUTEX_UNLOCK_PI`, as Linux's: `EPERM` unless this thread owns the
+/// word; the lock goes to the first waiter, with `FUTEX_WAITERS` always
+/// kept (`wake_futex_pi`), or with none the word is cleared.
+fn unlockPi(s: *Sim, word: *u32) u64 {
+    const tid = piTid(s);
+    const w = @atomicLoad(u32, word, .seq_cst);
+    if (w & futex_tid_mask != @as(u32, @bitCast(tid))) return fail(.PERM);
+    var first: ?*PiWaiter = null;
+    for (&pi_waiters) |*x| {
+        if (!x.used or x.word != @intFromPtr(word)) continue;
+        if (first == null or x.order < first.?.order) first = x;
+    }
+    const next = first orelse {
+        @atomicStore(u32, word, 0, .seq_cst);
+        s.yieldPoint();
+        return 0;
+    };
+    handOver(s, word, next);
+    s.yieldPoint();
+    return 0;
+}
+
+/// The lock of `word` to its waiter `next`, the word marked.
+fn handOver(s: *Sim, word: *u32, next: *const PiWaiter) void {
+    @atomicStore(u32, word, @as(u32, @bitCast(next.tid)) | futex_waiters, .seq_cst);
+    // Every waiter looks again: the one handed it finds itself the owner.
+    _ = s.futexWakeNoYield(word, std.math.maxInt(u32));
+}
+
+/// A simulated thread exits: each PI lock it holds that has a waiter goes
+/// to the first, as Linux's `exit_pi_state_list` and the waiter's
+/// `fixup_pi_owner` give it. One with no waiter keeps the gone thread's
+/// number, and the next to lock it gets `ESRCH`, as on Linux.
+/// (`set_robust_list` is accepted and not acted on: a robust mutex is not
+/// marked `FUTEX_OWNER_DIED` when its owner dies.)
+pub fn piThreadExit(s: *Sim, tid: i32) void {
+    var handed = true;
+    while (handed) {
+        handed = false;
+        for (&pi_waiters) |*w| {
+            if (!w.used) continue;
+            const word: *u32 = @ptrFromInt(w.word);
+            if (@atomicLoad(u32, word, .seq_cst) & futex_tid_mask != @as(u32, @bitCast(tid))) continue;
+            var first = w;
+            for (&pi_waiters) |*x| {
+                if (x.used and x.word == w.word and x.order < first.order) first = x;
+            }
+            handOver(s, word, first);
+            handed = true;
+        }
+    }
+}
+
+fn validTimespec(ptr: u64) bool {
+    const t = @as(*align(1) const Timespec, @ptrFromInt(ptr)).*;
+    return t.sec >= 0 and t.nsec >= 0 and t.nsec < std.time.ns_per_s;
 }
 
 /// How many a wake wakes: Linux counts up to the number as an `int`

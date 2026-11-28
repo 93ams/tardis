@@ -818,6 +818,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 158: descriptors passed through Unix-domain sockets in system-call mode.** `SCM_RIGHTS` on a pair and a connected Unix-domain socket, as Linux's: a reference taken at the send, attached to the message's first byte, received at the lowest free numbers by the read that reaches it (which stops there), `MSG_CTRUNC`, closed by a plain read or with the reading end.
 
+**Revision 159: priority-inheritance futexes in system-call mode.** `FUTEX_LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI` and `UNLOCK_PI` as Linux's (owner numbers, `FUTEX_WAITERS`, `EDEADLK` on a chain, hand-off in order, a lock handed on by a thread's exit); robust lists and the requeue calls are not done.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

@@ -5,6 +5,47 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 159 (core: priority-inheritance futexes in system-call mode)
+
+glibc's mutexes made with `PTHREAD_PRIO_INHERIT` lock through `FUTEX_LOCK_PI` and unlock through `FUTEX_UNLOCK_PI`. In system-call mode both were strays.
+
+**What it is** (`src/sim/sysemu.zig`, "priority inheritance"; `systhread.currentTid`, `tidAlive`, and `sysemu.piThreadExit` from a thread's exit). `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_TRYLOCK_PI` and `FUTEX_UNLOCK_PI`, as Linux's:
+- the word holds its owner's thread number;
+- a word with no owner is taken, keeping `FUTEX_OWNER_DIED`;
+- one this thread owns is `EDEADLK`;
+- otherwise the word is marked `FUTEX_WAITERS` before its owner is looked at. Then one whose owner is gone is `ESRCH`, a try is `EAGAIN`, and a wait that would close a chain of owners back to this thread is `EDEADLK` (`max_lock_depth` 1024).
+- A lock waits in virtual time until it is handed over, or until its time is up (`ETIMEDOUT`). `LOCK_PI`'s time is absolute on the real clock, `LOCK_PI2`'s on the monotonic one unless asked for the real.
+- Unlocking is `EPERM` unless this thread owns the word. The lock goes to the first waiter, with the mark always kept; with no waiter the word is cleared.
+- A thread that exits holding a lock hands it to the first waiter, as `exit_pi_state_list` does.
+- A bad time is `EINVAL` before the word is read; the real-time flag is `ENOSYS` but on `LOCK_PI2`.
+- A full table of waiters is named as `Sim.Limit.sys_lock_waiters`.
+
+**Tested** (`src/tests/sysmode_test.zig`), with simulated threads and spurious wakeups:
+- taking a free word; `EDEADLK`; `EPERM`;
+- two waiters each trying first (`EAGAIN`), then handed the lock in order, with the word marked each time;
+- a monotonic and a real-clock timeout;
+- `ESRCH`, the word marked; `EINVAL` before a word at 0;
+- `FUTEX_OWNER_DIED` kept;
+- a chain of owners giving `EDEADLK`;
+- a thread exiting with the lock handed to its waiter.
+
+**Review.** A fresh reviewer found five problems, all fixed and tested:
+- a full table returned `ENOLCK` without naming the limit; glibc ignores that error and goes on as if locked;
+- a thread exiting with the lock left its waiters waiting forever;
+- the mark was cleared on the last hand-off, where Linux keeps it;
+- the mark was not set on `ESRCH`, a failed try or a deadlock;
+- a word at 0 was `EFAULT` before a bad time was `EINVAL`.
+
+The test now runs with spurious wakeups and checks both tries.
+
+Verified: Linux (WSL2, kernel 6.18), all 41 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (84 of 84). Not run: release builds and `-Dsec`.
+
+**Limits.**
+- Tasks that are not simulated threads all have the host thread's number, so two of them cannot hold and wait for one PI lock between them (`EDEADLK`).
+- No priority is modelled: the first waiter is handed the lock.
+- `set_robust_list` is not acted on, so a robust lock whose owner died is not marked `FUTEX_OWNER_DIED`: the next locker gets `ESRCH` where Linux's gets the lock and glibc says `EOWNERDEAD`.
+- `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` (a condition variable over a PI mutex) are still strays.
+
 ## Revision 158 (core: descriptors passed through Unix-domain sockets in system-call mode)
 
 A program passes an open descriptor to another through a Unix-domain socket with `sendmsg` and `SCM_RIGHTS`: a server handing a client a file, or a supervisor handing a worker a listening socket. In system-call mode that was a stray.
