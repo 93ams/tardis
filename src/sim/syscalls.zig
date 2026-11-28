@@ -402,6 +402,75 @@ pub fn rawUntrapped(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64)
     return raw6(number, a, b, c, d, e, f);
 }
 
+/// `inner`, with each of its calls made untrapped (revision 169): the
+/// simulator's allocator, the one beneath `env.allocator` and the models.
+/// The code under test reaches it on its fiber, trapped, and an allocator
+/// shared by the process takes locks shared by the process (the testing
+/// allocator records a stack trace at each allocation and free, under
+/// `std.debug`'s lock on the program's debug information). In system-call
+/// mode a trapped futex call on such a lock is emulated in this worker's
+/// simulation. A real waiter on another worker was never woken by the
+/// emulated wake (it hung: gdb found a worker waiting on that lock, held
+/// by no thread); a run that waited there parked in the middle of an
+/// allocation, which a dropped task never finished (the testing allocator
+/// then found its metadata half written); and the emulated waits made a
+/// run differ from its repeat (`NonDeterministic`). Untrapped, they are
+/// the kernel's futexes, between real threads. An allocator call makes no
+/// emulated call and so never switches fibers: the selector is the fiber's
+/// again before another task runs. `inner` must outlive it.
+///
+/// Locks the code under test itself shares across workers (an allocator
+/// it uses directly, such as `std.testing.allocator`, or a C library's)
+/// are the code's: their futex calls are emulated, and with several
+/// workers they can hang the same way (revision 165's limit).
+pub fn untrappedAllocator(inner: *const std.mem.Allocator) std.mem.Allocator {
+    if (!supported) return inner.*;
+    return .{ .ptr = @constCast(inner), .vtable = &untrapped_vtable };
+}
+
+const untrapped_vtable: std.mem.Allocator.VTable = .{
+    .alloc = Untrapped.alloc,
+    .resize = Untrapped.resize,
+    .remap = Untrapped.remap,
+    .free = Untrapped.free,
+};
+
+const Untrapped = struct {
+    const Alignment = std.mem.Alignment;
+
+    fn of(ctx: *anyopaque) *const std.mem.Allocator {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+        const saved = selector;
+        @atomicStore(u8, &selector, allow, .seq_cst);
+        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        return of(ctx).rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {
+        const saved = selector;
+        @atomicStore(u8, &selector, allow, .seq_cst);
+        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        return of(ctx).rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const saved = selector;
+        @atomicStore(u8, &selector, allow, .seq_cst);
+        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        return of(ctx).rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
+        const saved = selector;
+        @atomicStore(u8, &selector, allow, .seq_cst);
+        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        of(ctx).rawFree(memory, alignment, ra);
+    }
+};
+
 /// The thread is crashing (`crash.zig`): its system calls, the report's
 /// and the standard handler's after it, go to the kernel from here on.
 pub fn allowForCrash() void {
@@ -692,6 +761,16 @@ pub fn available() bool {
 /// scheduler saves it before a switch and restores it after.
 pub inline fn selectorSave() u8 {
     return if (supported) selector else allow;
+}
+
+/// The thread's calls go to the kernel until `selectorRestore` of what
+/// this returns: for harness code on the code under test's fiber that
+/// takes a lock the process shares (`untrappedAllocator`). It must not
+/// switch fibers meanwhile.
+pub inline fn untrap() u8 {
+    const saved = selectorSave();
+    selectorRestore(allow);
+    return saved;
 }
 
 pub inline fn selectorRestore(value: u8) void {

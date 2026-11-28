@@ -24,6 +24,37 @@ It shares the node's file system, page cache, network address and heap. `env.kil
 
 A second fresh reviewer, on the exit, found the reaper's spawn from a finishing task, the paths to it, a kill while an exit runs and a crash of the node sound. It found, and these were fixed: handing over a priority-inheriting futex at a kill could pick a dropped thread's own wait and loop for ever, as the process's waits were cleared only by its exit (they now end before its threads are dropped, and a hand-over never goes back to the exiting thread); clearing a killed task's signal mask wrote past the table for a task id from 256; a process whose last task returned with every task slot taken closed nothing (its last task now closes what it had open itself); a second kill of a process whose exit had run started another; the doc promised a futex hand-over for a process's first task, which has none. A test now has the body's connection to a killed process read end of file.
 
+## Revision 169 (core: system-call mode on several workers no longer hangs or fails at random: the simulator's allocations untrapped, the vDSO held for the campaign)
+
+Revision 165's test of system-call mode on four workers hung in about half its runs, failed some others as `NonDeterministic`, and once ended with the testing allocator reporting corrupted metadata. That happened with or without `TARDIS_TRAP_SYSCALLS`.
+
+**Why.** The simulator allocates on the code under test's fiber: `env.allocator`'s arena grows, and a crash rebuilds the file system's state. That fiber's system calls are trapped. The testing allocator records a stack trace at each allocation and free, and unwinding takes `std.debug`'s lock on the program's debug information, which the whole process shares. A trapped futex call on that lock was emulated in one worker's simulation:
+- a real waiter on another worker was never woken by the emulated wake. gdb found a worker blocked on that lock in `Sim.create`, and no thread holding it;
+- a run that waited there parked in the middle of an allocation, which a dropped task never finished;
+- the emulated waits made a run differ from its repeat.
+
+**Fix, allocations** (`src/sim/syscalls.zig`, `src/sim/Sim.zig`, `src/sim/alloc.zig`).
+- `Sim.create` wraps the allocator it is given in `syscalls.untrappedAllocator`, which makes each allocator call with the trap off. Everything the simulator allocates goes through it: the models, `env.allocator`'s arena, the promises list.
+- An allocator call makes no emulated call and so switches no fibers; the selector is the fiber's again before another task runs.
+- `env.allocator`'s leak tracking unwinds the stack untrapped too.
+
+**A second cause: the vDSO.** With the first fix, the guided-exploration test on several workers still failed now and then as `NonDeterministic`, as it did before it (3 of 10 runs).
+- Each system-call-mode run makes the vDSO inaccessible when no other run has (`vdso.begin`, revision 78). The protection is the process's.
+- A worker's thread that was inside a vDSO function at that moment (its harness reading the clock between runs) faulted in the middle of it. `vdso.zig` then lifts the protection, and every run that ends meanwhile fails with `StraySyscall`.
+- In a guided campaign such a run is the lowest failure, and it passes when run again: `NonDeterministic`. In a random campaign it is the reported failure.
+- Debug prints over 10 runs of the guided test found 6 lifts and 10 runs failed with `StraySyscall` on the workers.
+
+**Fix, vDSO** (`src/root.zig`, `src/sim/vdso.zig`). A campaign on several worker threads in system-call mode holds the vDSO's protection from before its helper threads exist until after they are joined (`holdVdso`, `vdso.hold`). It is first taken while the campaign's thread is its only one, and no run's start takes it meanwhile. A lift that still happens, from a run's own read of the image, is undone when the next run starts with no other going, so it fails only the runs it overlapped, as before (found by review: the first draft kept a lift until the campaign ended). With it, the same prints over 10 runs found no lift and no `StraySyscall`.
+
+**Evidence** (`src/tests/sysmode_test.zig`).
+- Revision 165's test on four workers: 16 of 16 runs pass, where 8 of 16 had hung.
+- A new test crashes and reboots eight times a run, 100 runs on four workers. Without the fix it hung in 10 of 10 runs (120 s timeout); with it, all 10 pass in under a second each.
+- The guided test, run alone: 20 of 20 (two builds, 10 runs each), where 7 of 10 had passed.
+
+**Not fixed.** Locks the code under test itself shares across workers are its own: an allocator it uses directly (`std.testing.allocator`), or a C library's. Their futex calls are emulated, and with several workers they can hang the same way. Revision 165 records this for C libraries; it holds for any allocator shared by the process. A simulated thread runs on its own thread pointer, so the wrapper cannot reach the trap's selector from one; the simulator is not called from such threads.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries with and without `TARDIS_TRAP_SYSCALLS`, and all 42 again built with `-Dsec`, both ways; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (86 of 86). Not run: release builds.
+
 ## Revision 168 (core and tardis_sec: security findings in the trace)
 
 A run that `tardis_sec` failed left one `note` in its Chrome trace: the node, the CWE and a label of 40 bytes at most; what the finding was stayed in the layer's report. Each finding of the run is now an event of its own, `security_finding`, on a track named `security layer`, at the virtual time the layer saw it, with its CWE, its kind and the sentence the SARIF carries (the sink, the nodes, the offset, the two tasks of a race); findings dropped past the layer's limit are counted in a last event. The seam has a new optional hook, `trace_findings`, that writes them when the trace is written (`TARDIS_TRACE_DIR`, `traceJson`); a layer without it gives the trace as before. `Trace.writeChromeTrace` takes the extra writer. docs/trace.md, plan3.md C9. Test in `pillar1_test.zig`: the trace of a run that logs a key parses, has the track, and has one CWE-200 finding of kind `secret` within the run's time.

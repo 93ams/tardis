@@ -2877,8 +2877,29 @@ fn ParallelWorker(comptime body: fn (*Env) anyerror!void) type {
 /// Runs the campaign on `options.workers` threads. Returns the lowest
 /// failing iteration, or null after merging the workers' assertion catalogs
 /// into `s`.
+/// System-call mode on several worker threads: the vDSO is protected from
+/// before the helper threads exist until after they are joined (revision
+/// 169). Each run protects it when no other run has (`vdso.begin`), which
+/// the process's other threads see at once; a worker's thread that was
+/// inside a vDSO function at that moment (its harness reading the clock
+/// between runs) faulted in the middle of it, the protection was lifted,
+/// and every run that ended meanwhile failed with `StraySyscall` (a guided
+/// campaign then reported `NonDeterministic`: the run passed when it was
+/// run again). Held for the whole campaign, it is first taken while this
+/// is the campaign's only thread. A lift that does happen (a run's own
+/// read of the image) is undone at the next run that starts while no other
+/// is going (`vdso.begin`). True if it must be given back (`vdso.unhold`).
+fn holdVdso(options: Options) bool {
+    if (!syscalls.supported or options.mode != .syscalls) return false;
+    // The unwinder's first use reads the vDSO's headers (as in `runOnce`).
+    syscalls.warmUnwinder();
+    return tsc.install() and vdso.hold();
+}
+
 fn runParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options) !?u32 {
     const workers = options.workers;
+    const vdso_held = holdVdso(options);
+    defer if (vdso_held) vdso.unhold();
     var shared: ParallelShared = .{};
     const catalogs = try gpa.alloc(oracle.Entry, @as(usize, workers) * options.limits.assertions_max);
     defer gpa.free(catalogs);
@@ -3039,6 +3060,10 @@ fn GuidedWorker(comptime body: fn (*Env) anyerror!void) type {
 
 fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) !void {
     const workers = options.workers;
+    // Before the helpers are spawned, given back after they are joined
+    // (defers run last to first).
+    const vdso_held = holdVdso(options);
+    defer if (vdso_held) vdso.unhold();
     const epoch: u32 = @max(options.epoch_iterations, 1);
     var g = try Guided.init(gpa, options, keep);
     defer g.deinit(gpa, options, keep);

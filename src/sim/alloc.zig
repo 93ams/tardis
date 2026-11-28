@@ -24,6 +24,7 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const decide = @import("decide.zig");
 const seam = @import("sec_seam.zig");
+const syscalls = @import("syscalls.zig");
 
 pub const redzone_bytes = seam.redzone_bytes;
 /// Freed blocks held back from reuse, per node.
@@ -218,6 +219,10 @@ pub const SutAllocator = struct {
         var l: Live = .{ .len = len, .order = s.track_order, .stack = undefined, .depth = 0 };
         s.track_order += 1;
         if (unwind_stacks and std.options.allow_stack_tracing) {
+            // Untrapped: the unwind takes `std.debug`'s lock, the process's
+            // (`syscalls.untrappedAllocator`, revision 169).
+            const saved = syscalls.untrap();
+            defer syscalls.selectorRestore(saved);
             const t = std.debug.captureCurrentStackTrace(.{ .first_address = ret_addr }, &l.stack);
             l.depth = @intCast(t.return_addresses.len);
         }

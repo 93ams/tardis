@@ -24,7 +24,11 @@
 //! the run's later vDSO reads are the host's again, which `end` reports
 //! (the run fails with `StraySyscall`). The same for a read of the image
 //! itself: the symbol lookups of Zig and of libc are made before the
-//! protection begins, so that does not come from them.
+//! protection begins, so that does not come from them. A campaign on
+//! several worker threads holds the protection from before its helper
+//! threads start (`hold`, revision 169), so that a run's start does not
+//! catch another worker's thread inside the vDSO; a lift then lasts until
+//! the next run that starts while no other is going.
 //!
 //! Linux on x86_64 only.
 
@@ -56,8 +60,11 @@ var text_start: usize = 0;
 var text_len: usize = 0;
 /// 0: not looked up, 1: being looked up, 2: done.
 var looked_up: std.atomic.Value(u8) = .init(0);
-/// Runs that want the protection on. The first protects, the last lifts.
+/// Runs, and campaigns holding it (`hold`), that want the protection on.
+/// The first protects, the last lifts.
 var users: std.atomic.Value(u32) = .init(0);
+/// Of `users`, the runs (`begin`). Under `protect_lock`.
+var runs: u32 = 0;
 var protect_lock: std.atomic.Value(bool) = .init(false);
 /// The process has a vDSO, whether or not its functions were found.
 var image_present = false;
@@ -173,12 +180,21 @@ pub fn begin() bool {
     if (builtin.link_libc) _ = std.c.clock_gettime(.MONOTONIC, &ts);
     lock();
     defer unlock();
-    if (users.load(.monotonic) == 0) {
-        lifted.store(false, .monotonic);
-        if (!mprotect(prot_none)) return false;
-        protected_now.store(true, .release);
+    // Protected anew when nothing else wants it, and also when only a
+    // campaign holds it and it was lifted since (no run is going whose
+    // reads the lift touched).
+    if (users.load(.monotonic) == 0 or (runs == 0 and lifted.load(.monotonic))) {
+        if (!protect()) return false;
     }
     _ = users.fetchAdd(1, .monotonic);
+    runs += 1;
+    return true;
+}
+
+fn protect() bool {
+    lifted.store(false, .monotonic);
+    if (!mprotect(prot_none)) return false;
+    protected_now.store(true, .release);
     return true;
 }
 
@@ -188,6 +204,38 @@ pub fn end() bool {
     if (!supported or text_len == 0) return false;
     lock();
     defer unlock();
+    runs -= 1;
+    return release();
+}
+
+/// A campaign on several worker threads (revision 169): the protection is
+/// on from here until `unhold`, so that no run's `begin` makes it on while
+/// another worker's thread may be inside the vDSO. Called while the
+/// campaign's thread is its only one. False if there is nothing to protect.
+pub fn hold() bool {
+    if (!supported) return false;
+    lookUp();
+    if (text_len == 0) return false;
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    if (builtin.link_libc) _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    lock();
+    defer unlock();
+    if (users.load(.monotonic) == 0) {
+        if (!protect()) return false;
+    }
+    _ = users.fetchAdd(1, .monotonic);
+    return true;
+}
+
+pub fn unhold() void {
+    if (!supported or text_len == 0) return;
+    lock();
+    defer unlock();
+    _ = release();
+}
+
+fn release() bool {
     const was_lifted = lifted.load(.monotonic);
     if (users.fetchSub(1, .monotonic) == 1 and !was_lifted) {
         protected_now.store(false, .release);

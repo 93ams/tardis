@@ -832,6 +832,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 168: security findings in the trace.** Each finding of a run is a `security_finding` event on its own track, at its time, with CWE, kind and the SARIF sentence (seam hook `trace_findings`; plan3.md C9).
 
+**Revision 169: system-call mode on several workers, fixed.** The simulator's allocator, and `env.allocator`'s leak tracking, run with the trap off. The testing allocator's lock on the program's debug information, shared by the process, had its futex calls emulated in one worker's simulation, so a several-worker campaign hung or corrupted the allocator. A several-worker campaign holds the vDSO's protection throughout: a run taking it while another worker's thread was inside the vDSO lifted it, and runs failed with `StraySyscall` or `NonDeterministic`. Revision 165's four-worker test passes 16 of 16; a new crash test hung 10 of 10 without the fix.
+
 **Revision 170: several processes on one node.** `Env.spawnProcess`/`killProcess`/`processAlive`: per-process descriptor numbers, `getpid` and POSIX lock owner in system-call mode; a kill closes the process's descriptors and leaves the page cache and the node's other processes running (zusql R2).
 
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.

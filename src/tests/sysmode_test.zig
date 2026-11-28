@@ -7354,6 +7354,28 @@ test "system-call mode: a TCP echo, a pipe and a thread pass on several workers"
     if (tardis.syscallThreadsAvailable()) try tardis.check(gpa, locksPi, .{ .iterations = 20, .mode = .syscalls, .workers = 3 });
 }
 
+/// Crashes, each of which rebuilds the file system's state with the
+/// simulator's allocator, on the code under test's fiber.
+fn crashesOften(env: *Env) !void {
+    var block: [256]u8 = @splat('c');
+    for (0..8) |i| {
+        const f = try open("c", o_creat | o_rdwr);
+        try writeAll(f, block[0 .. 16 + 16 * i]);
+        try fsync(f);
+        close(f);
+        try env.crashAndReboot(.power_loss);
+    }
+}
+
+test "system-call mode: crashes on four workers at once pass, and do not hang" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    // The testing allocator takes `std.debug`'s lock at every allocation
+    // and free. Trapped, its futex calls were emulated in one worker's
+    // simulation, and a waiter on another worker hung (revision 169): a
+    // regression shows as a hang, which the run's timeout catches.
+    try tardis.check(gpa, crashesOften, .{ .iterations = 100, .mode = .syscalls, .workers = 4 });
+}
+
 /// Guided exploration on a body whose system calls go further as its input
 /// opens a four-digit lock, a 1-in-16 choice at each step (one run in
 /// 65,536 at random): each step reached is a coverage point, and the

@@ -305,7 +305,11 @@ const PendingStore = struct { addr: usize, bits: u64, size: u8 };
 
 threadlocal var tls_sim: ?*Sim = null;
 
+/// `gpa_given`, its calls made untrapped (`syscalls.untrappedAllocator`,
+/// revision 169).
 gpa: Allocator,
+/// The allocator `create` was given.
+gpa_given: Allocator,
 config: Config,
 
 decider: decide.Decider,
@@ -488,7 +492,7 @@ procs: [procs_max]Proc,
 boot_count: u32,
 crash_count: u32,
 
-pub fn create(gpa: Allocator, config: Config) !*Sim {
+pub fn create(given: Allocator, config: Config) !*Sim {
     if (!fiber.supported) return error.FibersUnsupported;
     const limits = config.limits;
     assert(limits.tasks_max >= 1);
@@ -498,8 +502,12 @@ pub fn create(gpa: Allocator, config: Config) !*Sim {
     assert(limits.fiber_stack_bytes >= 16 * 1024);
     assert(limits.fiber_stack_bytes % 16 == 0);
 
-    const s = try gpa.create(Sim);
-    errdefer gpa.destroy(s);
+    const s = try given.create(Sim);
+    errdefer given.destroy(s);
+    s.gpa_given = given;
+    // Everything the simulator allocates, during a run on the code under
+    // test's fiber too, is allocated untrapped.
+    const gpa = syscalls.untrappedAllocator(&s.gpa_given);
     s.gpa = gpa;
     s.config = config;
     s.decider = .init(0);
@@ -686,7 +694,8 @@ pub fn destroy(s: *Sim) void {
     gpa.free(s.nodes);
     gpa.free(s.catalog_storage);
     gpa.free(s.trace_ring);
-    gpa.destroy(s);
+    const given = s.gpa_given;
+    given.destroy(s);
 }
 
 pub fn io(s: *Sim) Io {
