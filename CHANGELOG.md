@@ -5,6 +5,39 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 163 (core: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode)
+
+These open flags were ignored in system-call mode: a symbolic link was followed under `O_NOFOLLOW`, a write under `O_SYNC` was as durable as any other, and an `O_PATH` descriptor could read. Programs that rely on them were not tested: a database that opens its log `O_DSYNC`, a tool that walks a tree with `O_NOFOLLOW|O_DIRECTORY`, Rust's and glibc's `O_PATH` descriptors.
+
+**What it is** (`src/sim/sysemu.zig`, `open`, `writeFrom`, `misaligned`, `lastIsLink`, `fcntl`; three fields on the VFS handle, `src/model/vfs.zig`). As Linux's:
+- `O_NOFOLLOW` refuses a symbolic link as the last component (`ELOOP`); with `O_CREAT|O_EXCL`, `EEXIST` comes first. The last component is looked up in the file system itself, so the flag draws nothing and adds no scheduling point.
+- `O_SYNC` and `O_DSYNC` make every write a write and an `fsync` (or `fdatasync`), through the simulator's own sync: a power loss keeps what a write returned, and a sync's failure is the write's.
+- `O_DIRECT` asks that a transfer's buffer, length and offset be on 512-byte blocks, or `EINVAL`. An appending write's offset is the end; a read at or past the end returns 0.
+- `O_PATH` gives a descriptor that names the file, follows a link to get there, and is a directory to be relative to. It takes `close`, `fstat`, `dup` and `fcntl`'s descriptor calls; any other call on it, a mapping included, is `EBADF`.
+- `F_GETFL` shows the flags; `F_SETFL` changes `O_APPEND` and `O_DIRECT` only.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- `ELOOP` and `EEXIST`; a link on the way followed;
+- `F_GETFL` and `F_SETFL`;
+- the `O_DIRECT` alignment refusals, an aligned write and read, an appending write at an unaligned end, a read past the end;
+- `O_PATH`'s refusals of reading, writing, `fsync`, `lseek`, `flock`, `fchmod`, `ftruncate` and `getdents64`, its `fstat`, being relative to it, and following links;
+- on ext4, an `O_SYNC` write kept by a power loss with no `fsync`, where a plain write is lost in some of the 50 runs.
+
+**Review.** A fresh reviewer found these, fixed and tested:
+- `O_PATH` alone on a link was a stray, where Linux follows it;
+- an `O_PATH` descriptor was accepted by `fsync`, `lseek`, `getdents64`, `flock`, `fchmod`, `ioctl`, locks and mappings;
+- `O_PATH` of a `/proc` file or the random device gave a readable descriptor (now a stray);
+- `O_DIRECT` looked at the position for an appending write, and refused a read past the end;
+- the `O_NOFOLLOW` look-up went through the simulator's own `stat`, which added a scheduling point and an event to every such open, and would have changed replay for programs that already pass the flag.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries, and SQLite 8 of 8; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (86 of 86). Not run: release builds.
+
+**Limits.**
+- An `O_SYNC` write syncs the whole file, where Linux's syncs the range written: an earlier unsynced write elsewhere in the file is kept by the crash too.
+- An `O_DIRECT` read into a hole is checked for alignment.
+- Programs that open with `O_SYNC` or `O_DSYNC` now draw the syncs' faults, so their old replay tokens change.
+- Not done (stray): `O_PATH|O_NOFOLLOW` of a symbolic link (a descriptor of the link itself), and `O_PATH` of a `/proc` file or the random device.
+
 ## Revision 161 (core: a non-blocking connect into a partition goes on in the background in system-call mode)
 
 In system-call mode a non-blocking `connect` completed inside the call, which POSIX allows. Into a partition that meant the calling thread waited until the way healed or the model's connect timeout passed (10 seconds). An event loop on that thread, tokio's or libuv's, stood still meanwhile. Revision 153 left this open.

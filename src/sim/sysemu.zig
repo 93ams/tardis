@@ -36,7 +36,29 @@
 //! directory 0755, owned by user 1000; `fchmod` and `fchown` succeed and
 //! change nothing), record locks (`fcntl` grants every one: POSIX record
 //! locks never conflict inside one process, and the simulation is one
-//! process), `O_NOFOLLOW`, `O_PATH`, `O_DIRECT`, `O_SYNC`.
+//! process).
+//!
+//! Open flags (revision 163): `O_NOFOLLOW` refuses a symbolic link as the
+//! last component (`ELOOP`; with `O_CREAT|O_EXCL`, `EEXIST` comes first);
+//! `O_SYNC` and `O_DSYNC` make every write a write and an `fsync` (or
+//! `fdatasync`), through the simulator's own sync, so a crash keeps what a
+//! write returned, and a sync's failure is the write's; `O_DIRECT` asks
+//! that a transfer's buffer, length and offset be aligned to 512 bytes
+//! (`EINVAL`), and changes nothing else (the bytes are no more durable
+//! for it: the device's cache still needs a sync); `O_PATH` gives a
+//! descriptor that names the file, to be `fstat`ed, closed and been
+//! relative to, and refuses reading and writing (`EBADF`). `F_GETFL`
+//! shows them; `F_SETFL` changes `O_APPEND` and `O_DIRECT` only, as
+//! Linux's. An `O_PATH` descriptor takes `close`, `fstat`, `dup` and
+//! `fcntl`'s descriptor calls, and is a directory to be relative to; any
+//! other call on it is `EBADF`. `O_NOFOLLOW` looks the last component up
+//! in the file system itself, so it draws nothing and adds no scheduling
+//! point. Divergences: an `O_SYNC` write syncs the whole file, where
+//! Linux's syncs the range written (an earlier unsynced write elsewhere
+//! in the file is kept by the crash too); an `O_DIRECT` read into a hole
+//! is checked for alignment, where Linux's is not. Not done (stray): `O_PATH`
+//! with `O_NOFOLLOW` of a symbolic link (a descriptor of the link
+//! itself), and `O_PATH` of a `/proc` file or the random device.
 //!
 //! Open-file-description locks (`F_OFD_SETLK`, `F_OFD_SETLKW`,
 //! `F_OFD_GETLK`, revision 122) are modelled: they belong to the open
@@ -128,6 +150,13 @@ const o_excl = 0o200;
 const o_trunc = 0o1000;
 const o_append = 0o2000;
 const o_directory = 0o200000;
+const o_nofollow = 0o400000;
+const o_dsync = 0o10000;
+const o_sync = 0o4010000; // __O_SYNC | O_DSYNC
+const o_direct = 0o40000;
+const o_path = 0o10000000;
+/// The logical block size an `O_DIRECT` transfer must be aligned to.
+const direct_align = 512;
 const o_tmpfile = 0o20000000;
 
 /// The largest count one `read` or `write` transfers, as in the kernel.
@@ -879,6 +908,17 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         // Calls on a descriptor: only on one of ours.
         0, 1, 3, 5, 8, 16, 17, 18, 19, 20, 32, 72, 73, 74, 75, 77, 91, 93, 217, 295, 296 => {
             if (!simulated(fd)) return null;
+            // An `O_PATH` descriptor: `close`, `fstat`, `dup` and `fcntl`'s
+            // descriptor calls; any other call is `EBADF`, as Linux's
+            // `fdget` refuses it.
+            if (handleOf(s, fd)) |h| if (h.path_only) switch (number) {
+                3, 5, 32 => {},
+                72 => switch (@as(u32, @truncate(a[1]))) {
+                    0, 1, 2, 3, 1030 => {},
+                    else => return fail(.BADF),
+                },
+                else => return fail(.BADF),
+            };
             if (number == 16) return ioctl(s, fd, @truncate(a[1]));
             // A duplicate of the random device is not emulated.
             const dups_it = number == 32 or (number == 72 and (@as(u32, @truncate(a[1])) == 0 or @as(u32, @truncate(a[1])) == 1030));
@@ -1159,8 +1199,14 @@ fn libcProbe(path: []const u8) bool {
     return false;
 }
 
-fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32) ?u64 {
+fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
     const path = cstr(path_ptr) orelse return fail(.FAULT);
+    // `O_PATH` takes no other flag but `O_DIRECTORY`, `O_NOFOLLOW` and
+    // `O_CLOEXEC`: Linux ignores the rest, and opens nothing for reading.
+    const flags = if (flags_in & o_path != 0) flags_in & (o_path | o_directory | o_nofollow) else flags_in;
+    // A path descriptor of a `/proc` file or the random device, which the
+    // file system does not hold: not done.
+    if (flags & o_path != 0 and (procIndex(path) != null or isRandomDevice(path) or libcProbe(path))) return null;
     if (flags & (o_accmode | o_creat) == 0 and libcProbe(path)) return fail(.NOENT);
     // A `/proc` file the simulation answers, opened for reading.
     if (procIndex(path)) |which| {
@@ -1178,6 +1224,12 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32) ?u64 {
     if (acc == o_accmode) return fail(.INVAL);
     if (acc == 0 and flags & o_creat == 0 and isRandomDevice(path)) return @as(u32, @bitCast(random_fd));
     if (flags & o_tmpfile != 0) return fail(.OPNOTSUPP);
+    // The last component a symbolic link: `ELOOP` with `O_NOFOLLOW`
+    // (`O_CREAT|O_EXCL` never follows one, and says `EEXIST`).
+    if (flags & o_nofollow != 0 and !(flags & o_creat != 0 and flags & o_excl != 0) and lastIsLink(s, dirfd, path)) {
+        // A descriptor of the link itself (`O_PATH|O_NOFOLLOW`): not done.
+        return if (flags & o_path != 0) null else fail(.LOOP);
+    }
     var handle: Io.File.Handle = undefined;
     if (flags & o_creat != 0) {
         if (flags & o_directory != 0) return fail(.INVAL);
@@ -1219,11 +1271,31 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32) ?u64 {
             return fail(errnoOf(err));
         };
     }
-    if (flags & o_append != 0) if (s.vfs.handle(@bitCast(@as(i32, handle)))) |h| {
-        h.append = true;
-    } else |_| {};
+    if (s.vfs.handle(@bitCast(@as(i32, handle)))) |h| {
+        h.append = flags & o_append != 0;
+        h.sync_writes = if (flags & o_sync == o_sync) .all else if (flags & o_dsync != 0) .data else .none;
+        h.direct = flags & o_direct != 0;
+        if (flags & o_path != 0) {
+            h.path_only = true;
+            h.readable = false;
+            h.writable = false;
+        }
+    } else |_| {}
     if (flags & o_trunc != 0) resizeNode(s);
     return fdFromHandle(handle);
+}
+
+/// Whether the last component of `path` is a symbolic link, looked up
+/// in the node's file system itself: no scheduling point, no event, no
+/// fault, so a program that passes `O_NOFOLLOW` runs as it did before the
+/// flag was looked at (revision 163).
+fn lastIsLink(s: *Sim, dirfd: i32, path: []const u8) bool {
+    const base: vfs_mod.InodeId = if (dirfd == at_fdcwd or dirfd == root_fd or (path.len > 0 and path[0] == '/'))
+        vfs_mod.root_inode
+    else
+        (handleOf(s, dirfd) orelse return false).inode;
+    const ino = s.vfs.lookupEx(base, path, false) catch return false;
+    return s.vfs.inodes[ino].kind == .symlink;
 }
 
 fn isDirHandle(s: *Sim, handle: Io.File.Handle) bool {
@@ -1364,6 +1436,7 @@ fn read(s: *Sim, fd: i32, buf_ptr: u64, len: u64, offset: ?u64) u64 {
 }
 
 fn readInto(s: *Sim, fd: i32, bufs: []const []u8, offset: ?u64) u64 {
+    if (misaligned(s, fd, @ptrCast(bufs), offset, .read)) return fail(.INVAL);
     // What was stored into a mapping is what a read sees.
     if (backingFor(s, fd)) |b| _ = syncOut(s, b);
     const io = s.io();
@@ -1389,6 +1462,37 @@ fn write(s: *Sim, fd: i32, buf_ptr: u64, len: u64, offset: ?u64) u64 {
 }
 
 fn writeFrom(s: *Sim, fd: i32, bufs: []const []const u8, offset: ?u64) u64 {
+    if (misaligned(s, fd, @ptrCast(bufs), offset, .write)) return fail(.INVAL);
+    const rc = writeFromUnsynced(s, fd, bufs, offset);
+    if (@as(i64, @bitCast(rc)) <= 0) return rc;
+    // `O_SYNC`, `O_DSYNC`: the write is synced before it returns; a sync
+    // that fails fails the write (Linux's `generic_write_sync`).
+    const kind = (handleOf(s, fd) orelse return rc).sync_writes;
+    if (kind != .none) {
+        const synced = fsync(s, fd, kind == .data);
+        if (synced != 0) return synced;
+    }
+    return rc;
+}
+
+/// `O_DIRECT`: a transfer whose buffers, lengths or offset are not on the
+/// device's logical blocks is refused, as ext4's and XFS's are. An
+/// appending write's offset is the file's end (where Linux checks it); a
+/// read at or past the end returns 0 unchecked.
+fn misaligned(s: *Sim, fd: i32, bufs: []const []const u8, offset: ?u64, direction: Direction) bool {
+    const h = handleOf(s, fd) orelse return false;
+    if (!h.direct) return false;
+    const size = s.vfs.inodes[h.inode].cur_len_bytes;
+    const at = if (direction == .write and h.append) size else offset orelse h.pos;
+    if (direction == .read and at >= size) return false;
+    if (at % direct_align != 0) return true;
+    for (bufs) |b| {
+        if (@intFromPtr(b.ptr) % direct_align != 0 or b.len % direct_align != 0) return true;
+    }
+    return false;
+}
+
+fn writeFromUnsynced(s: *Sim, fd: i32, bufs: []const []const u8, offset: ?u64) u64 {
     const io = s.io();
     const f = fileOf(fd);
     // A mapping of the file keeps what was stored into it elsewhere, and
@@ -1703,6 +1807,7 @@ fn mapFile(s: *Sim, a: *const [6]u64) ?u64 {
     if (!simulated(fd) or fd == random_fd) return null;
     if (fd == root_fd) return fail(.NODEV);
     const h = handleOf(s, fd) orelse return fail(.BADF);
+    if (h.path_only) return fail(.BADF);
     if (s.vfs.inodes[h.inode].kind != .file) return fail(.NODEV);
     const prot = a[2];
     const flags = a[3];
@@ -1779,10 +1884,19 @@ fn fcntl(s: *Sim, fd: i32, cmd: u32, arg: u64) ?u64 {
         3 => { // F_GETFL
             var flags: u64 = if (h.readable and h.writable) 2 else if (h.writable) 1 else 0;
             if (h.append) flags |= o_append;
+            if (h.direct) flags |= o_direct;
+            switch (h.sync_writes) {
+                .none => {},
+                .data => flags |= o_dsync,
+                .all => flags |= o_sync,
+            }
+            if (h.path_only) return o_path; // Linux shows nothing else
             return flags | 0o100000; // O_LARGEFILE
         },
-        4 => { // F_SETFL
+        4 => { // F_SETFL: `O_APPEND` and `O_DIRECT`; `O_SYNC` stays as opened
+            if (h.path_only) return fail(.BADF);
             h.append = arg & o_append != 0;
+            h.direct = arg & o_direct != 0;
             return 0;
         },
         36, 37, 38 => return ofdLock(s, fd, cmd, arg), // F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW

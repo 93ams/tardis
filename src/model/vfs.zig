@@ -223,6 +223,13 @@ pub const Handle = struct {
     /// System-call mode (`sysemu.zig`): opened with `O_APPEND`, so every
     /// write goes to the end of the file.
     append: bool = false,
+    /// System-call mode: opened with `O_DSYNC` (`data`) or `O_SYNC`
+    /// (`all`), so every write is followed by a sync of that kind.
+    sync_writes: enum(u2) { none, data, all } = .none,
+    /// System-call mode: `O_DIRECT`, so a transfer must be aligned.
+    direct: bool = false,
+    /// System-call mode: `O_PATH`, a descriptor only to name the file.
+    path_only: bool = false,
     /// System-call mode: where a `getdents64` listing has got to (entries
     /// passed, first slot, stride).
     list: [3]u32 = @splat(0),

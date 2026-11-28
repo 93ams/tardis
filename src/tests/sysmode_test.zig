@@ -6850,3 +6850,127 @@ test "system-call mode: a non-blocking connect into a partition is in progress a
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, connectsInBackground, .{ .iterations = 10, .mode = .syscalls, .nodes = 2 });
 }
+
+// --- open flags: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT, O_PATH (revision 163) -----------
+
+const o_nofollow = 0o400000;
+const o_dsync = 0o10000;
+const o_sync = 0o4010000;
+const o_direct = 0o40000;
+const o_path = 0o10000000;
+
+fn opensWithFlags(env: *Env) !void {
+    const io = env.io;
+    // O_NOFOLLOW: a symbolic link as the last component is refused; one
+    // on the way is followed; O_CREAT|O_EXCL says EEXIST first.
+    const t = try open("target", o_creat | o_rdwr);
+    close(t);
+    try env.dir.createDir(io, "d", .default_dir);
+    try env.dir.symLink(io, "target", "link", .{});
+    try env.dir.symLink(io, "d", "dlink", .{ .is_directory = true });
+    try testing.expectEqual(errOf(.LOOP), openAt(cwd, "link", o_rdonly | o_nofollow));
+    try testing.expectEqual(errOf(.EXIST), openAt(cwd, "link", o_creat | o_excl | o_rdwr | o_nofollow));
+    close(try ok(openAt(cwd, "target", o_rdonly | o_nofollow)));
+    close(try ok(openAt(cwd, "dlink/new", o_creat | o_rdwr | o_nofollow)));
+    // O_SYNC and O_DSYNC: shown by F_GETFL, and not changed by F_SETFL.
+    const s1 = try open("synced", o_creat | o_rdwr | o_sync);
+    defer close(s1);
+    try testing.expectEqual(@as(usize, o_sync), try ok(sys(.fcntl, s1, 3, 0, 0)) & o_sync);
+    _ = try ok(sys(.fcntl, s1, 4, 0, 0));
+    try testing.expectEqual(@as(usize, o_sync), try ok(sys(.fcntl, s1, 3, 0, 0)) & o_sync);
+    const s2 = try open("dsynced", o_creat | o_rdwr | o_dsync);
+    defer close(s2);
+    try testing.expectEqual(@as(usize, o_dsync), try ok(sys(.fcntl, s2, 3, 0, 0)) & o_sync);
+    // O_DIRECT: buffer, length and offset on 512 bytes, or EINVAL.
+    const dfd = try open("direct", o_creat | o_rdwr | o_direct);
+    defer close(dfd);
+    var block: [1024]u8 align(512) = @splat('d');
+    try testing.expectEqual(errOf(.INVAL), sys(.write, dfd, @intFromPtr(&block) + 1, 512, 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.write, dfd, @intFromPtr(&block), 100, 0));
+    try testing.expectEqual(errOf(.INVAL), sys6(.pwrite64, dfd, @intFromPtr(&block), 512, 3, 0, 0));
+    try testing.expectEqual(@as(isize, 512), sys(.write, dfd, @intFromPtr(&block), 512, 0));
+    try testing.expectEqual(@as(isize, 512), sys6(.pread64, dfd, @intFromPtr(&block) + 512, 512, 0, 0, 0));
+    try testing.expectEqual(@as(usize, o_direct), try ok(sys(.fcntl, dfd, 3, 0, 0)) & o_direct);
+    _ = try ok(sys(.fcntl, dfd, 4, 0, 0)); // F_SETFL clears it
+    try testing.expectEqual(@as(isize, 3), sys(.write, dfd, @intFromPtr("abc"), 3, 0));
+    // O_PATH: names the file; no reading or writing; fstat and being
+    // relative to work.
+    const p = try open("target", o_path);
+    defer close(p);
+    var buf: [4]u8 = undefined;
+    try testing.expectEqual(errOf(.BADF), sys(.read, p, @intFromPtr(&buf), 4, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.write, p, @intFromPtr("x"), 1, 0));
+    var st: [144]u8 = undefined;
+    _ = try ok(sys(.fstat, p, @intFromPtr(&st), 0, 0));
+    try testing.expectEqual(@as(usize, o_path), try ok(sys(.fcntl, p, 3, 0, 0)) & o_path);
+    const pd = try open("d", o_path | o_directory);
+    defer close(pd);
+    close(try ok(openAt(pd, "new", o_rdonly)));
+    // Without O_NOFOLLOW it follows a link, as Linux's (found by review).
+    const pl = try open("link", o_path);
+    close(pl);
+    const pdl = try open("dlink", o_path | o_directory);
+    close(pdl);
+    // Every call but these few refuses it (found by review).
+    try testing.expectEqual(errOf(.BADF), sys(.fsync, p, 0, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.lseek, p, 0, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.flock, p, 1, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.fchmod, p, 0o600, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.ftruncate, p, 0, 0, 0));
+    var dents: [256]u8 = undefined;
+    try testing.expectEqual(errOf(.BADF), sys(.getdents64, pd, @intFromPtr(&dents), dents.len, 0));
+    try testing.expectEqual(@as(usize, o_path), try ok(sys(.fcntl, p, 3, 0, 0)));
+    // O_DIRECT|O_APPEND: the offset that counts is the end (found by
+    // review); a read at the end returns 0 unchecked.
+    const ap = try open("appended", o_creat | o_rdwr);
+    const hundred: [100]u8 = @splat('x');
+    try writeAll(ap, &hundred);
+    close(ap);
+    const da = try open("appended", o_wronly | o_append | o_direct);
+    defer close(da);
+    try testing.expectEqual(errOf(.INVAL), sys(.write, da, @intFromPtr(&block), 512, 0));
+    const dr = try open("appended", o_rdonly | o_direct);
+    defer close(dr);
+    try testing.expectEqual(@as(isize, 0), sys6(.pread64, dr, @intFromPtr(&block) + 1, 3, 4096, 0, 0));
+}
+
+test "system-call mode: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH, as Linux's" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    // Alignment is what is tested: no short transfers.
+    try tardis.check(gpa, opensWithFlags, .{ .iterations = 5, .mode = .syscalls, .faults = .{ .short_io_ppm = 0 } });
+}
+
+/// O_SYNC: what a write returned is kept by a power loss with no `fsync`,
+/// and without it, it may not be.
+var unsynced_lost: u32 = 0;
+
+fn writesSynced(env: *Env) !void {
+    const io = env.io;
+    // The file and its name are durable before the writes.
+    const f0 = try open("log", o_creat | o_rdwr);
+    try fsync(f0);
+    close(f0);
+    const root = try open(".", o_rdonly | o_directory);
+    try fsync(root);
+    close(root);
+    const synced = try open("log", o_wronly | o_sync);
+    try writeAll(synced, "kept");
+    close(synced);
+    try env.crashAndReboot(.power_loss);
+    var content: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept", try env.dir.readFile(io, "log", &content));
+    // Without it: may be lost.
+    const plain = try open("log", o_wronly | o_trunc);
+    try writeAll(plain, "maybe");
+    close(plain);
+    try env.crashAndReboot(.power_loss);
+    const later = env.dir.readFile(io, "log", &content) catch "";
+    if (!std.mem.eql(u8, later, "maybe")) unsynced_lost += 1;
+}
+
+test "system-call mode: a write with O_SYNC is kept by a power loss, as an fsync after it would keep it" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    unsynced_lost = 0;
+    try tardis.check(gpa, writesSynced, .{ .iterations = 50, .mode = .syscalls, .personas = &.{.linux_ext4} });
+    try testing.expect(unsynced_lost > 0);
+}
