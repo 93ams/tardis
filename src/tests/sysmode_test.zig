@@ -6722,3 +6722,131 @@ test "system-call mode: a /proc file written to, or one about the real process, 
         try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
     }
 }
+
+// --- a non-blocking connect into a partition goes on in the background (revision 161) ----
+
+var accepted_on_one: u32 = 0;
+
+fn acceptsOnNodeOne() void {
+    const l = ok(sys(.socket, 2, 1, 0, 0)) catch return;
+    const at = sockaddr(.{ 0, 0, 0, 0 }, 7900);
+    _ = ok(sys(.bind, l, @intFromPtr(&at), @sizeOf(SockaddrIn), 0)) catch return;
+    _ = ok(sys(.listen, l, 4, 0, 0)) catch return;
+    while (true) {
+        const c = ok(sys(.accept, l, 0, 0, 0)) catch return;
+        accepted_on_one += 1;
+        _ = sys(.write, c, @intFromPtr("hi"), 2, 0);
+    }
+}
+
+const pollout_bit = 4;
+
+fn pollOne(fd: usize, events: i16) !i16 {
+    var pfd: [1]extern struct { fd: i32, events: i16, revents: i16 } = .{.{ .fd = @intCast(fd), .events = events, .revents = 0 }};
+    _ = try ok(sys(.poll, @intFromPtr(&pfd), 1, 0, 0));
+    return pfd[0].revents;
+}
+
+fn connectsInBackground(env: *Env) !void {
+    accepted_on_one = 0;
+    try env.spawnOn(1, acceptsOnNodeOne, .{});
+    sleepsMs(1);
+    env.partition(0, 1);
+    const far = sockaddr(.{ 10, 0, 0, 2 }, 7900);
+    const c = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0)); // SOCK_NONBLOCK
+    defer close(c);
+    // In progress at once: no virtual time passes in the call.
+    var before = try monotonicNs();
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, c, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    try testing.expectEqual(@as(u64, 0), try monotonicNs() - before);
+    // Linux's `SYN_SENT`: nothing to poll, no error, not connected.
+    try testing.expectEqual(@as(i16, 0), try pollOne(c, pollout_bit | 1));
+    try testing.expectEqual(@as(i32, 0), try socketError(c));
+    try testing.expectEqual(errOf(.ALREADY), sys(.connect, c, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    try testing.expectEqual(errOf(.AGAIN), sys6(.sendto, c, @intFromPtr("x"), 1, 0, 0, 0));
+    var buf: [4]u8 = undefined;
+    try testing.expectEqual(errOf(.AGAIN), sys(.read, c, @intFromPtr(&buf), 4, 0));
+    var peer: SockaddrIn = undefined;
+    var peer_len: u32 = @sizeOf(SockaddrIn);
+    try testing.expectEqual(errOf(.NOTCONN), sys(.getpeername, c, @intFromPtr(&peer), @intFromPtr(&peer_len), 0));
+    const here = sockaddr(.{ 0, 0, 0, 0 }, 7901);
+    try testing.expectEqual(errOf(.INVAL), sys(.bind, c, @intFromPtr(&here), @sizeOf(SockaddrIn), 0));
+    try testing.expectEqual(errOf(.INVAL), sys(.listen, c, 1, 0, 0));
+    // The way opens before the attempt's own timeout: it connects, as
+    // Linux's retransmitted SYN does.
+    sleepsMs(500);
+    env.healAll();
+    var pfd: [1]extern struct { fd: i32, events: i16, revents: i16 } = .{.{ .fd = @intCast(c), .events = pollout_bit, .revents = 0 }};
+    try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&pfd), 1, 5000, 0));
+    try testing.expectEqual(@as(i32, 0), try socketError(c));
+    _ = try ok(sys(.getpeername, c, @intFromPtr(&peer), @intFromPtr(&peer_len), 0));
+    try testing.expectEqual(@as(u16, 7900), std.mem.bigToNative(u16, peer.port_be));
+    // A blocking read waits for the server's greeting.
+    _ = try ok(sys(.fcntl, c, 4, 0, 0));
+    try testing.expectEqual(@as(isize, 2), sys(.read, c, @intFromPtr(&buf), 4, 0));
+
+    // Cut for good: the attempt ends at its own timeout, its error left for
+    // `SO_ERROR` and `poll`.
+    env.partition(0, 1);
+    const d = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+    defer close(d);
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, d, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    before = try monotonicNs();
+    pfd = .{.{ .fd = @intCast(d), .events = pollout_bit, .revents = 0 }};
+    try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&pfd), 1, 60_000, 0));
+    const waited = try monotonicNs() - before;
+    try testing.expect(waited >= 9 * std.time.ns_per_s and waited <= 11 * std.time.ns_per_s);
+    try testing.expect(pfd[0].revents & 8 != 0); // POLLERR
+    try testing.expectEqual(@as(i32, @backingInt(linux.E.TIMEDOUT)), try socketError(d));
+
+    // A blocking `connect` on a socket whose attempt goes on waits for its
+    // end, as Linux's does.
+    const e = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+    defer close(e);
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, e, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.fcntl, e, 4, 0, 0));
+    var healer = try env.io.concurrent(healsLater, .{env});
+    try testing.expectEqual(@as(isize, 0), sys(.connect, e, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    healer.await(env.io);
+
+    // Closed while its attempt goes on: the attempt ends there, and the
+    // server sees nothing of it when the way opens (found by review).
+    env.partition(0, 1);
+    sleepsMs(10);
+    const seen = accepted_on_one;
+    const f = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, f, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    close(f);
+    // Shut down while it goes on: ended too, as Linux's `inet_shutdown`
+    // disconnects it; the socket is not connected after.
+    const g = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+    defer close(g);
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, g, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    try testing.expectEqual(@as(isize, 0), sys(.shutdown, g, 2, 0, 0));
+    // A blocking read with `SO_RCVTIMEO` on a socket whose attempt goes on
+    // gives up at its timeout (found by review).
+    const h = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+    defer close(h);
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, h, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.fcntl, h, 4, 0, 0));
+    _ = try ok(setTimeout(h, 20, 0, 200_000)); // SO_RCVTIMEO, 200 ms
+    before = try monotonicNs();
+    try testing.expectEqual(errOf(.AGAIN), sys(.read, h, @intFromPtr(&buf), 4, 0));
+    try testing.expectEqual(200 * std.time.ns_per_ms, try monotonicNs() - before);
+    try testing.expectEqual(errOf(.INVAL), sys(.shutdown, h, 7, 0, 0));
+    try testing.expectEqual(@as(isize, 0), sys(.shutdown, h, 2, 0, 0));
+    env.healAll();
+    sleepsMs(100);
+    try testing.expectEqual(seen, accepted_on_one);
+    try testing.expectEqual(errOf(.NOTCONN), sys(.getpeername, g, @intFromPtr(&peer), @intFromPtr(&peer_len), 0));
+}
+
+fn healsLater(env: *Env) void {
+    sleepsMs(300);
+    env.healAll();
+}
+
+test "system-call mode: a non-blocking connect into a partition is in progress at once and ends in the background, as Linux's" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, connectsInBackground, .{ .iterations = 10, .mode = .syscalls, .nodes = 2 });
+}

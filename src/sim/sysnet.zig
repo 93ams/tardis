@@ -58,8 +58,19 @@
 //!
 //! Non-blocking sockets (`SOCK_NONBLOCK`, `accept4`'s flag, `O_NONBLOCK`
 //! set by `fcntl`, `MSG_DONTWAIT`) fail a call that would wait with
-//! `EAGAIN`; a non-blocking `connect` completes before it returns (in
-//! virtual time, as long as the handshake takes) and says `EINPROGRESS`.
+//! `EAGAIN`. A non-blocking `connect` whose way is open completes before
+//! it returns (in virtual time, as long as the handshake takes) and says
+//! `EINPROGRESS`. One whose way is cut (revision 161) says `EINPROGRESS`
+//! at once, and the attempt goes on in a task of its own on the node
+//! (`connector`), which waits for the way to open, up to the model's
+//! connect timeout, and then completes the socket or leaves its failure
+//! for `SO_ERROR` and `poll`. Meanwhile, as Linux's `SYN_SENT`: `poll`
+//! gives nothing, a non-blocking `connect`, `send` or `recv` is
+//! `EALREADY` or `EAGAIN` (a blocking one waits, up to its `SO_SNDTIMEO`
+//! or `SO_RCVTIMEO`), `bind` and `listen` are `EINVAL`, `shutdown` ends
+//! the attempt, and `close` ends it before anything reaches the server.
+//! Divergence: `getsockname` shows no port, where Linux shows the one it
+//! chose for the attempt.
 //! `poll` and `ppoll` are in `sysemu.zig`, with `pollMask` here. Many
 //! details follow Linux as a differential test found them
 //! (`src/tests/sysnet_diff_test.zig`).
@@ -160,6 +171,12 @@ const Slot = struct {
     /// `shutdown` after that failed attempt: Linux's socket is then
     /// "disconnecting", and every later `connect` fails with `EINVAL`.
     disconnecting: bool = false,
+    /// A non-blocking `connect` whose way was cut is going on in a task of
+    /// its own (`connector`, revision 161): Linux's `SYN_SENT`.
+    connecting: bool = false,
+    /// Which attempt that is: a `shutdown` ends it, and its task, finding
+    /// another number, leaves the socket alone.
+    attempt: u32 = 0,
     /// Changes whenever the slot is taken: an operation that waited
     /// checks it to see whether its descriptor was closed meanwhile.
     gen: u32 = 0,
@@ -450,6 +467,7 @@ fn bind(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
         .ok => |x| x,
         .err => |e| return fail(e),
     };
+    if (slot.connecting) return fail(.INVAL); // bound by its attempt
     if (slot.kind != .fresh) return fail(.INVAL);
     switch (slot.mode) {
         .stream => {
@@ -474,8 +492,9 @@ fn bind(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
 
 fn listen(s: *Sim, slot: *Slot, backlog: u64) u64 {
     if (slot.mode != .stream) return fail(.OPNOTSUPP);
-    // Still "connecting" after a failed non-blocking attempt (Linux).
-    if (slot.connect_failed) return fail(.INVAL);
+    // Still "connecting" after a failed non-blocking attempt (Linux), or
+    // an attempt going on.
+    if (slot.connect_failed or slot.connecting) return fail(.INVAL);
     switch (slot.kind) {
         .listening => return 0,
         .fresh, .bound => {},
@@ -565,6 +584,14 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
                 .stream, .listening => return fail(.ISCONN),
                 else => return fail(.INVAL),
             }
+            // An attempt going on: `EALREADY`, or a blocking call waits
+            // for its end, as Linux's `inet_stream_connect`.
+            if (slot.connecting) {
+                if (slot.nonblock or slot.send_timeout == 0) return fail(.ALREADY);
+                // `SO_SNDTIMEO` out: still `EALREADY`.
+                if (waitConnecting(s, slot, sysfd.deadlineOf(s, slot.send_timeout))) |e| return fail(if (e == .AGAIN) .ALREADY else e);
+                if (slot.kind == .stream) return 0;
+            }
             // A non-blocking attempt that failed: its error, or, taken
             // by `SO_ERROR` already, `ECONNABORTED` (Linux).
             if (slot.disconnecting) return fail(.INVAL);
@@ -592,79 +619,35 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
                 break :blk if (at >= s.now_ns +| s.config.net.connect_timeout_ns) null else at;
             };
             const timeout: Io.Timeout = if (sndtimeo_at == null) .none else .{ .duration = .{ .raw = .{ .nanoseconds = slot.send_timeout.? }, .clock = .awake } };
+            // Non-blocking, with the way cut: Linux's `EINPROGRESS` at once,
+            // the attempt going on in a task of its own on this node (its
+            // retransmits), which completes the socket or leaves its error
+            // for `SO_ERROR`, `poll` and the next call. An event loop on
+            // this thread goes on meanwhile. (With the way open the
+            // attempt completes in the call, as before.)
+            if (nonblock and !wayOpen(s, address)) {
+                if (inBackground(s, slot, address)) return fail(.INPROGRESS);
+            }
+            // Non-blocking with the way open: the attempt is given no time
+            // to wait for a way cut meanwhile (the call yields as it
+            // begins); one that finds it cut goes to the background too.
+            const attempt_timeout: Io.Timeout = if (nonblock) .{ .duration = .{ .raw = .{ .nanoseconds = 0 }, .clock = .awake } } else timeout;
+            const started = s.now_ns;
             // A bound socket connects from the port it reserved.
             const result = if (slot.kind == .bound)
-                s.connectFrom(slot.handle, address, timeout)
+                s.connectFrom(slot.handle, address, attempt_timeout)
             else
-                io.vtable.netConnectIp(io.userdata, &address, .{ .mode = .stream, .timeout = timeout });
+                io.vtable.netConnectIp(io.userdata, &address, .{ .mode = .stream, .timeout = attempt_timeout });
+            if (nonblock and slot.gen == gen and s.now_ns == started) if (result) |_| {} else |err| {
+                if (err == error.Timeout and !wayOpen(s, address) and inBackground(s, slot, address)) return fail(.INPROGRESS);
+            };
             // Closed (by another task, or a crash) while it connected: the
             // connection belongs to no descriptor.
             if (slot.gen != gen) {
                 if (result) |sock| io.vtable.netClose(io.userdata, &.{sock}) else |_| {}
                 return fail(.BADF);
             }
-            const sock = result catch |err| {
-                const after_port = err == error.ConnectionRefused or err == error.Timeout or err == error.ConnectionTimedOut;
-                // Out of `SO_SNDTIMEO`: Linux returns `EINPROGRESS` and goes
-                // on trying in the background. Here the attempt ends there,
-                // as a non-blocking one that failed: `ETIMEDOUT` is left
-                // for `SO_ERROR`, `poll` and the next call at once, as if
-                // every SYN had gone unanswered (where Linux would connect
-                // if the way opened before its own timeout).
-                // (A fault the plan injects as a timeout is not this one:
-                // no time has passed.)
-                const timed_out = err == error.Timeout and if (sndtimeo_at) |at| s.now_ns >= at else false;
-                // A blocking attempt that fails disconnects the socket
-                // (`tcp_disconnect`), which clears a recorded `shutdown`.
-                if (!nonblock and !timed_out) {
-                    slot.shut_send = false;
-                    slot.shut_recv = false;
-                }
-                if (after_port) slot.local.ip4.bytes = if (slot.addr_locked) sourceFor(s, address) else .{ 0, 0, 0, 0 };
-                if (slot.kind == .fresh and after_port) {
-                    // Linux chose a port for the attempt, and gives it up;
-                    // `getsockname` still shows it, with any address
-                    // `bind` named. The model chooses one only once the
-                    // way is open: an attempt that timed out before then
-                    // had none, and shows port 0.
-                    slot.local.ip4.port = if (err == error.Timeout) 0 else s.last_connect_port;
-                    slot.stale_port = true;
-                }
-                if (slot.kind == .bound and slot.chose_port) {
-                    // Linux gives up a port it chose when the connection
-                    // fails; the socket may be bound again.
-                    io.vtable.netClose(io.userdata, &.{.{ .handle = slot.handle, .address = slot.local }});
-                    slot.kind = .fresh;
-                    slot.stale_port = true;
-                }
-                // Non-blocking, the attempt completed before the call
-                // returns (POSIX allows it), but the call still says it is
-                // in progress, as Linux does on loopback: the error is left
-                // for `SO_ERROR`, `poll` and the next call.
-                if ((nonblock or timed_out) and after_port) {
-                    // Not disconnected yet: the source address stays until
-                    // the next call does that (`tcp_disconnect`).
-                    slot.local.ip4.bytes = sourceFor(s, address);
-                    slot.pending = errnoOf(err);
-                    slot.connect_failed = true;
-                    return fail(.INPROGRESS);
-                }
-                return fail(errnoOf(err));
-            };
-            slot.handle = sock.handle;
-            // The simulator's `connect` gives the local address; a bound
-            // socket keeps its port, and its address unless the wildcard.
-            if (slot.kind != .bound) {
-                slot.local = sock.address;
-            } else if (std.mem.eql(u8, &slot.local.ip4.bytes, &.{ 0, 0, 0, 0 })) {
-                slot.local.ip4.bytes = sourceFor(s, address);
-            }
-            slot.peer = address;
-            slot.kind = .stream;
-            // A `shutdown` recorded before stays: `SHUT_WR` refuses sends
-            // (no FIN goes), `SHUT_RD` ends reads.
-            if (slot.shut_recv) io.vtable.netShutdown(io.userdata, slot.handle, .recv) catch {};
-            if (nonblock) return fail(.INPROGRESS);
+            return settle(s, slot, address, result, nonblock, sndtimeo_at);
         },
         .dgram => {
             if (ensureBound(s, slot)) |e| return fail(e);
@@ -677,6 +660,188 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             if (std.mem.eql(u8, &slot.local.ip4.bytes, &.{ 0, 0, 0, 0 })) slot.local.ip4.bytes = sourceFor(s, address);
         },
     }
+    return 0;
+}
+
+/// Whether a stream's SYN and SYN-ACK can pass now, both ways.
+fn wayOpen(s: *Sim, address: ionet.IpAddress) bool {
+    const a = switch (address) {
+        .ip4 => |a| a,
+        .ip6 => return true,
+    };
+    const src = s.currentNode();
+    const dst = s.net.nodeOf(src, a.bytes) orelse return true;
+    return s.net.reachable(src, dst) and s.net.reachable(dst, src);
+}
+
+/// A non-blocking `connect` going on in a task of its own.
+const Connector = struct { index: u16, gen: u32, attempt: u32, address: ionet.IpAddress, deadline: u64 };
+
+threadlocal var attempts: u32 = 0;
+
+/// Starts the attempt in a task of its own on this node: false if no task
+/// can be had (the call then makes it, as before).
+fn inBackground(s: *Sim, slot: *Slot, address: ionet.IpAddress) bool {
+    attempts +%= 1;
+    const ctx: Connector = .{
+        .index = @intCast((@intFromPtr(slot) - @intFromPtr(&slots)) / @sizeOf(Slot)),
+        .gen = slot.gen,
+        .attempt = attempts,
+        .address = address,
+        .deadline = s.now_ns +| s.config.net.connect_timeout_ns,
+    };
+    slot.connecting = true;
+    slot.attempt = attempts;
+    s.spawnDaemon(s.currentNode(), connector, std.mem.asBytes(&ctx), .of(Connector)) catch {
+        slot.connecting = false;
+        return false;
+    };
+    return true;
+}
+
+/// Its socket, as it was when the attempt began: not closed, not shut
+/// down meanwhile.
+fn ownSlot(c: *const Connector) ?*Slot {
+    const slot = &slots[c.index];
+    if (slot.gen != c.gen or !slot.connecting or slot.attempt != c.attempt) return null;
+    return slot;
+}
+
+/// The task of a non-blocking `connect` whose way was cut. It waits for
+/// the way to open (Linux's retransmitted SYNs), looking at its socket at
+/// each wake: one closed or shut down meanwhile ends the attempt, and
+/// nothing reaches the server. The way open, it makes the attempt as the
+/// call would have, and completes the socket or leaves its failure as the
+/// call would have (`settle`); a failure of any kind is left for
+/// `SO_ERROR` and `poll`. Past the model's connect timeout, the attempt
+/// times out (`ETIMEDOUT`).
+fn connector(context: *const anyopaque) void {
+    const c: *const Connector = @ptrCast(@alignCast(context));
+    const s = Sim.activeOrNull() orelse return;
+    while (true) {
+        _ = ownSlot(c) orelse return;
+        if (wayOpen(s, c.address)) break;
+        if (s.now_ns >= c.deadline) {
+            finish(s, c, error.Timeout);
+            return;
+        }
+        s.waitNetwork(c.deadline) catch return;
+    }
+    const slot = ownSlot(c).?;
+    const io = s.io();
+    const result = if (slot.kind == .bound)
+        s.connectFrom(slot.handle, c.address, .none)
+    else
+        io.vtable.netConnectIp(io.userdata, &c.address, .{ .mode = .stream });
+    if (ownSlot(c) == null) {
+        if (result) |sock| {
+            io.vtable.netClose(io.userdata, &.{sock});
+            // Shut down meanwhile, a bound socket whose port went to the
+            // connection: unbound now.
+            const left = &slots[c.index];
+            if (left.gen == c.gen and left.kind == .bound) {
+                left.kind = .fresh;
+                left.stale_port = true;
+            }
+        } else |_| {}
+        return;
+    }
+    finish(s, c, result);
+}
+
+fn finish(s: *Sim, c: *const Connector, result: ionet.IpAddress.ConnectError!ionet.Socket) void {
+    const slot = ownSlot(c) orelse return;
+    slot.connecting = false;
+    const rc = settle(s, slot, c.address, result, true, null);
+    // An error `settle` gives back rather than keeps (one the plan
+    // injects, say): kept, as Linux keeps it in `sk_err`.
+    if (@as(i64, @bitCast(rc)) < 0 and rc != fail(.INPROGRESS)) {
+        slot.pending = @fromBackingInt(@intCast(-@as(i64, @bitCast(rc))));
+        slot.connect_failed = true;
+    }
+    sysfd.networkChanged();
+    s.wakeNetwork();
+}
+
+/// A blocking call on a socket whose attempt is going on waits for its
+/// end, or until `deadline` (its `SO_SNDTIMEO` or `SO_RCVTIMEO`): null,
+/// `EAGAIN` at the deadline, `EBADF` if it was closed meanwhile, `EINTR`.
+fn waitConnecting(s: *Sim, slot: *Slot, deadline: ?u64) ?E {
+    const gen = slot.gen;
+    while (slot.connecting) {
+        if (deadline) |d| if (s.now_ns >= d) return .AGAIN;
+        s.waitNetwork(deadline) catch return .INTR;
+        if (slot.gen != gen) return .BADF;
+    }
+    return null;
+}
+
+/// The end of a stream `connect`: the socket completed with the
+/// connection, or the attempt's failure recorded as Linux leaves it.
+fn settle(s: *Sim, slot: *Slot, address: ionet.IpAddress, result: ionet.IpAddress.ConnectError!ionet.Socket, nonblock: bool, sndtimeo_at: ?u64) u64 {
+    const io = s.io();
+    const sock = result catch |err| {
+        const after_port = err == error.ConnectionRefused or err == error.Timeout or err == error.ConnectionTimedOut;
+        // Out of `SO_SNDTIMEO`: Linux returns `EINPROGRESS` and goes
+        // on trying in the background. Here the attempt ends there,
+        // as a non-blocking one that failed: `ETIMEDOUT` is left
+        // for `SO_ERROR`, `poll` and the next call at once, as if
+        // every SYN had gone unanswered (where Linux would connect
+        // if the way opened before its own timeout).
+        // (A fault the plan injects as a timeout is not this one:
+        // no time has passed.)
+        const timed_out = err == error.Timeout and if (sndtimeo_at) |at| s.now_ns >= at else false;
+        // A blocking attempt that fails disconnects the socket
+        // (`tcp_disconnect`), which clears a recorded `shutdown`.
+        if (!nonblock and !timed_out) {
+            slot.shut_send = false;
+            slot.shut_recv = false;
+        }
+        if (after_port) slot.local.ip4.bytes = if (slot.addr_locked) sourceFor(s, address) else .{ 0, 0, 0, 0 };
+        if (slot.kind == .fresh and after_port) {
+            // Linux chose a port for the attempt, and gives it up;
+            // `getsockname` still shows it, with any address
+            // `bind` named. The model chooses one only once the
+            // way is open: an attempt that timed out before then
+            // had none, and shows port 0.
+            slot.local.ip4.port = if (err == error.Timeout) 0 else s.last_connect_port;
+            slot.stale_port = true;
+        }
+        if (slot.kind == .bound and slot.chose_port) {
+            // Linux gives up a port it chose when the connection
+            // fails; the socket may be bound again.
+            io.vtable.netClose(io.userdata, &.{.{ .handle = slot.handle, .address = slot.local }});
+            slot.kind = .fresh;
+            slot.stale_port = true;
+        }
+        // Non-blocking, the attempt completed before the call
+        // returns (POSIX allows it), but the call still says it is
+        // in progress, as Linux does on loopback: the error is left
+        // for `SO_ERROR`, `poll` and the next call.
+        if ((nonblock or timed_out) and after_port) {
+            // Not disconnected yet: the source address stays until
+            // the next call does that (`tcp_disconnect`).
+            slot.local.ip4.bytes = sourceFor(s, address);
+            slot.pending = errnoOf(err);
+            slot.connect_failed = true;
+            return fail(.INPROGRESS);
+        }
+        return fail(errnoOf(err));
+    };
+    slot.handle = sock.handle;
+    // The simulator's `connect` gives the local address; a bound
+    // socket keeps its port, and its address unless the wildcard.
+    if (slot.kind != .bound) {
+        slot.local = sock.address;
+    } else if (std.mem.eql(u8, &slot.local.ip4.bytes, &.{ 0, 0, 0, 0 })) {
+        slot.local.ip4.bytes = sourceFor(s, address);
+    }
+    slot.peer = address;
+    slot.kind = .stream;
+    // A `shutdown` recorded before stays: `SHUT_WR` refuses sends
+    // (no FIN goes), `SHUT_RD` ends reads.
+    if (slot.shut_recv) io.vtable.netShutdown(io.userdata, slot.handle, .recv) catch {};
+    if (nonblock) return fail(.INPROGRESS);
     return 0;
 }
 
@@ -729,6 +894,12 @@ fn receiveUntil(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_p
     // Wait for all: on a stream that may wait (Linux's datagrams ignore it).
     const all = flags & msg_waitall != 0 and !nonblock and slot.mode == .stream;
     if (all and peek) return null; // a look that waits for all
+    // An attempt going on: `EAGAIN`, or a blocking read waits for its end.
+    if (slot.connecting) {
+        if (nonblock) return fail(.AGAIN);
+        if (waitConnecting(s, slot, deadline orelse sysfd.deadlineOf(s, slot.recv_timeout))) |e| return fail(e);
+        return receiveUntil(s, slot, buf_ptr, len, flags, from_ptr, from_len_ptr, truncated, deadline);
+    }
     const io = s.io();
     switch (slot.kind) {
         .stream => {
@@ -878,6 +1049,13 @@ fn send(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, to_ptr: u64, t
     const io = s.io();
     switch (slot.mode) {
         .stream => {
+            // An attempt going on: `EAGAIN`, or a blocking send waits for
+            // its end (Linux's `sk_stream_wait_connect`).
+            if (slot.connecting) {
+                if (nonblock) return fail(.AGAIN);
+                if (waitConnecting(s, slot, sysfd.deadlineOf(s, slot.send_timeout))) |e| return fail(e);
+                return send(s, slot, buf_ptr, len, flags, to_ptr, to_len);
+            }
             // Linux: a stream that is not connected (fresh, bound or
             // listening) fails a send with `EPIPE`, not `ENOTCONN`.
             if (slot.kind != .stream) {
@@ -1209,13 +1387,21 @@ pub fn keepErrorOf(fd: i32, rc: u64) void {
     if (v < 0 and v > -4096) keepError(slot, @fromBackingInt(@intCast(-v)));
 }
 
-fn shutdown(s: *Sim, slot: *Slot, how: u64) u64 {
+fn shutdown(s: *Sim, slot: *Slot, how: u64) ?u64 {
     const h: ionet.ShutdownHow = switch (how) {
         0 => .recv,
         1 => .send,
         2 => .both,
         else => return fail(.INVAL),
     };
+    // An attempt going on: Linux's `inet_shutdown` disconnects it
+    // (`tcp_disconnect`), and the socket may connect again. Its task
+    // finds the attempt not its own any more, and stops.
+    if (slot.connecting) {
+        slot.connecting = false;
+        s.wakeNetwork();
+        return 0;
+    }
     const io = s.io();
     switch (slot.kind) {
         .stream => {
@@ -1412,6 +1598,8 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
             m |= in;
         },
         .fresh, .bound => if (slot.mode == .stream) {
+            // An attempt going on (`SYN_SENT`): nothing yet.
+            if (slot.connecting) return 0;
             // A closed TCP socket: hung up, and writable.
             m |= pollhup | out;
             // A failed non-blocking attempt left it shut down both ways.

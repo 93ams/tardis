@@ -824,6 +824,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 160: /proc files a runtime reads, answered from the simulation, in system-call mode.** `meminfo`, `uptime`, `loadavg`, `cpuinfo`, `version`, the kernel's name, release and host name, a random UUID and a boot id per boot, consistent with `sysinfo`, `uname`, `Options.processors` and the run's seed, and `/proc/self/exe` as `/bin/program`; files about the real process stay strays.
 
+**Revision 161: a non-blocking connect into a partition goes on in the background in system-call mode.** `EINPROGRESS` at once and the attempt in a task of its own on the node, waiting for the way up to the connect timeout; `SYN_SENT` as Linux's meanwhile (`poll` empty, `EALREADY`, `EAGAIN`, blocking calls waiting up to their timeouts, `shutdown` and `close` ending it); an event loop on the thread goes on.
+
 
 **Revision 100: the last untried rows of the `fsync` rule on ext4.** Four more cases on the real filesystem: the one unsafe doubt (a write within a tick of the clock) could not be produced there, so the model takes the cautious side of it, and the two places where ext4 keeps more than the model (new blocks allotted at the sync) are left as they are and explained. A rename over a file with a full journal no longer hides the file's change from its own `fsync`.
 

@@ -5,6 +5,48 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 161 (core: a non-blocking connect into a partition goes on in the background in system-call mode)
+
+In system-call mode a non-blocking `connect` completed inside the call, which POSIX allows. Into a partition that meant the calling thread waited until the way healed or the model's connect timeout passed (10 seconds). An event loop on that thread, tokio's or libuv's, stood still meanwhile. Revision 153 left this open.
+
+**What it is** (`src/sim/sysnet.zig`, `connect`, `inBackground`, `connector`, `settle`). When the way is cut, a non-blocking `connect` says `EINPROGRESS` at once, and the attempt goes on in a task of its own on the node, as Linux's retransmitted SYNs do. The task:
+- waits for the way to open, up to the model's connect timeout;
+- then makes the attempt as the call would have, and completes the socket or leaves its failure, of whatever kind, for `SO_ERROR` and `poll`;
+- times out with `ETIMEDOUT`.
+
+Meanwhile, as Linux's `SYN_SENT`:
+- `poll` gives nothing;
+- a non-blocking `connect` is `EALREADY`, and `send` and `recv` are `EAGAIN`;
+- a blocking one waits for the attempt's end, up to its `SO_SNDTIMEO` (then `EALREADY`) or `SO_RCVTIMEO` (then `EAGAIN`);
+- `bind` and `listen` are `EINVAL`;
+- `shutdown` ends the attempt, and the socket may connect again (`inet_shutdown`);
+- `close` ends it before anything reaches the server.
+
+A connect whose way is open still completes in the call, so the comparison test against the kernel keeps its meaning. One that finds the way cut once it has begun (a partition at the call's scheduling point) goes to the background too.
+
+**Tested** (`src/tests/sysmode_test.zig`), with a partition between two nodes:
+- `EINPROGRESS` with no virtual time passing in the call;
+- nothing to `poll`, no error, `EALREADY`, `EAGAIN` for a send and a read, `ENOTCONN`, `EINVAL` for `bind` and `listen`;
+- the way healed after half a second, the socket connected and the server's greeting read by a blocking read;
+- a cut that lasts, with `ETIMEDOUT` after the model's 10 seconds;
+- a blocking `connect` waiting for an attempt's end;
+- a socket closed while its attempt goes on, and one shut down, of which the server sees nothing when the way opens;
+- a blocking read giving up at its `SO_RCVTIMEO` while the attempt goes on.
+
+**Review.** A fresh reviewer found these, now fixed and tested:
+- an error other than a refusal or a timeout (one the plan injects) was dropped, so the socket looked connectable with no error;
+- a socket closed while its attempt went on still reached the server once the way opened (the task now waits for the way itself and looks at its socket at each wake);
+- the waits ignored `SO_SNDTIMEO` and `SO_RCVTIMEO`;
+- a partition at the call's scheduling point could still hold the call;
+- `shutdown` was a stray (now as Linux's);
+- the docs still said every non-blocking connect completes in the call.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (86 of 86). Not run: release builds and `-Dsec`.
+
+**Limits.**
+- `getsockname` shows no port while the attempt goes on, where Linux shows the one it chose.
+- The port shown after a refusal is the model's last one chosen, which another task's connect may have changed meanwhile (as before).
+
 ## Revision 160 (core: /proc files a runtime reads, answered from the simulation, in system-call mode)
 
 Language runtimes and libraries read a few `/proc` files to learn about the machine: libuv's memory, uptime and processors, a JVM's memory, a program's `uuid` or boot id. They also read `/proc/self/exe` to find their own path. In system-call mode each of these was a stray.
