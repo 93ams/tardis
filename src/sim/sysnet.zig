@@ -82,9 +82,10 @@
 //! spread over them, with `MSG_TRUNC` in `msg_flags` when it did not
 //! fit; `readv` and `writev` on a datagram socket do the same. A stream
 //! `recvmsg` or `readv` fills the first buffer with room and no more,
-//! a short read the caller must expect anyway. There is no ancillary
-//! data: a `sendmsg` that carries any is stray, and a `recvmsg` is told
-//! there was none (`msg_controllen` 0).
+//! a short read the caller must expect anyway. Ancillary data is
+//! `IP_PKTINFO`'s only (revision 167, below): any other a `sendmsg`
+//! carries is stray or refused as Linux refuses it, and a `recvmsg` is
+//! told there was none (`msg_controllen` 0) unless it asked for that.
 //!
 //! `MSG_PEEK` (revision 144) to `recvfrom`, `recv` and `recvmsg`: a look
 //! at what has arrived, left to be read. On a stream it gives the bytes
@@ -111,6 +112,19 @@
 //! until a full segment is queued: the reader reads the same bytes, but a
 //! program that sends with `MSG_MORE` and then waits for an answer, never
 //! sending without it, stalls on Linux and not here.
+//!
+//! `IP_PKTINFO` (revision 167) on a datagram socket: `recvmsg` adds a
+//! `struct in_pktinfo` saying where each datagram was sent, the loopback
+//! interface and 127.0.0.1 for one sent to 127.x, the loopback interface
+//! and the node's address for one this node sent to its own address, the
+//! node's interface (2) and address for one from another node (the model
+//! keeps no other destination: 127.0.0.5 is reported as 127.0.0.1), cut
+//! to the room with `MSG_CTRUNC` as Linux's `put_cmsg` cuts it; `sendmsg`
+//! takes one that names the source the model would use anyway (the
+//! wildcard, or the address and interface toward the destination), passes
+//! over other levels and refuses `SOL_SOCKET`'s other types (`EINVAL`), as
+//! Linux's `ip_cmsg_send`. Another source address, and IP options and
+//! `SOL_SOCKET`'s send options, are stray.
 //!
 //! `epoll` is in `sysfd.zig`. Not emulated (stray): `select` and
 //! `pselect6` naming a descriptor (`sysemu.zig`); `MSG_OOB` (urgent data
@@ -174,6 +188,9 @@ const Slot = struct {
     /// A non-blocking `connect` whose way was cut is going on in a task of
     /// its own (`connector`, revision 161): Linux's `SYN_SENT`.
     connecting: bool = false,
+    /// `IP_PKTINFO` (revision 167): a datagram's `recvmsg` says where it
+    /// was sent.
+    pktinfo: bool = false,
     /// Which attempt that is: a `shutdown` ends it, and its task, finding
     /// another number, leaves the socket alone.
     attempt: u32 = 0,
@@ -1334,21 +1351,68 @@ fn sendMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     if (msg_ptr == 0) return fail(.FAULT);
     const msg: *align(1) const Msghdr = @ptrFromInt(msg_ptr);
     if (msg.name != 0 and @as(i32, @bitCast(msg.namelen)) < 0) return fail(.INVAL);
-    if (msg.controllen != 0) return if (msg.control == 0) fail(.FAULT) else null;
+    if (msg.controllen != 0 and msg.control == 0) return fail(.FAULT);
     const iov = switch (iovecs(msg.iov, msg.iovlen, .MSGSIZE)) {
         .ok => |v| v,
         .err => |e| return fail(e),
     };
     // A null name, or a length of 0, is no address (Linux).
     const to_ptr: u64 = if (msg.namelen == 0) 0 else msg.name;
+    // As `udp_sendmsg`: the destination first (no address, a bad one:
+    // the send says so), then the ancillary data.
+    if (msg.controllen != 0 and (to_ptr != 0 or slot.peer != null) and
+        (to_ptr == 0 or readAddress(to_ptr, msg.namelen) == .ok))
+        if (sourceRefused(s, slot, msg, to_ptr)) |answer| return answer;
     return sendVectors(s, slot, iov, flags, to_ptr, if (to_ptr == 0) 0 else msg.namelen);
+}
+
+/// A `sendmsg`'s ancillary data on an IPv4 socket: only `IP_PKTINFO` on
+/// a datagram socket, naming the source the model would use anyway (the
+/// wildcard, or the address and interface toward the destination), is
+/// answered: null to go on. Any other is stray (another source address,
+/// another option). A malformed message is `EINVAL`, as Linux's
+/// `ip_cmsg_send`.
+fn sourceRefused(s: *Sim, slot: *Slot, msg: *align(1) const Msghdr, to_ptr: u64) ??u64 {
+    if (slot.mode != .dgram) return @as(?u64, null);
+    const to: ?ionet.IpAddress = if (to_ptr != 0) switch (readAddress(to_ptr, msg.namelen)) {
+        .ok => |x| x,
+        .err => null,
+    } else slot.peer;
+    var off: u64 = 0;
+    while (off + cmsghdr_bytes <= msg.controllen) {
+        const at = msg.control + off;
+        const len = @as(*align(1) const u64, @ptrFromInt(at)).*;
+        const level = @as(*align(1) const i32, @ptrFromInt(at + 8)).*;
+        const kind = @as(*align(1) const i32, @ptrFromInt(at + 12)).*;
+        if (len < cmsghdr_bytes or len > msg.controllen - off) return fail(.INVAL);
+        off += (len + 7) & ~@as(u64, 7);
+        // As Linux's `ip_cmsg_send`: another level is passed over;
+        // `SOL_SOCKET` takes only its few send options (not modelled:
+        // stray), and is `EINVAL` for any other, `SCM_RIGHTS` among them.
+        if (level == 1) switch (kind) {
+            12, 36, 37, 61 => return @as(?u64, null), // SO_PRIORITY, SO_MARK, SO_TIMESTAMPING_OLD, SCM_TXTIME
+            else => return fail(.INVAL),
+        };
+        if (level != ipproto_ip) continue;
+        if (kind != ip_pktinfo) return @as(?u64, null);
+        if (len != cmsghdr_bytes + 12) return fail(.INVAL);
+        const ifindex = @as(*align(1) const i32, @ptrFromInt(at + 16)).*;
+        const spec = @as(*align(1) const [4]u8, @ptrFromInt(at + 20)).*;
+        const wanted = if (to) |t| sourceFor(s, t) else spec;
+        const loopback = wanted[0] == 127;
+        const spec_ok = std.mem.eql(u8, &spec, &.{ 0, 0, 0, 0 }) or std.mem.eql(u8, &spec, &wanted);
+        const if_ok = ifindex == 0 or ifindex == @as(i32, if (loopback) 1 else 2);
+        if (!spec_ok or !if_ok) return @as(?u64, null);
+    }
+    return null;
 }
 
 /// `recvmsg`. The sender of a datagram goes where `msg_name` says and
 /// its length into `msg_namelen`; a stream names no one (length 0).
 /// `msg_flags` is `MSG_TRUNC` for a datagram that did not fit, with
-/// `MSG_CMSG_CLOEXEC` if the call asked for it (as Linux reports it), and
-/// `msg_controllen` 0: nothing here produces ancillary data.
+/// `MSG_CMSG_CLOEXEC` if the call asked for it (as Linux reports it).
+/// Ancillary data: `IP_PKTINFO`'s, on a datagram socket that asked for it
+/// (`putPktinfo`); else `msg_controllen` is 0.
 fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     if (msg_ptr == 0) return fail(.FAULT);
     const msg: *align(1) Msghdr = @ptrFromInt(msg_ptr);
@@ -1360,15 +1424,71 @@ fn receiveMessage(s: *Sim, slot: *Slot, msg_ptr: u64, flags: u32) ?u64 {
     };
     const mode = slot.mode;
     var truncated = false;
-    const from_ptr: u64 = if (mode == .dgram) msg.name else 0;
-    const rc = receiveVectors(s, slot, iov, flags & ~@as(u32, msg_cmsg_cloexec), from_ptr, msg_ptr + @offsetOf(Msghdr, "namelen"), &truncated) orelse return null;
+    // With `IP_PKTINFO` the sender is wanted whether or not the call asks
+    // for it: taken here, and given to the call as Linux's
+    // `move_addr_to_user` would (as much as its buffer holds; the length
+    // the address has).
+    const wants_info = mode == .dgram and slot.pktinfo;
+    var sender: [sockaddr_in_len]u8 = @splat(0);
+    var sender_len: u32 = sockaddr_in_len;
+    const from_ptr: u64 = if (wants_info) @intFromPtr(&sender) else if (mode == .dgram) msg.name else 0;
+    const from_len_ptr: u64 = if (wants_info) @intFromPtr(&sender_len) else msg_ptr + @offsetOf(Msghdr, "namelen");
+    const rc = receiveVectors(s, slot, iov, flags & ~@as(u32, msg_cmsg_cloexec), from_ptr, from_len_ptr, &truncated) orelse return null;
     if (@as(i64, @bitCast(rc)) < 0) return rc;
     if (mode == .stream and msg.name != 0) msg.namelen = 0;
-    msg.controllen = 0;
     // Linux reports `MSG_CMSG_CLOEXEC` back if it was asked for.
     msg.flags = (flags & msg_cmsg_cloexec) | @as(u32, if (truncated) msg_trunc else 0);
+    const room = msg.controllen;
+    msg.controllen = 0;
+    if (wants_info) {
+        if (msg.name != 0 and msg.namelen > 0) {
+            const n = @min(msg.namelen, sender_len);
+            @memcpy(@as([*]u8, @ptrFromInt(msg.name))[0..n], sender[0..n]);
+        }
+        if (msg.name != 0) msg.namelen = sender_len;
+        putPktinfo(s, msg, room, sender);
+    }
     return rc;
 }
+
+const cmsghdr_bytes = 16;
+
+/// `struct in_pktinfo` as a control message: where the datagram was sent.
+/// The model keeps whether it came over loopback (its sender is then
+/// 127.0.0.1): the loopback interface (1) and 127.0.0.1. One from this
+/// node to its own address came over loopback too (interface 1, that
+/// address); one from another node, over the node's interface (2), to its
+/// address. `ipi_spec_dst`, the address a reply would come from, is the
+/// same. As Linux's `put_cmsg`: with no room for a header it is left out;
+/// with room for less than all of it, it is cut to the room (`cmsg_len`
+/// says so); either way `MSG_CTRUNC` is set.
+fn putPktinfo(s: *Sim, msg: *align(1) Msghdr, room: u64, sender: [sockaddr_in_len]u8) void {
+    const full: u64 = cmsghdr_bytes + 12;
+    if (msg.control == 0 or room < cmsghdr_bytes) {
+        msg.flags |= msg_ctrunc;
+        return;
+    }
+    const own = net_mod.Net.nodeAddress(s.currentNode());
+    const from: [4]u8 = sender[4..8].*; // sin_addr
+    const over_loopback = from[0] == 127 or std.mem.eql(u8, &from, &own);
+    const dst: [4]u8 = if (from[0] == 127) .{ 127, 0, 0, 1 } else own;
+    var info: [28]u8 = undefined;
+    std.mem.writeInt(u64, info[0..8], full, .little);
+    std.mem.writeInt(i32, info[8..12], ipproto_ip, .little);
+    std.mem.writeInt(i32, info[12..16], ip_pktinfo, .little);
+    std.mem.writeInt(i32, info[16..20], if (over_loopback) 1 else 2, .little); // ipi_ifindex
+    info[20..24].* = dst; // ipi_spec_dst
+    info[24..28].* = dst; // ipi_addr
+    const len: u64 = @min(full, room);
+    if (len < full) {
+        msg.flags |= msg_ctrunc;
+        std.mem.writeInt(u64, info[0..8], len, .little);
+    }
+    @memcpy(@as([*]u8, @ptrFromInt(msg.control))[0..len], info[0..len]);
+    msg.controllen = @min((len + 7) & ~@as(u64, 7), room);
+}
+
+const msg_ctrunc = 0x8;
 
 /// An error met after a call had done something, which returned what it
 /// had done: kept for the socket's next read (and `SO_ERROR`, and `poll`),
@@ -1491,7 +1611,19 @@ fn resetOf(s: *Sim, slot: *const Slot) bool {
 }
 
 /// The timeouts; any other option is accepted and changes nothing.
+const ipproto_ip = 0;
+const ip_pktinfo = 8;
+
 fn setsockopt(slot: *Slot, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
+    if (level == ipproto_ip and name == ip_pktinfo) {
+        // As Linux's `do_ip_setsockopt`: the length is an `int`; an `int`
+        // is read, or a byte, or (a length of 0) nothing, which is 0.
+        const n: i32 = @bitCast(@as(u32, @truncate(len)));
+        if (n < 0) return fail(.INVAL);
+        if (n > 0 and value_ptr == 0) return fail(.FAULT);
+        slot.pktinfo = if (n >= 4) @as(*align(1) const i32, @ptrFromInt(value_ptr)).* != 0 else if (n >= 1) @as(*const u8, @ptrFromInt(value_ptr)).* != 0 else false;
+        return 0;
+    }
     const which = sysfd.timeoutOption(level, name) orelse return 0;
     const timeout = switch (sysfd.readTimeout(value_ptr, len)) {
         .set => |t| t,
@@ -1540,10 +1672,19 @@ fn getsockopt(s: *Sim, slot: *Slot, level: u64, name: u64, value_ptr: u64, len_p
     }, value_ptr, len_ptr);
     if (value_ptr == 0 or len_ptr == 0) return fail(.FAULT);
     const len: *align(1) u32 = @ptrFromInt(len_ptr);
+    // An IP option's small value in a buffer shorter than an `int`: one
+    // byte (`do_ip_getsockopt`).
+    if (level == ipproto_ip and name == ip_pktinfo and len.* > 0 and len.* < 4) {
+        @as(*u8, @ptrFromInt(value_ptr)).* = @intFromBool(slot.pktinfo);
+        len.* = 1;
+        return 0;
+    }
     if (len.* < 4) return fail(.INVAL);
     const sol_socket = 1;
     const value: u32 = if (level == sol_socket and name == 3) // SO_TYPE
         (if (slot.mode == .stream) sock_stream else sock_dgram)
+    else if (level == ipproto_ip and name == ip_pktinfo)
+        @intFromBool(slot.pktinfo)
     else if (level == sol_socket and name == 4) blk: { // SO_ERROR, cleared
         // A reset not yet reported is reported here, once.
         if (slot.kind == .stream and !slot.reset_reported and s.streamReset(slot.handle)) {

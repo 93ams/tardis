@@ -5,6 +5,45 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 167 (core: IP_PKTINFO on IPv4 datagram sockets in system-call mode)
+
+A UDP server bound to the wildcard answers from the address a request was sent to, which `IP_PKTINFO` tells it: a DNS server, a QUIC endpoint. In system-call mode the option changed nothing, and ancillary data on an IPv4 socket was a stray.
+
+**What it is** (`src/sim/sysnet.zig`, `putPktinfo`, `sourceRefused`, `setsockopt`, `getsockopt`).
+- `setsockopt(IPPROTO_IP, IP_PKTINFO)` and `getsockopt` as Linux's: the length an `int`, a byte read for less, a length of 0 turning it off, and one byte back for a short buffer.
+- A datagram socket that asked for it gets a `struct in_pktinfo` with each `recvmsg`, saying where the datagram was sent:
+  - to 127.x: the loopback interface (1) and 127.0.0.1;
+  - from this node to its own address: the loopback interface and that address;
+  - from another node: the node's interface (2) and its address.
+  It is cut to the room as Linux's `put_cmsg` cuts it, with `MSG_CTRUNC`.
+- `sendmsg` takes an `IP_PKTINFO` message naming the source the model would use anyway: the wildcard, or the address and interface toward the destination. As Linux's `ip_cmsg_send`, it passes over other levels and refuses `SOL_SOCKET`'s other types, `SCM_RIGHTS` among them, with `EINVAL`. The destination is looked at first.
+
+**Tested** (`src/tests/sysmode_test.zig`), on two nodes:
+- the option set, read back, and off by a length of 0;
+- a one-byte read of it;
+- datagrams over loopback, from another node and from the node to its own address, with their interface and addresses;
+- no room, and room for part of the message;
+- a `recvmsg` that asks for no sender;
+- sends naming the wildcard and the loopback source;
+- another level passed over, `SCM_RIGHTS` refused, `EDESTADDRREQ` first;
+- a source the model does not give, as a stray.
+
+An earlier stray test that passed a descriptor through a UDP socket is now answered as Linux answers it, and was taken out of the strays.
+
+**Review.** A fresh reviewer found these, fixed and tested:
+- with room for part of the message nothing was written;
+- a datagram from the node to its own address was reported on the node's interface, where Linux's comes over loopback;
+- a length of 0 and a one-byte buffer were refused;
+- ancillary data was looked at before the destination;
+- other levels were strays, and `SCM_RIGHTS` on IPv4 a stray where Linux says `EINVAL`;
+- two docs still said there was no ancillary data.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (86 of 86). Not run: release builds.
+
+**Limits.**
+- The model keeps no destination beyond "over loopback": a datagram sent to 127.0.0.5 is reported as sent to 127.0.0.1.
+- Another source address, IP options (`IP_TTL`, `IP_TOS`) and `SOL_SOCKET`'s send options are strays.
+
 ## Revision 165 (core: system-call mode on several workers, under guided exploration and the security layer, and CPython; what cannot be done soundly)
 
 System-call mode had never run on several worker threads, under guided exploration or with the security layer attached, and no language runtime but Rust's and C++'s had run under it.

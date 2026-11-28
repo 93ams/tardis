@@ -2645,11 +2645,6 @@ fn passesThroughPair(env: *Env) !void {
     passesDescriptor((try socketPair(0))[0]);
 }
 
-fn passesThroughSocket(env: *Env) !void {
-    _ = env;
-    passesDescriptor(try ok(sys(.socket, 2, 2, 0, 0)));
-}
-
 /// A datagram of 4098 bytes in two pieces: more than is put together.
 fn longGatheredDatagram(env: *Env) !void {
     _ = env;
@@ -2693,7 +2688,7 @@ fn peeksAtMessage(env: *Env) !void {
 
 test "system-call mode: a message with a descriptor in it, a long datagram in pieces and a look at a pair's message are still stray calls" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
-    inline for (.{ passesThroughPair, passesThroughSocket, longGatheredDatagram, peeksAtMessage, sendsMore }) |body| {
+    inline for (.{ passesThroughPair, longGatheredDatagram, peeksAtMessage, sendsMore }) |body| {
         try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
     }
     // A look at an IPv4 socket's message is answered (revision 144): with
@@ -7180,4 +7175,144 @@ test "system-call mode: guided exploration finds what random seeds do not, and a
     try testing.expectError(error.AssertionFailed, tardis.check(gpa, branchesOnInput, o2));
     try testing.expectError(error.AssertionFailed, tardis.check(gpa, branchesOnInput, o4));
     try testing.expectEqualStrings(two.token(), four.token());
+}
+
+// --- IP_PKTINFO on IPv4 datagram sockets (revision 167) -----------------------------
+
+const Pktinfo = extern struct { len: usize, level: i32, kind: i32, ifindex: i32, spec_dst: [4]u8, addr: [4]u8, pad: [4]u8 };
+
+fn sendsFromNodeOne() void {
+    const u = ok(sys(.socket, 2, 2, 0, 0)) catch return;
+    defer close(u);
+    const to = sockaddr(.{ 10, 0, 0, 1 }, 9800);
+    _ = sys6(.sendto, u, @intFromPtr("far"), 3, 0, @intFromPtr(&to), @sizeOf(SockaddrIn));
+}
+
+fn receivePktinfo(fd: usize, info: *Pktinfo, room: usize, wants_name: bool) !struct { n: usize, flags: u32, controllen: usize, from: SockaddrIn } {
+    var buf: [16]u8 = undefined;
+    var from: SockaddrIn = undefined;
+    const into = [_]Iovec2{vec(&buf)};
+    var msg: Msghdr = .{ .iov = @intFromPtr(&into), .iovlen = 1, .control = @intFromPtr(info), .controllen = room };
+    if (wants_name) {
+        msg.name = @intFromPtr(&from);
+        msg.namelen = @sizeOf(SockaddrIn);
+    }
+    const n = try ok(sys(.recvmsg, fd, @intFromPtr(&msg), 0, 0));
+    return .{ .n = n, .flags = msg.flags, .controllen = msg.controllen, .from = from };
+}
+
+fn receivesPktinfo(env: *Env) !void {
+    const u = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(u);
+    const here = sockaddr(.{ 0, 0, 0, 0 }, 9800);
+    _ = try ok(sys(.bind, u, @intFromPtr(&here), @sizeOf(SockaddrIn), 0));
+    const one: i32 = 1;
+    _ = try ok(sys6(.setsockopt, u, 0, 8, @intFromPtr(&one), 4, 0)); // IP_PKTINFO
+    var value: i32 = -1;
+    var value_len: u32 = 4;
+    _ = try ok(sys6(.getsockopt, u, 0, 8, @intFromPtr(&value), @intFromPtr(&value_len), 0));
+    try testing.expectEqual(@as(i32, 1), value);
+    // Over loopback: interface 1, 127.0.0.1; the sender still named.
+    const c = try ok(sys(.socket, 2, 2, 0, 0));
+    defer close(c);
+    const to = sockaddr(.{ 127, 0, 0, 1 }, 9800);
+    _ = try ok(sys6(.sendto, c, @intFromPtr("near"), 4, 0, @intFromPtr(&to), @sizeOf(SockaddrIn)));
+    var info: Pktinfo = undefined;
+    var r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), true);
+    try testing.expectEqual(@as(usize, 4), r.n);
+    try testing.expectEqual(@as(usize, 32), r.controllen);
+    try testing.expectEqual(@as(usize, 28), info.len);
+    try testing.expectEqual(@as(i32, 0), info.level);
+    try testing.expectEqual(@as(i32, 8), info.kind);
+    try testing.expectEqual(@as(i32, 1), info.ifindex);
+    try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, info.addr);
+    try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, info.spec_dst);
+    try testing.expectEqual([4]u8{ 127, 0, 0, 1 }, r.from.addr);
+    // From another node, to this node's address: interface 2, that address;
+    // with no name asked for.
+    try env.spawnOn(1, sendsFromNodeOne, .{});
+    sleepsMs(50);
+    r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), false);
+    try testing.expectEqual(@as(usize, 3), r.n);
+    try testing.expectEqual(@as(i32, 2), info.ifindex);
+    try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, info.addr);
+    try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, info.spec_dst);
+    // From this node to its own address: over loopback (found by review).
+    const self_to = sockaddr(.{ 10, 0, 0, 1 }, 9800);
+    _ = try ok(sys6(.sendto, c, @intFromPtr("self"), 4, 0, @intFromPtr(&self_to), @sizeOf(SockaddrIn)));
+    r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), true);
+    try testing.expectEqual(@as(i32, 1), info.ifindex);
+    try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, info.addr);
+    // Room for the header and part of it: cut there, as `put_cmsg` cuts
+    // (found by review).
+    _ = try ok(sys6(.sendto, c, @intFromPtr("cut"), 3, 0, @intFromPtr(&to), @sizeOf(SockaddrIn)));
+    info = std.mem.zeroes(Pktinfo);
+    r = try receivePktinfo(u, &info, 20, true);
+    try testing.expectEqual(@as(usize, 3), r.n);
+    try testing.expectEqual(@as(u32, 0x8), r.flags & 0x8);
+    try testing.expectEqual(@as(usize, 20), r.controllen);
+    try testing.expectEqual(@as(usize, 20), info.len);
+    try testing.expectEqual(@as(i32, 1), info.ifindex);
+    // No room: the datagram, and `MSG_CTRUNC`.
+    _ = try ok(sys6(.sendto, c, @intFromPtr("tight"), 5, 0, @intFromPtr(&to), @sizeOf(SockaddrIn)));
+    r = try receivePktinfo(u, &info, 0, true);
+    try testing.expectEqual(@as(usize, 5), r.n);
+    try testing.expectEqual(@as(u32, 0x8), r.flags & 0x8);
+    try testing.expectEqual(@as(usize, 0), r.controllen);
+    // A one-byte buffer gets one byte (found by review).
+    var byte: [4]u8 = .{ 9, 9, 9, 9 };
+    var byte_len: u32 = 1;
+    _ = try ok(sys6(.getsockopt, u, 0, 8, @intFromPtr(&byte), @intFromPtr(&byte_len), 0));
+    try testing.expectEqual(@as(u32, 1), byte_len);
+    try testing.expectEqual([4]u8{ 1, 9, 9, 9 }, byte);
+    // Off again, by a length of 0, as Linux reads it (found by review):
+    // nothing ancillary.
+    _ = try ok(sys6(.setsockopt, u, 0, 8, 0, 0, 0));
+    _ = try ok(sys6(.sendto, c, @intFromPtr("off"), 3, 0, @intFromPtr(&to), @sizeOf(SockaddrIn)));
+    r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), true);
+    try testing.expectEqual(@as(usize, 0), r.controllen);
+    // `sendmsg` with the source the model uses anyway: the wildcard, and
+    // the loopback address toward loopback.
+    for ([_][4]u8{ .{ 0, 0, 0, 0 }, .{ 127, 0, 0, 1 } }) |source| {
+        var src: Pktinfo = .{ .len = 28, .level = 0, .kind = 8, .ifindex = 0, .spec_dst = source, .addr = @splat(0), .pad = @splat(0) };
+        const out = [_]Iovec2{vec("src")};
+        const msg: Msghdr = .{ .name = @intFromPtr(&to), .namelen = @sizeOf(SockaddrIn), .iov = @intFromPtr(&out), .iovlen = 1, .control = @intFromPtr(&src), .controllen = 32 };
+        try testing.expectEqual(@as(isize, 3), sys(.sendmsg, c, @intFromPtr(&msg), 0, 0));
+        r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), true);
+        try testing.expectEqual(@as(usize, 3), r.n);
+    }
+    // Another level is passed over; `SCM_RIGHTS` on an IPv4 socket is
+    // `EINVAL`, as Linux's `ip_cmsg_send` (found by review).
+    var other: Pktinfo = .{ .len = 28, .level = 41, .kind = 8, .ifindex = 0, .spec_dst = @splat(0), .addr = @splat(0), .pad = @splat(0) };
+    const out = [_]Iovec2{vec("lvl")};
+    var msg: Msghdr = .{ .name = @intFromPtr(&to), .namelen = @sizeOf(SockaddrIn), .iov = @intFromPtr(&out), .iovlen = 1, .control = @intFromPtr(&other), .controllen = 32 };
+    try testing.expectEqual(@as(isize, 3), sys(.sendmsg, c, @intFromPtr(&msg), 0, 0));
+    r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), true);
+    other = .{ .len = 20, .level = 1, .kind = 1, .ifindex = @intCast(c), .spec_dst = @splat(0), .addr = @splat(0), .pad = @splat(0) };
+    try testing.expectEqual(errOf(.INVAL), sys(.sendmsg, c, @intFromPtr(&msg), 0, 0));
+    // With no destination, that is said first.
+    msg.name = 0;
+    msg.namelen = 0;
+    try testing.expectEqual(errOf(.DESTADDRREQ), sys(.sendmsg, c, @intFromPtr(&msg), 0, 0));
+}
+
+test "system-call mode: IP_PKTINFO says where a datagram was sent, as Linux's" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, receivesPktinfo, .{ .iterations = 10, .mode = .syscalls, .nodes = 2 });
+}
+
+fn sendsFromOtherSource(env: *Env) !void {
+    _ = env;
+    const c = try ok(sys(.socket, 2, 2, 0, 0));
+    const to = sockaddr(.{ 127, 0, 0, 1 }, 9801);
+    var src: Pktinfo = .{ .len = 28, .level = 0, .kind = 8, .ifindex = 0, .spec_dst = .{ 10, 9, 9, 9 }, .addr = @splat(0), .pad = @splat(0) };
+    const out = [_]Iovec2{vec("x")};
+    const msg: Msghdr = .{ .name = @intFromPtr(&to), .namelen = @sizeOf(SockaddrIn), .iov = @intFromPtr(&out), .iovlen = 1, .control = @intFromPtr(&src), .controllen = 32 };
+    _ = sys(.sendmsg, c, @intFromPtr(&msg), 0, 0);
+    close(c);
+}
+
+test "system-call mode: a datagram sent from a source address the model does not give is a stray call" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try testing.expectError(error.StraySyscall, tardis.check(gpa, sendsFromOtherSource, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
 }
