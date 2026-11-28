@@ -2859,8 +2859,9 @@ fn ofdLocks(env: *Env) !void {
     const wo = try open("wal", o_wronly);
     defer close(wo);
     try testing.expectEqual(errOf(.BADF), lockRange(wo, f_ofd_setlk, f_rdlck, 40, 1));
-    // A POSIX record lock is still granted, whatever is locked.
-    _ = try ok(lockRange(wo, 6, f_wrlck, 0, 0)); // F_SETLK
+    // A POSIX record lock is in the way of the open files' locks
+    // (revision 164; until then it was granted whatever was locked).
+    try testing.expectEqual(errOf(.AGAIN), lockRange(wo, 6, f_wrlck, 0, 0)); // F_SETLK
 }
 
 var waiter_result: isize = 1;
@@ -6973,4 +6974,121 @@ test "system-call mode: a write with O_SYNC is kept by a power loss, as an fsync
     unsynced_lost = 0;
     try tardis.check(gpa, writesSynced, .{ .iterations = 50, .mode = .syscalls, .personas = &.{.linux_ext4} });
     try testing.expect(unsynced_lost > 0);
+}
+
+// --- POSIX record locks against open-file-description locks (revision 164) ------------
+
+const f_getlk = 5;
+const f_setlk = 6;
+const f_setlkw = 7;
+
+fn getLock(fd: usize, cmd: usize, kind: i16, start: i64, len: i64) !Flock {
+    var fl: Flock = .{ .type = kind, .start = start, .len = len };
+    _ = try ok(sys(.fcntl, fd, cmd, @intFromPtr(&fl), 0));
+    return fl;
+}
+
+var posix_wait_result: isize = 1;
+
+fn posixWaits(fd: usize) void {
+    posix_wait_result = lockRange(fd, f_setlkw, f_wrlck, 40, 5);
+}
+
+fn posixLocks(env: *Env) !void {
+    const a = try open("posix", o_creat | o_rdwr);
+    defer close(a);
+    try writeAll(a, "0123456789abcdefghij");
+    const b = try open("posix", o_rdwr);
+    const c = try open("posix", o_rdwr);
+    defer close(c);
+    // The process's own never conflict, through whichever open file.
+    _ = try ok(lockRange(a, f_setlk, f_wrlck, 0, 10));
+    _ = try ok(lockRange(b, f_setlk, f_wrlck, 0, 10));
+    try testing.expectEqual(@as(i16, f_unlck), (try getLock(b, f_getlk, f_wrlck, 0, 10)).type);
+    // An open file's lock meets them: refused, and told of them, with the
+    // process's number.
+    try testing.expectEqual(errOf(.AGAIN), lockRange(c, f_ofd_setlk, f_rdlck, 5, 1));
+    const seen = try getLock(c, f_ofd_getlk, f_rdlck, 5, 1);
+    try testing.expectEqual(@as(i16, f_wrlck), seen.type);
+    try testing.expectEqual(@as(i64, 0), seen.start);
+    try testing.expectEqual(@as(i64, 10), seen.len);
+    try testing.expectEqual(@as(i32, @intCast(sys(.getpid, 0, 0, 0, 0))), seen.pid);
+    // And the other way: an open file's lock refuses the process's, and
+    // `F_GETLK` tells of it with no process (-1).
+    _ = try ok(lockRange(c, f_ofd_setlk, f_rdlck, 20, 10));
+    try testing.expectEqual(errOf(.AGAIN), lockRange(a, f_setlk, f_wrlck, 25, 1));
+    const other = try getLock(a, f_getlk, f_wrlck, 25, 1);
+    try testing.expectEqual(@as(i16, f_rdlck), other.type);
+    try testing.expectEqual(@as(i32, -1), other.pid);
+    _ = try ok(lockRange(a, f_setlk, f_rdlck, 25, 1)); // reading with reading
+    // Closing any descriptor of the file gives the process's locks up, as
+    // POSIX has it: those taken through `a` too.
+    close(b);
+    _ = try ok(lockRange(c, f_ofd_setlk, f_wrlck, 0, 10));
+    _ = try ok(lockRange(c, f_ofd_setlk, f_unlck, 0, 0));
+    // `F_SETLKW` waits, in virtual time, for an open file's lock to go.
+    _ = try ok(lockRange(c, f_ofd_setlk, f_wrlck, 40, 5));
+    posix_wait_result = 1;
+    var waiter = try env.io.concurrent(posixWaits, .{a});
+    sleepsMs(10);
+    try testing.expectEqual(@as(isize, 1), posix_wait_result);
+    _ = try ok(lockRange(c, f_ofd_setlk, f_unlck, 40, 5));
+    waiter.await(env.io);
+    try testing.expectEqual(@as(isize, 0), posix_wait_result);
+    // Linux's errors, as the open files' calls have them, but `l_pid`,
+    // which a POSIX lock ignores.
+    var fl: Flock = .{ .type = f_wrlck, .start = 0, .len = 1, .pid = 1234 };
+    _ = try ok(sys(.fcntl, a, f_setlk, @intFromPtr(&fl), 0));
+    try testing.expectEqual(errOf(.INVAL), lockRange(a, f_getlk, f_unlck, 0, 1));
+    try testing.expectEqual(errOf(.FAULT), sys(.fcntl, a, f_setlk, 0, 0));
+}
+
+var posix_closed_result: isize = 1;
+
+fn posixWaitsThrough(fd: usize) void {
+    posix_closed_result = lockRange(fd, f_setlkw, f_wrlck, 60, 1);
+}
+
+/// Found by review: a POSIX lock that waits through a number closed
+/// meanwhile says `EBADF` once it would be granted, and holds nothing, as
+/// Linux's `fcntl_setlk`; a passed descriptor dropped unreceived is not
+/// the process's close, and its locks stay.
+fn posixLockEdges(env: *Env) !void {
+    const a = try open("edges", o_creat | o_rdwr);
+    defer close(a);
+    const c = try open("edges", o_rdwr);
+    defer close(c);
+    // Through a number closed, a duplicate keeping the file.
+    const b = try open("edges", o_rdwr);
+    const d = try ok(sys(.dup, b, 0, 0, 0));
+    defer close(d);
+    _ = try ok(lockRange(c, f_ofd_setlk, f_wrlck, 60, 1));
+    posix_closed_result = 1;
+    var waiter = try env.io.concurrent(posixWaitsThrough, .{b});
+    sleepsMs(5);
+    close(b);
+    sleepsMs(5);
+    try testing.expectEqual(@as(isize, 1), posix_closed_result); // still waiting
+    _ = try ok(lockRange(c, f_ofd_setlk, f_unlck, 60, 1));
+    waiter.await(env.io);
+    try testing.expectEqual(errOf(.BADF), posix_closed_result);
+    _ = try ok(lockRange(c, f_ofd_setlk, f_wrlck, 60, 1)); // nothing held
+    _ = try ok(lockRange(c, f_ofd_setlk, f_unlck, 60, 1));
+    // A passed descriptor dropped: the lock stays.
+    _ = try ok(lockRange(a, f_setlk, f_wrlck, 0, 10));
+    const pair = try socketPair(0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    try testing.expectEqual(errOf(.BADF), sendFds(pair[0], "x", &.{ @intCast(a), 999 }));
+    try testing.expectEqual(errOf(.AGAIN), lockRange(c, f_ofd_setlk, f_wrlck, 0, 1));
+    // The root descriptor: read-locked, not write-locked.
+    const root: usize = @intCast(tardis.syscall_root_fd);
+    _ = try ok(lockRange(root, f_setlk, f_rdlck, 0, 0));
+    try testing.expectEqual(errOf(.BADF), lockRange(root, f_setlk, f_wrlck, 0, 0));
+}
+
+test "system-call mode: POSIX record locks are the process's, and meet open-file-description locks as on Linux" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, posixLocks, .{ .iterations = 10, .mode = .syscalls });
+    try tardis.check(gpa, posixLockEdges, .{ .iterations = 10, .mode = .syscalls });
 }

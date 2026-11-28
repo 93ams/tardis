@@ -5,6 +5,44 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 164 (core: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode)
+
+POSIX record locks (`F_SETLK`, `F_SETLKW`, `F_GETLK`) were granted without being recorded in system-call mode. One process's locks never conflict with one another, and the simulation's node is one process. But Linux's conflict with open-file-description locks, both ways, and a test of code that mixes the two (or of SQLite next to a program using `F_OFD_*`) met none of it.
+
+**What it is** (`src/sim/sysemu.zig`, `ofdLock` with `posix`, `posix_owner`, `dropPosixLocks`, `closeFile`). POSIX locks are recorded in the same table as the open files' locks, held by the node's process, and as on Linux:
+- they never conflict with one another, through whichever open file;
+- they conflict with open-file-description locks both ways;
+- `F_GETLK` and `F_OFD_GETLK` tell of the other kind: `l_pid` -1 for an open file's lock, the process's number for a POSIX one;
+- the process's locks on a file go when it closes any descriptor of that file, as POSIX has it (a passed descriptor dropped unreceived is not such a close);
+- `F_SETLKW` waits in virtual time. One whose descriptor number is closed meanwhile says `EBADF` once it would be granted, and holds nothing (`fcntl_setlk`);
+- a reading lock of the root descriptor is granted, and a writing one is `EBADF`.
+
+**Tested** (`src/tests/sysmode_test.zig`):
+- two opens' POSIX locks over one range;
+- an open file's lock refused by them, and told of them with the process's number;
+- the other way, with -1;
+- reading with reading;
+- a close of another descriptor giving up locks taken through the first;
+- `F_SETLKW` waiting 10 ms for an open file's lock;
+- the errors, and `l_pid` ignored;
+- a wait through a number closed while a duplicate keeps the file (`EBADF`, nothing held);
+- a lock kept when a `sendmsg` drops the descriptor it would have passed;
+- the root descriptor.
+
+An earlier assertion that a POSIX lock is granted whatever is locked now expects the conflict. SQLite, which locks with these, passes 8 of 8.
+
+**Review.** A fresh reviewer found these, fixed and tested:
+- dropping a passed descriptor that was never received gave up the process's locks;
+- an `F_SETLKW` whose number was closed while it waited returned 0 holding nothing, where Linux waits and then says `EBADF`, also when a duplicate keeps the file;
+- a lock of the root descriptor was `EBADF`.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries, and SQLite 8 of 8; the Rust crate, 18 of 18 on musl and on glibc 2.41; Windows, every build step (86 of 86). Not run: release builds.
+
+**Limits.**
+- POSIX and open-file-description locks share one table, `ofd_max` ranges over a run's nodes.
+- `l_pid` is the host process's number on every node, as `getpid` says.
+- A lock of the random device goes to that device's own answer.
+
 ## Revision 163 (core: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode)
 
 These open flags were ignored in system-call mode: a symbolic link was followed under `O_NOFOLLOW`, a write under `O_SYNC` was as durable as any other, and an `O_PATH` descriptor could read. Programs that rely on them were not tested: a database that opens its log `O_DSYNC`, a tool that walks a tree with `O_NOFOLLOW|O_DIRECTORY`, Rust's and glibc's `O_PATH` descriptors.

@@ -34,9 +34,15 @@
 //! Not modelled, and answered as a single-user, single-process system
 //! would: owners and permission bits (every file is 0644 and every
 //! directory 0755, owned by user 1000; `fchmod` and `fchown` succeed and
-//! change nothing), record locks (`fcntl` grants every one: POSIX record
-//! locks never conflict inside one process, and the simulation is one
-//! process).
+//! change nothing).
+//!
+//! POSIX record locks (`F_SETLK`, `F_SETLKW`, `F_GETLK`, revision 164)
+//! are recorded, held by the node's process: they never conflict with
+//! one another (one process's never do), they do with
+//! open-file-description locks, both ways, as on Linux, and `F_GETLK`
+//! reports such a lock (`l_pid` -1). The process's locks on a file go when
+//! it closes any descriptor of that file, as POSIX has it, or with its
+//! node's crash.
 //!
 //! Open flags (revision 163): `O_NOFOLLOW` refuses a symbolic link as the
 //! last component (`ELOOP`; with `O_CREAT|O_EXCL`, `EEXIST` comes first);
@@ -69,11 +75,9 @@
 //! free; a lock goes with the last descriptor of its open file, and with
 //! its node's crash. A run in which every task waits for a lock fails as
 //! a deadlock, where Linux would wait forever (it does not detect one
-//! among these locks either). Divergences: a POSIX record lock, which
-//! this grants without recording it, never conflicts with an
-//! open-file-description lock, where on Linux the two kinds do; and a
-//! run has at most `ofd_max` locked ranges over all its nodes, and
-//! `waiters_max` tasks waiting for one (`ENOLCK` past them).
+//! among these locks either). Divergence: a run has at most `ofd_max`
+//! locked ranges over all its nodes, POSIX and open-file-description
+//! together, and `waiters_max` tasks waiting for one (`ENOLCK` past them).
 //!
 //! `flock` (revision 139, which `std.Io.File.lock` makes) is modelled the
 //! same way: a lock of the whole file, shared or exclusive, held by the
@@ -494,6 +498,12 @@ pub fn receiveDescriptor(s: *Sim, internal: i32) ?u32 {
 
 /// ... and closed if it never is.
 pub fn dropDescriptor(s: *Sim, internal: i32) void {
+    // Not the process's close of a descriptor (Linux's `fput` of a file
+    // in flight never reaches `filp_flush`): its POSIX locks stay.
+    if ((simulated(internal) or isDupFd(internal)) and internal != root_fd and internal != random_fd) {
+        _ = closeFile(s, internal, false);
+        return;
+    }
     _ = inner(s, 3, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 });
 }
 
@@ -926,7 +936,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             return switch (number) {
                 0 => read(s, fd, a[1], a[2], null),
                 1 => write(s, fd, a[1], a[2], null),
-                3 => close(s, raw),
+                3 => closeFile(s, raw, true),
                 32 => duplicate(s, fd),
                 5 => fstat(s, fd, a[1]),
                 8 => lseek(s, fd, @bitCast(a[1]), @truncate(a[2])),
@@ -934,7 +944,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
                 18 => write(s, fd, a[1], a[2], a[3]),
                 19 => vectors(s, fd, a[1], a[2], null, .read),
                 20 => vectors(s, fd, a[1], a[2], null, .write),
-                72 => fcntl(s, fd, @truncate(a[1]), a[2]),
+                72 => fcntl(s, fd, raw, @truncate(a[1]), a[2]),
                 73 => flock(s, fd, a[1]),
                 74 => fsync(s, fd, false),
                 75 => fsync(s, fd, true),
@@ -1369,7 +1379,10 @@ fn vectorsRandom(s: *Sim, iov_ptr: u64, count: u64) u64 {
     return getrandom(s, first[0], first[1]);
 }
 
-fn close(s: *Sim, raw: i32) u64 {
+/// `close`; `by_process`: the process closing a descriptor, which gives
+/// up its POSIX locks on the file (false for a passed descriptor
+/// dropped).
+fn closeFile(s: *Sim, raw: i32, by_process: bool) u64 {
     if (raw == root_fd) {
         // Always open; a `flock` lock of the root goes with the call, as
         // with the last descriptor of an open file.
@@ -1377,9 +1390,18 @@ fn close(s: *Sim, raw: i32) u64 {
         return 0;
     }
     const fd = resolve(s, raw);
-    if (handleOf(s, fd) == null) return fail(.BADF);
+    const closing = handleOf(s, fd) orelse return fail(.BADF);
     const node = s.currentNode();
     const value = valueOf(fd);
+    // The process's POSIX locks on the file go when it closes any
+    // descriptor of it, as POSIX has it; a POSIX lock that waits through
+    // this number will find it closed.
+    if (by_process) {
+        if (dropPosixLocks(node, closing.inode)) s.wakeNetwork();
+        for (&waiters) |*w| if (w.used and w.node == node and w.number == raw) {
+            w.number_closed = true;
+        };
+    }
     if (isDupFd(raw)) {
         dups[@intCast(raw - dup_base)] = .{};
         // The handle is closed with its last number.
@@ -1874,9 +1896,26 @@ fn msync(s: *Sim, addr: u64, len: u64, flags: u32) u64 {
 /// `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` (the append flag), and the
 /// record locks, every one of which is granted: POSIX record locks belong
 /// to the process, so within one process they never conflict.
-fn fcntl(s: *Sim, fd: i32, cmd: u32, arg: u64) ?u64 {
+fn fcntl(s: *Sim, fd: i32, raw: i32, cmd: u32, arg: u64) ?u64 {
     // F_DUPFD, F_DUPFD_CLOEXEC; of the root descriptor, a stray, as `dup`.
     if (cmd == 0 or cmd == 1030) return duplicate(s, fd);
+    // A record lock of the root directory, open for reading only: a
+    // reading lock is granted (nothing else can lock the root here), one
+    // for writing is `EBADF`; nothing is in the way of a test.
+    if (fd == root_fd) switch (cmd) {
+        5, 6, 7, 36, 37, 38 => {
+            if (arg == 0) return fail(.FAULT);
+            const fl: *align(1) Flock = @ptrFromInt(arg);
+            if (fl.type != f_rdlck and fl.type != f_wrlck and fl.type != f_unlck) return fail(.INVAL);
+            if (cmd == 5 or cmd == 36) {
+                if (fl.type == f_unlck) return fail(.INVAL);
+                fl.type = f_unlck;
+                return 0;
+            }
+            return if (fl.type == f_wrlck) fail(.BADF) else 0;
+        },
+        else => {},
+    };
     const h = handleOf(s, fd) orelse return fail(.BADF);
     switch (cmd) {
         1 => return 1, // F_GETFD: close-on-exec, which no simulated descriptor outlives
@@ -1899,13 +1938,11 @@ fn fcntl(s: *Sim, fd: i32, cmd: u32, arg: u64) ?u64 {
             h.direct = arg & o_direct != 0;
             return 0;
         },
-        36, 37, 38 => return ofdLock(s, fd, cmd, arg), // F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW
-        5 => { // F_GETLK: nothing would block
-            if (arg == 0) return fail(.FAULT);
-            @as(*align(1) u16, @ptrFromInt(arg)).* = 2; // l_type = F_UNLCK
-            return 0;
-        },
-        6, 7 => return if (arg == 0) fail(.FAULT) else 0, // F_SETLK, F_SETLKW: one process never conflicts with itself
+        36, 37, 38 => return ofdLock(s, fd, raw, cmd, arg, false), // F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW
+        // F_GETLK, F_SETLK, F_SETLKW: the process's own, as the OFD calls.
+        5 => return ofdLock(s, fd, raw, 36, arg, true),
+        6 => return ofdLock(s, fd, raw, 37, arg, true),
+        7 => return ofdLock(s, fd, raw, 38, arg, true),
         else => return fail(.INVAL),
     }
 }
@@ -1961,9 +1998,24 @@ threadlocal var ranges: [ofd_max]Range = @splat(.{});
 /// A task in `F_OFD_SETLKW`: the open file it locks through. A handle
 /// value is reused by the next open once its file is closed, so the
 /// close is noted here, where the waiter finds it.
-const Waiter = struct { used: bool = false, node: u16 = 0, value: u32 = 0, closed: bool = false };
+/// The number it waits through, too: a POSIX lock's wait ends with
+/// `EBADF` when that number is closed, whatever keeps the file open.
+const Waiter = struct { used: bool = false, node: u16 = 0, value: u32 = 0, closed: bool = false, number: i32 = 0, number_closed: bool = false };
 pub const waiters_max = 64;
 threadlocal var waiters: [waiters_max]Waiter = @splat(.{});
+
+/// Frees the POSIX locks the node's process held on `inode`; true if
+/// there were any.
+fn dropPosixLocks(node: u16, inode: vfs_mod.InodeId) bool {
+    var any = false;
+    for (&ranges) |*r| {
+        if (r.live() and r.node == node and r.value == posix_owner and r.inode == inode and !r.flock) {
+            r.* = .{};
+            any = true;
+        }
+    }
+    return any;
+}
 
 /// Frees the ranges an open file held; true if there were any.
 fn dropLocks(node: u16, value: u32) bool {
@@ -1989,17 +2041,22 @@ fn conflict(node: u16, value: u32, inode: vfs_mod.InodeId, start: u64, end: u64,
     return null;
 }
 
-/// `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW`.
-fn ofdLock(s: *Sim, fd: i32, cmd: u32, arg: u64) u64 {
+/// The owner of the node's process's POSIX record locks in `ranges`: no
+/// handle's value is 0.
+const posix_owner: u32 = 0;
+
+/// `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW`, and with `posix` the
+/// process's `F_GETLK`, `F_SETLK`, `F_SETLKW` (by the OFD numbers).
+fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u64 {
     if (arg == 0) return fail(.FAULT);
     const fl: *align(1) Flock = @ptrFromInt(arg);
-    // Linux insists on 0: an open file has no process.
-    if (fl.pid != 0) return fail(.INVAL);
+    // Linux insists on 0 for an open file's lock, which has no process.
+    if (!posix and fl.pid != 0) return fail(.INVAL);
     if (fl.type != f_rdlck and fl.type != f_wrlck and fl.type != f_unlck) return fail(.INVAL);
     if (cmd == 36 and fl.type == f_unlck) return fail(.INVAL);
     const h = handleOf(s, fd) orelse return fail(.BADF);
     const node = s.currentNode();
-    const value = valueOf(fd);
+    const value = if (posix) posix_owner else valueOf(fd);
     const inode = h.inode;
     // The range, from where `l_whence` says.
     const base: i64 = switch (fl.whence) {
@@ -2033,7 +2090,9 @@ fn ofdLock(s: *Sim, fd: i32, cmd: u32, arg: u64) u64 {
         fl.whence = 0;
         fl.start = @intCast(r.start);
         fl.len = if (r.end == to_end) 0 else @intCast(r.end - r.start);
-        fl.pid = -1;
+        // An open file's lock has no process (-1); a POSIX one is the
+        // process's.
+        fl.pid = if (r.value == posix_owner) @intCast(@as(u32, @truncate(syscalls.raw6(39, 0, 0, 0, 0, 0, 0)))) else -1;
         return 0;
     }
     const exclusive = fl.type == f_wrlck;
@@ -2047,14 +2106,22 @@ fn ofdLock(s: *Sim, fd: i32, cmd: u32, arg: u64) u64 {
             s.limitHit(.sys_lock_waiters, node);
             return fail(.NOLCK);
         };
-        w.* = .{ .used = true, .node = node, .value = value };
+        w.* = .{ .used = true, .node = node, .value = valueOf(fd), .number = raw_number };
         defer w.* = .{};
         while (conflict(node, value, inode, lo, end, exclusive, false) != null) {
             s.waitNetwork(null) catch return fail(.INTR);
             // Its file was closed by another task meanwhile: Linux's call
             // holds the file it began with, takes the lock on it, and the
             // lock goes with that file at once. Nothing is held.
-            if (w.closed) return 0;
+            if (!posix and w.closed) return 0;
+        }
+        // A POSIX lock whose number was closed meanwhile: Linux waits until
+        // it would be granted, then finds the number gone, gives up the
+        // process's locks on the file and says `EBADF` (`fcntl_setlk`).
+        if (posix and w.number_closed) {
+            _ = dropPosixLocks(node, inode);
+            s.wakeNetwork();
+            return fail(.BADF);
         }
     }
     if (setRange(node, value, inode, lo, end, fl.type)) |e| {

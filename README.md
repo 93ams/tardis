@@ -250,7 +250,7 @@ What to know before relying on it:
 - A task dropped (by a crash, or the end of a run) inside a C library
   call can leave that library's lock or state behind for later runs; the
   run says so, and so do later failure reports.
-- Owners, permission bits and record locks are not modelled.
+- Owners and permission bits are not modelled. Locks are: `flock`, open-file-description locks and POSIX record locks, as Linux has them between them (revisions 122, 139, 164).
 - State a library keeps for the life of the process is carried from one
   run to the next. `check` re-runs every 16th iteration and fails with
   `error.NonDeterministic` when that changes a run; reset such state at
