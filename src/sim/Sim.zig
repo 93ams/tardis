@@ -241,6 +241,10 @@ const Task = struct {
     rules_quiet: u8 = 0,
     /// Draws each rule made for its chance in this task (revision 178).
     rule_draws: [rules_mod.rules_max]u32 = @splat(0),
+    /// This task's stream send or receive under way, alone (`operate`), for
+    /// the short rules: taken at its first step that moves more than one
+    /// byte (revision 179). Cleared when the operation ends, however.
+    net_short_op: ?rules_mod.Table.Op = null,
     /// `Schedule.pct`: the highest among the runnable tasks runs.
     prio: u32 = 0,
     /// `Schedule.pct`: when (`pct_clock`) the task last ran, or became
@@ -947,6 +951,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.harness = false;
     t.rules_quiet = 0;
     t.rule_draws = @splat(0);
+    t.net_short_op = null;
     t.block = .none;
     t.cancelable_block = false;
     t.deadline_ns = null;
@@ -3214,6 +3219,72 @@ pub fn rulesQuiet(s: *Sim) *u8 {
     return &s.tasks[s.current].rules_quiet;
 }
 
+const Peer = struct { node: ?u8, port: ?u16 };
+const no_peer: Peer = .{ .node = null, .port = null };
+
+/// A stream socket's peer, for matching rules (revision 179). On loopback
+/// the peer's node is this node.
+fn streamPeer(s: *Sim, handle: ionet.Socket.Handle) Peer {
+    const slot = s.streamSlot(handle) orelse return no_peer;
+    const so = &s.net.sockets[slot];
+    return .{ .node = so.peer_node, .port = so.peer_port };
+}
+
+/// A datagram send's destination: its first message's (none for no message).
+fn datagramPeer(s: *Sim, handle: ionet.Socket.Handle, messages: []const ionet.OutgoingMessage) Peer {
+    const slot = s.dgramSlot(handle) orelse return no_peer;
+    if (messages.len == 0) return no_peer;
+    const a = switch (messages[0].address.*) {
+        .ip4 => |a| a,
+        .ip6 => return no_peer,
+    };
+    return .{ .node = s.net.nodeOf(s.net.sockets[slot].node, a.bytes), .port = a.port };
+}
+
+/// A network operation: a rule's delay now, then a rule's failure.
+fn rulesAtNet(s: *Sim, comptime E: type, kind: rules_mod.Kind, peer_node: ?u8, port: ?u16) ?E {
+    var op = s.ruleOp(kind) orelse return null;
+    op.peer_node = peer_node;
+    op.port = port;
+    if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    return null;
+}
+
+fn rulesAtLookup(s: *Sim, comptime E: type, name: []const u8) ?E {
+    var op = s.ruleOp(.lookup) orelse return null;
+    op.path = name;
+    op.fold = true;
+    if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(.lookup, a.delay_ns);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, .lookup, a.fail);
+    return null;
+}
+
+/// A stream send or receive about to begin, alone: a short rule that acts
+/// makes its first transfer that moves bytes move half.
+fn ruleShortNet(s: *Sim, kind: rules_mod.Kind, peer: anytype) void {
+    var op = s.ruleOp(kind) orelse return;
+    op.peer_node = peer.node;
+    op.port = peer.port;
+    s.tasks[s.current].net_short_op = op;
+}
+
+/// The running task's stream transfer is about to move more than one byte:
+/// whether a short rule makes it move half. Counted once per operation.
+fn takeNetShort(s: *Sim) bool {
+    const t = &s.tasks[s.current];
+    const op = t.net_short_op orelse return false;
+    t.net_short_op = null;
+    // A later step than the one that began the operation: rule counts are
+    // state other steps depend on.
+    s.touchGlobal();
+    if (s.rules.take(op, .short, s.ruleDraw())) |_| {
+        s.record(.note, @backingInt(op.kind), 0, 0, "rule short");
+        return true;
+    }
+    return false;
+}
+
 /// Registers a rule (`Env.calls`).
 pub fn addRule(s: *Sim, kind: rules_mod.Kind, m: rules_mod.Match, action: rules_mod.Action, count: rules_mod.Count) void {
     s.touchGlobal();
@@ -4599,6 +4670,8 @@ fn netAccept(userdata: ?*anyopaque, server: ionet.Socket.Handle, options: ionet.
     const s = fromUserdata(userdata);
     const E = ionet.Server.AcceptError;
     try s.enter(E);
+    const listening_port: ?u16 = if (!s.rules.names(.accept)) null else if (s.net.decode(handleValue(server))) |l| s.net.sockets[l].local_port else |_| null;
+    if (s.rulesAtNet(E, .accept, null, listening_port)) |e| return e;
     if (s.injected(E, .accept)) |e| return e;
     while (true) {
         const l = s.net.decode(handleValue(server)) catch return error.SocketNotListening;
@@ -4798,7 +4871,16 @@ fn connectStream(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddr
     };
     const src = s.currentNode();
     const dst = s.net.nodeOf(src, a.bytes) orelse return error.NetworkUnreachable;
-    if (s.injected(E, .connect)) |e| return e;
+    // A connect a rule or a fault ends here chose no port: none is shown
+    // for it (`getsockname` in system-call mode), not an earlier one's.
+    if (s.rulesAtNet(E, .connect, dst, a.port)) |e| {
+        s.last_connect_port = 0;
+        return e;
+    }
+    if (s.injected(E, .connect)) |e| {
+        s.last_connect_port = 0;
+        return e;
+    }
     const deadline = s.deadlineFrom(options.timeout) orelse s.now_ns + s.config.net.connect_timeout_ns;
     s.record(.net_connect, src, dst, a.port, "syn");
     // The SYN and SYN-ACK need both directions; retransmits continue until
@@ -4886,6 +4968,7 @@ fn netLookup(userdata: ?*anyopaque, host: ionet.HostName, resolved: *Io.Queue(io
     try s.cancelPoint();
     s.maybeYield();
     const name = host.bytes;
+    if (s.rulesAtLookup(ionet.HostName.LookupError, name)) |e| return e;
     const found: ?[4]u8 = blk: {
         if (std.ascii.eqlIgnoreCase(name, "localhost")) break :blk .{ 127, 0, 0, 1 };
         for (s.hosts[0..s.hosts_len]) |*h| {
@@ -4936,22 +5019,33 @@ fn netWait(s: *Sim, deadline: ?u64) Io.Cancelable!void {
 }
 
 /// Once-per-operation entry work: a scheduling point and targeted faults.
-fn preOperate(s: *Sim, operation: Io.Operation) ?Io.Operation.Result {
+/// `single`: the operation is alone (`operate`), not one of a batch.
+fn preOperate(s: *Sim, operation: Io.Operation, single: bool) ?Io.Operation.Result {
     switch (operation) {
-        .net_read => {
+        .net_read => |op| {
             s.maybeYield();
+            const peer = if (s.rules.names(.recv)) s.streamPeer(op.socket_handle) else no_peer;
+            if (s.rulesAtNet(Io.Operation.NetRead.Error, .recv, peer.node, peer.port)) |e| return .{ .net_read = e };
             if (s.injected(Io.Operation.NetRead.Error, .net_read)) |e| return .{ .net_read = e };
+            if (single) s.ruleShortNet(.recv, peer);
         },
-        .net_write => {
+        .net_write => |op| {
             s.maybeYield();
+            const peer = if (s.rules.names(.send)) s.streamPeer(op.socket_handle) else no_peer;
+            if (s.rulesAtNet(Io.Operation.NetWrite.Error, .send, peer.node, peer.port)) |e| return .{ .net_write = e };
             if (s.injected(Io.Operation.NetWrite.Error, .net_write)) |e| return .{ .net_write = e };
+            if (single) s.ruleShortNet(.send, peer);
         },
-        .net_receive => {
+        .net_receive => |op| {
             s.maybeYield();
+            const port: ?u16 = if (!s.rules.names(.recv)) null else if (s.dgramSlot(op.socket_handle)) |slot| s.net.sockets[slot].local_port else null;
+            if (s.rulesAtNet(Io.Operation.NetReceive.Error, .recv, null, port)) |e| return .{ .net_receive = .{ e, 0 } };
             if (s.injected(Io.Operation.NetReceive.Error, .net_read)) |e| return .{ .net_receive = .{ e, 0 } };
         },
-        .net_send => {
+        .net_send => |op| {
             s.maybeYield();
+            const peer = if (s.rules.names(.send)) s.datagramPeer(op.socket_handle, op.messages) else no_peer;
+            if (s.rulesAtNet(Io.Operation.NetSend.Error, .send, peer.node, peer.port)) |e| return .{ .net_send = .{ e, 0 } };
             if (s.injected(Io.Operation.NetSend.Error, .net_write)) |e| return .{ .net_send = .{ e, 0 } };
         },
         // A pipe's scheduling point (a file's is in `readStreaming`).
@@ -4977,7 +5071,9 @@ fn stepOperate(s: *Sim, operation: Io.Operation) ?Io.Operation.Result {
 fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
     const s = fromUserdata(userdata);
     try s.cancelPoint();
-    if (s.preOperate(operation)) |r| return r;
+    // A short rule's operation ends with this one, however it ends.
+    defer s.tasks[s.current].net_short_op = null;
+    if (s.preOperate(operation, true)) |r| return r;
     while (true) {
         if (s.stepOperate(operation)) |r| return r;
         try s.netWait(null);
@@ -4995,7 +5091,7 @@ fn batchRun(s: *Sim, b: *Io.Batch, deadline: ?u64) (Io.Cancelable || Io.Timeout.
             const i = idx.toIndex();
             const next = b.storage[i].submission.node.next;
             const op = b.storage[i].submission.operation;
-            const pre = if (first) s.preOperate(op) else null;
+            const pre = if (first) s.preOperate(op, false) else null;
             if (pre orelse s.stepOperate(op)) |result| {
                 // Unlink from `submitted`, append to `completed`.
                 if (prev == .none) b.submitted.head = next else b.storage[prev.toIndex()].submission.node.next = next;
@@ -5048,7 +5144,10 @@ fn netReadStep(s: *Sim, op: Io.Operation.NetRead) ?Io.Operation.NetRead.Result {
     for (op.data) |d| total += d.len;
     const slot = s.streamSlot(op.socket_handle) orelse return error.SocketUnconnected;
     if (total > 0) s.maybeInjectReset(slot);
-    switch (s.net.recv(slot, op.data, s.shortLen(total), s.now_ns)) {
+    // Data to read now (not an end or a reset, which move nothing).
+    const halve = total > 1 and s.tasks[s.current].net_short_op != null and s.net.streamReadable(slot, s.now_ns) and s.net.sockets[slot].rx_ready > 0 and s.takeNetShort();
+    const limit = if (halve) total / 2 else s.shortLen(total);
+    switch (s.net.recv(slot, op.data, limit, s.now_ns)) {
         .data => |n| {
             s.secIngress(s.socketSink(.net_stream, slot, s.net.sockets[slot].peer_node), op.data, n);
             s.record(.net_read, slot, n, 0, "");
@@ -5099,7 +5198,8 @@ fn netWriteStep(s: *Sim, op: Io.Operation.NetWrite) ?Io.Operation.NetWrite.Resul
         },
         .would_block => return null,
         .ready => |free| {
-            const limit = @min(free, s.shortLen(total));
+            const asked = if (total > 1 and s.takeNetShort()) total / 2 else s.shortLen(total);
+            const limit = @min(free, asked);
             const segment_count: usize = if (op.data.len == 0) 1 else op.data.len + op.splat;
             var done: usize = 0;
             var k: usize = 0;

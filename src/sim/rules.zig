@@ -30,6 +30,21 @@
 //! that file's handle by path (a rule with no path does). A rename of an
 //! open file keeps what its handle matched.
 //!
+//! Network operations (revision 179) are matched by the peer's node and a
+//! port (`Match`), and a host name lookup by the name; a field the kind
+//! never has is refused at registration. A send or receive is matched
+//! once, when it begins: a delay comes before it first tries, a failure
+//! where the simulator's own faults are drawn, a short transfer (streams
+//! only) at its first try with more than one byte to move and data (not an
+//! end or a reset) or room for it, counted then. A send or receive in a batch of several
+//! (`Io.Batch`) is not made short. In system-call mode a program's call is
+//! matched once too, however many operations it takes (a blocking send
+//! until all is sent, `MSG_WAITALL`), so a blocking send made short still
+//! sends everything, as Linux's does. A delay inside a non-blocking call
+//! waits there: what was ready when the call began may be taken by another
+//! task meanwhile. Unix-domain sockets and pipes are not network
+//! operations here.
+//!
 //! Tasks of the harness (chaos's nemesis) are never matched. A rule draws
 //! only for its chance, on a stream of its own (`decide.Stream.rule`),
 //! keyed by the rule, the task and how many times that rule drew in that
@@ -65,6 +80,16 @@ pub const Kind = enum(u8) {
     link,
     /// Setting permissions on a path.
     chmod,
+    /// Network operations (revision 179): opening a stream connection,
+    connect,
+    /// taking one from a listener,
+    accept,
+    /// sending on a stream or a datagram socket,
+    send,
+    /// receiving on one,
+    recv,
+    /// and looking a host name up.
+    lookup,
 
     /// Kinds that name a handle, and are matched by the path it was opened by.
     pub fn onHandle(k: Kind) bool {
@@ -78,10 +103,22 @@ pub const Kind = enum(u8) {
 pub const Match = struct {
     /// A pattern for the path from the node's root: `*` and `?` within one
     /// component, `**` for any number of components. A pattern without a
-    /// leading `/` is taken from the root too. Null: any path.
+    /// leading `/` is taken from the root too. Null: any path. File kinds.
     path: ?[]const u8 = null,
-    /// Only on this node. Null: any node.
+    /// Only on this node (the one making the operation). Null: any node.
     node: ?u8 = null,
+    /// Network kinds (revision 179): only with a peer on this node (the
+    /// node a connection goes to or comes from, or a datagram is sent to;
+    /// on loopback, this node). A datagram receive knows no peer before it
+    /// completes and is not matched by one; an accept may not name one.
+    peer_node: ?u8 = null,
+    /// Network kinds: only on this port: the peer's for a connect, and a
+    /// stream's send and receive; the destination's for a datagram send;
+    /// this end's for an accept (the listener's) and a datagram receive.
+    port: ?u16 = null,
+    /// `.lookup`: a pattern for the host name looked up (`*` and `?`, case
+    /// ignored).
+    host: ?[]const u8 = null,
 };
 
 pub const Count = struct {
@@ -114,6 +151,8 @@ pub const path_max = 255;
 pub const Rule = struct {
     kind: Kind,
     node: ?u8,
+    peer_node: ?u8 = null,
+    port: ?u16 = null,
     path_buf: [path_max]u8 = undefined,
     path_len: u8 = 0,
     has_path: bool,
@@ -148,8 +187,8 @@ pub const Table = struct {
 
     pub fn add(t: *Table, kind: Kind, m: Match, action: Action, count: Count) u8 {
         if (t.len == rules_max) @panic("tardis: more than 16 rules in one run (env.calls(); rules forgotten at a crash count)");
-        var r: Rule = .{ .kind = kind, .node = m.node, .has_path = m.path != null, .action = action, .count = count };
-        if (m.path) |p| {
+        var r: Rule = .{ .kind = kind, .node = m.node, .peer_node = m.peer_node, .port = m.port, .has_path = (m.path orelse m.host) != null, .action = action, .count = count };
+        if (m.path orelse m.host) |p| {
             if (p.len > path_max) @panic("tardis: a rule's path pattern is longer than 255 bytes");
             @memcpy(r.path_buf[0..p.len], p);
             r.path_len = @intCast(p.len);
@@ -157,6 +196,9 @@ pub const Table = struct {
         var h = std.hash.Wyhash.init(0x5275_6c65);
         h.update(&.{ @backingInt(kind), if (m.node) |n| n +% 1 else 0, @backingInt(std.meta.activeTag(action)), @intFromBool(r.has_path), @intFromBool(count.until_reboot) });
         h.update(std.mem.asBytes(&[_]u64{ count.skip, count.times, if (count.chance_ppm) |p| @as(u64, p) + 1 else 0 }));
+        // Only when given, so that a file rule's id is revision 178's.
+        if (m.peer_node != null or m.port != null)
+            h.update(std.mem.asBytes(&[_]u64{ if (m.peer_node) |n| @as(u64, n) + 1 else 0, if (m.port) |p| @as(u64, p) + 1 else 0 }));
         switch (action) {
             .fail => |e| {
                 const name = @errorName(e);
@@ -231,6 +273,9 @@ pub const Table = struct {
         path2: ?[]const u8 = null,
         /// For handle kinds: the bits `handleBits` gave at open.
         handle_bits: u16 = 0,
+        /// For network kinds, when known (see `Match`).
+        peer_node: ?u8 = null,
+        port: ?u16 = null,
         fold: bool = false,
     };
 
@@ -246,6 +291,8 @@ pub const Table = struct {
         for (t.rules[0..t.len], 0..) |*r, i| {
             if (r.dead or r.kind != op.kind or std.meta.activeTag(r.action) != phase) continue;
             if (r.node) |n| if (n != op.node) continue;
+            if (r.peer_node) |n| if (op.peer_node == null or op.peer_node.? != n) continue;
+            if (r.port) |p| if (op.port == null or op.port.? != p) continue;
             if (r.has_path) {
                 const ok = if (op.kind.onHandle())
                     op.handle_bits & (@as(u16, 1) << @intCast(i)) != 0

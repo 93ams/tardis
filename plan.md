@@ -852,6 +852,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 178: rules by chance, and short transfers.** `CallCount.chance_ppm`: a due rule acts by a draw of its own (`decide.Stream.rule`, appended last; `Decider.chanceAt`, keyed by the rule, the task and its draws there), so it replays, shrinks and is enumerated; `Calls.short` halves a read or write (plan4.md R1).
 
+**Revision 179: rules on network operations.** `connect`, `accept`, `send`, `recv` and `lookup` rules matched by peer node, port and host name pattern, with `fail`, `delay`, `chance_ppm` and stream `short`; a program's system call is matched once however many operations it takes; nothing is computed without rules (plan4.md R1).
+
 **Revision 180: termancy's lock.** `sys.files.Lock` under TARDIS: one holder at a time, and a lock a power loss left half made is taken again; found that a torn PID named another process (fixed in termancy, pin to move).
 
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.

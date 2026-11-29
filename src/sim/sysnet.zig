@@ -953,7 +953,17 @@ fn receiveUntil(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_p
             // bytes is the next call's (Linux leaves it in `sk_err`).
             const gen = slot.gen;
             var total: usize = 0;
+            // Rules match the call once (revision 179).
+            const quiet = s.rulesQuiet();
+            var quieted = false;
+            defer if (quieted) {
+                quiet.* -= 1;
+            };
             while (true) {
+                if (total > 0 and !quieted) {
+                    quiet.* += 1;
+                    quieted = true;
+                }
                 var data = [_][]u8{buf[total..]};
                 const r = io.operate(.{ .net_read = .{ .socket_handle = slot.handle, .data = &data } }) catch {
                     if (total == 0) return fail(.INTR);
@@ -1094,7 +1104,18 @@ fn send(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, to_ptr: u64, t
             // be short, so continue until done or failed.
             var sent: usize = 0;
             const deadline = sysfd.deadlineOf(s, slot.send_timeout);
+            // Rules match the call once: its later operations are quiet
+            // (revision 179).
+            const quiet = s.rulesQuiet();
+            var quieted = false;
+            defer if (quieted) {
+                quiet.* -= 1;
+            };
             while (sent < buf.len) {
+                if (sent > 0 and !quieted) {
+                    quiet.* += 1;
+                    quieted = true;
+                }
                 // Non-blocking: as much as fits now, or `EAGAIN`.
                 if (nonblock and !s.streamWritable(slot.handle)) return if (sent > 0) sent else fail(.AGAIN);
                 // `SO_SNDTIMEO`: what was sent before it expired, or `EAGAIN`.

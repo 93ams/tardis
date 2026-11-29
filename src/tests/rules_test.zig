@@ -284,6 +284,121 @@ test "rules: two rules defined alike draw apart" {
     try testing.expect(failures_total * 8 > syncs_total * 5);
 }
 
+// ---------------------------------------------------------------------------
+// Network operations (revision 179)
+
+const Io = std.Io;
+const IpAddress = Io.net.IpAddress;
+
+fn echoOnce(io: Io, server: *Io.net.Server) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var r = stream.reader(io, &buf);
+    const line = r.interface.takeDelimiterInclusive('\n') catch return r.err orelse error.EndOfStream;
+    var wbuf: [64]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.writeAll(line) catch return w.err.?;
+    w.interface.flush() catch return w.err.?;
+}
+
+fn roundTrip(io: Io, port: u16, request: []const u8, out: []u8) ![]const u8 {
+    const stream = try (IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [64]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.writeAll(request) catch return w.err.?;
+    w.interface.flush() catch return w.err.?;
+    var rbuf: [64]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    const line = r.interface.takeDelimiterExclusive('\n') catch |err| switch (err) {
+        error.ReadFailed => return r.err.?,
+        else => |e| return e,
+    };
+    @memcpy(out[0..line.len], line);
+    return out[0..line.len];
+}
+
+test "rules: a connect to a port fails, once; then the echo goes through" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var server = try (IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+            defer server.deinit(io);
+            const port = server.socket.address.ip4.port;
+            env.calls().fail(.connect, .{ .port = port }, error.ConnectionRefused, .{ .times = 1 });
+            env.calls().fail(.connect, .{ .port = port +% 1 }, error.NetworkUnreachable, .{});
+            try testing.expectError(error.ConnectionRefused, (IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream }));
+            var f = try io.concurrent(echoOnce, .{ io, &server });
+            var out: [64]u8 = undefined;
+            try testing.expectEqualStrings("ping", try roundTrip(io, port, "ping\n", &out));
+            try f.await(io);
+            try testing.expectEqual(@as(u32, 0), env.sim.rules.rules[1].matched);
+        }
+    }.run, opts);
+}
+
+test "rules: an accept fails by its port, and a datagram send by its destination" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var server = try (IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+            defer server.deinit(io);
+            const port = server.socket.address.ip4.port;
+            env.calls().fail(.accept, .{ .port = port }, error.ConnectionAborted, .{ .times = 1 });
+            env.calls().fail(.accept, .{ .port = port +% 1 }, error.SystemResources, .{});
+            try testing.expectError(error.ConnectionAborted, server.accept(io));
+            try testing.expectEqual(@as(u32, 0), env.sim.rules.rules[1].matched);
+            env.calls().fail(.send, .{ .port = 9999 }, error.NetworkUnreachable, .{});
+            const sock = try (IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+            defer sock.close(io);
+            const dest: IpAddress = .{ .ip4 = .loopback(9999) };
+            try testing.expectError(error.NetworkUnreachable, sock.send(io, &dest, "x"));
+            const other: IpAddress = .{ .ip4 = .loopback(9998) };
+            try sock.send(io, &other, "x");
+        }
+    }.run, opts);
+}
+
+test "rules: short sends and receives, a delayed accept, and a peer filter, on a stream" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var server = try (IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+            defer server.deinit(io);
+            const port = server.socket.address.ip4.port;
+            env.calls().short(.send, .{ .port = port }, .{});
+            env.calls().short(.recv, .{}, .{ .times = 1 });
+            env.calls().delay(.accept, .{ .port = port }, 3 * std.time.ns_per_ms, .{});
+            env.calls().fail(.send, .{ .peer_node = 1 }, error.ConnectionResetByPeer, .{});
+            const before = env.sim.now_ns;
+            var f = try io.concurrent(echoOnce, .{ io, &server });
+            var out: [64]u8 = undefined;
+            try testing.expectEqualStrings("a longer line, sent in pieces", try roundTrip(io, port, "a longer line, sent in pieces\n", &out));
+            try f.await(io);
+            const r = env.sim.rules.rules[0..4];
+            try testing.expect(r[0].acted >= 1); // the client's sends to the port
+            try testing.expectEqual(@as(u32, 1), r[1].acted);
+            try testing.expectEqual(@as(u32, 1), r[2].acted);
+            try testing.expectEqual(@as(u32, 0), r[3].matched); // node 1 is no peer here
+            try testing.expect(env.sim.now_ns - before >= 3 * std.time.ns_per_ms);
+        }
+    }.run, opts);
+}
+
+test "rules: a host name lookup fails by its name" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.addHost("db.internal", 0);
+            env.calls().fail(.lookup, .{ .host = "DB.*" }, error.UnknownHostName, .{ .times = 1 });
+            const name = try Io.net.HostName.init("db.internal");
+            try testing.expectError(error.UnknownHostName, name.connect(io, 5432, .{ .mode = .stream }));
+            try testing.expectError(error.ConnectionRefused, name.connect(io, 5432, .{ .mode = .stream }));
+        }
+    }.run, opts);
+}
+
 const linux = std.os.linux;
 
 fn errnoOf(rc: usize) linux.E {
@@ -339,4 +454,18 @@ test "rules: in system-call mode, the emulator's own operations inside a call ma
 test "rules: in system-call mode, a program's own open and fsync meet the rules" {
     if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(testing.allocator, rawCalls, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}
+
+fn rawConnect(env: *tardis.Env) !void {
+    env.calls().fail(.connect, .{ .port = 5555 }, error.NetworkUnreachable, .{});
+    const fd = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(fd));
+    defer _ = linux.close(@intCast(fd));
+    var sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, 5555), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try testing.expectEqual(linux.E.NETUNREACH, errnoOf(linux.connect(@intCast(fd), @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+}
+
+test "rules: in system-call mode, a program's own connect meets the rules" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, rawConnect, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
 }

@@ -181,6 +181,7 @@ pub const Calls = struct {
     /// error.
     pub fn fail(c: Calls, comptime kind: CallKind, m: CallMatch, comptime err: anyerror, count: CallCount) void {
         comptime checkRuleError(kind, err);
+        checkRuleMatch(kind, m);
         c.sim.addRule(kind, m, .{ .fail = err }, count);
     }
 
@@ -188,14 +189,17 @@ pub const Calls = struct {
     /// first (other tasks run). An operation on a handle waits before its
     /// handle is looked up, so a close or a crash during the wait is seen.
     pub fn delay(c: Calls, comptime kind: CallKind, m: CallMatch, ns: u64, count: CallCount) void {
+        checkRuleMatch(kind, m);
         c.sim.addRule(kind, m, .{ .delay_ns = ns }, count);
     }
 
-    /// Reads or writes (`kind` is `.read` or `.write`) that `m` matches
-    /// move half the bytes asked for, at least one, as a short transfer the
-    /// program must loop on (revision 178).
+    /// Reads or writes (`kind` is `.read` or `.write`, or for a stream
+    /// `.recv` or `.send`, revision 179) that `m` matches move half the
+    /// bytes asked for, as a short transfer the program must loop on
+    /// (revision 178).
     pub fn short(c: Calls, comptime kind: CallKind, m: CallMatch, count: CallCount) void {
-        comptime if (kind != .read and kind != .write) @compileError("tardis: a short rule is for .read or .write");
+        comptime if (kind != .read and kind != .write and kind != .recv and kind != .send) @compileError("tardis: a short rule is for .read, .write, .recv or .send");
+        checkRuleMatch(kind, m);
         c.sim.addRule(kind, m, .short, count);
     }
 };
@@ -218,7 +222,21 @@ fn ruleErrorSets(comptime kind: CallKind) []const type {
         .rename => &.{ Dir.RenameError, Dir.RenamePreserveError },
         .link => &.{ Dir.HardLinkError, File.HardLinkError, Dir.SymLinkError },
         .chmod => &.{Dir.SetFilePermissionsError},
+        .connect => &.{std.Io.net.IpAddress.ConnectError},
+        .accept => &.{std.Io.net.Server.AcceptError},
+        .send => &.{ Op.NetWrite.Error, Op.NetSend.Error },
+        .recv => &.{ Op.NetRead.Error, Op.NetReceive.Error },
+        .lookup => &.{std.Io.net.HostName.LookupError},
     };
+}
+
+/// A field the kind never has would make a rule that never matches: refused.
+fn checkRuleMatch(comptime kind: CallKind, m: CallMatch) void {
+    const file = comptime @backingInt(kind) < @backingInt(CallKind.connect);
+    if (m.path != null and !file) @panic("tardis: a rule's .path is for file kinds (" ++ @tagName(kind) ++ ")");
+    if (m.host != null and kind != .lookup) @panic("tardis: a rule's .host is for .lookup (" ++ @tagName(kind) ++ ")");
+    if ((m.peer_node != null or m.port != null) and (file or kind == .lookup)) @panic("tardis: a rule's .peer_node and .port are for network kinds (" ++ @tagName(kind) ++ ")");
+    if (m.peer_node != null and kind == .accept) @panic("tardis: an accept knows no peer before it completes: match it by .port");
 }
 
 fn checkRuleError(comptime kind: CallKind, comptime err: anyerror) void {

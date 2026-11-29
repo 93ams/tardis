@@ -15,6 +15,59 @@ termancy's lock file (`sys.files.Lock`, also its daemon PID file) had no test un
 
 **Review.** A fresh reviewer found the fix, the torn variants (zeros, a prefix, zeros then digits), the probe and the power-loss test sound. It found, and these were fixed: the race test could pass with no contention at all (it now asks that a taker be refused while another holds the lock); termancy's daemon PID file is the same lock, so a PID file another program wrote without the newline now reads as not running, which its doc now says, and one of its tests had lost its meaning (it wrote a dead PID without the newline); the probe's name said the opposite of what it tells, and a comment left out the torn prefix.
 
+## Revision 179 (core: rules on network operations; plan4.md R1)
+
+Revisions 177 and 178 put rules on file operations. A test can now say the same of its network: "the first connection to the database's port is refused", "every accept on the server waits 5 ms", "sends to node 2 are short", "the lookup of `db.internal` fails once". The rest of the network stays the simulator's: latency, partitions, resets, crashes.
+
+```zig
+env.calls().fail(.connect, .{ .port = 5432 }, error.ConnectionRefused, .{ .times = 1 });
+env.calls().delay(.accept, .{ .port = 8080 }, 5 * std.time.ns_per_ms, .{});
+env.calls().short(.send, .{ .peer_node = 2 }, .{ .chance_ppm = 200_000 });
+env.calls().fail(.lookup, .{ .host = "db.*" }, error.UnknownHostName, .{ .times = 1 });
+```
+
+**What it is** (`src/sim/rules.zig`, `Sim.zig`, `src/root.zig`). Experimental (docs/stability.md).
+- **Kinds:** `connect`, `accept`, `send`, `recv` (streams and datagrams), and `lookup` (host names).
+- **Matching:**
+  - `peer_node` is the node a connection goes to or comes from, or a datagram is sent to; on loopback, this node.
+  - `port` is the peer's for a connect and a stream's transfers, the destination's for a datagram send, and this end's for an accept and a datagram receive. Those two know no peer before they complete.
+  - `host` is a pattern for the name looked up, case ignored.
+  - A field the kind never has (a path on a network kind, a peer on an accept) is refused when the rule is registered, rather than making a rule that never matches.
+- **Errors** are checked at compile time against every error set of the kind, as for files.
+- **Where they act:**
+  - a connect after its destination is known;
+  - an accept before it waits;
+  - a send or receive once, when it begins, before its first try.
+- **Short** (`Calls.short` on `.send` and `.recv`, streams only, not in a batch of operations) is taken at the transfer's first try that has more than one byte to move and data (not an end or a reset) or room for it. It is counted then, and the pending short ends with the operation however it ends.
+- **System-call mode.** A program's call is matched once, however many operations it takes: the emulator's later operations of a blocking send, or of `MSG_WAITALL`, match nothing. So a blocking send made short still sends everything, as Linux's does. `MSG_PEEK` and Unix-domain sockets are not matched.
+- **Cost.** Without rules, the operations do no extra work, and runs are unchanged, trace hash included. A rule's id is revision 178's when it names no peer and no port, so its draws do not move.
+
+**Review.** A fresh reviewer read the change and found:
+- the pending short leaked to the task's next stream operation after a cancel, an error, or a zero-length write;
+- a short rule counted as acted on transfers it never shortened;
+- in system-call mode one blocking send was matched once per chunk, spending counts and halving again and again;
+- a connect a rule ended showed an earlier connection's port;
+- peers were computed on every operation without rules;
+- fields a kind never has were accepted silently.
+
+A second reviewer, on the fixes, found:
+- a short spent on a read that met an end or a reset;
+- the later step that takes it not marked as global for the exhaustive search;
+- resetting the shown port on every connect disturbed other tasks' connects (it is now reset only when a rule or a fault ends the connect);
+- file rules' ids changed.
+
+All are fixed, with tests where a test can show it. Documented, not changed: a delay inside a non-blocking call waits there, and what was ready when the call began may be taken by another task meanwhile.
+
+**Tested** (`src/tests/rules_test.zig`):
+- a connect to a port refused once, then the echo going through, with a rule on another port matching nothing;
+- short sends and receives on a stream, a delayed accept and a peer filter, the echo still whole;
+- an accept failing by its port, with a rule on another port matching nothing;
+- a datagram send failing by its destination, and one to another port going out;
+- a host name lookup failing by a case-insensitive pattern, once;
+- in system-call mode, a program's own `connect` getting `ENETUNREACH`.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries without the trap, and with `TARDIS_TRAP_SYSCALLS` all but one: revision 180's termancy lock race test, which fails there at revision 180 too, without this change (a `kill(pid, 0)` the trap refuses; the fix is in hand for revision 181). The same with `-Dsec`, both ways. Windows, every build step (86 of 86), 540 tests passed and 130 skipped. Two fresh reviewers read the change; their findings are fixed. Not run: release builds, the Rust crate, SQLite and CPython.
+
 ## Revision 178 (core: rules that act by chance, and short reads and writes; plan4.md R1)
 
 Revision 177's rules acted on every match they were due for. A test can now also ask for a fault that comes now and then, as the simulator's own faults do, and for a read or write that moves less than it was asked to. The program must then loop on it.
