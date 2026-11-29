@@ -848,6 +848,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 176: an exhaustive run the simulator could not answer is inconclusive.** A stray call, an oracle out of budget, or a pass with a refused call or a limit reached is counted apart, does not stop the search and makes the result not complete; a run that failed otherwise stays the failure (plan4.md S4).
 
+**Revision 177: rules on file operations.** `Env.calls().fail` and `.delay` on thirteen kinds of file operation, matched by path pattern (persona's case rule), node and count (`skip`, `times`, `until_reboot`), in both modes; the first due rule acts, every matching one counts; harness tasks and the emulator's own operations inside a system call match nothing (plan4.md R0, R1).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.

@@ -132,6 +132,11 @@ const assert = std.debug.assert;
 pub const Persona = vfs.Persona;
 pub const CrashMode = vfs.CrashMode;
 pub const OpKind = fault.OpKind;
+/// Rules on operations (`Env.calls`, revision 177). Experimental (docs/stability.md).
+pub const rules = @import("sim/rules.zig");
+pub const CallKind = rules.Kind;
+pub const CallMatch = rules.Match;
+pub const CallCount = rules.Count;
 pub const FaultOptions = fault.FaultOptions;
 pub const Limits = Sim.Limits;
 pub const Schedule = Sim.Schedule;
@@ -155,6 +160,65 @@ pub const NetOptions = net.Options;
 /// `Options.campaign_seed` unless a test sets its own: every check of every
 /// test run draws the same run seeds from it, so a suite's results repeat.
 pub const default_campaign_seed: u64 = 0x7A2D_1500_0000_0001;
+
+/// Registers rules on operations (`Env.calls`). A rule is matched against
+/// every operation of its kind the code under test makes, in `std.Io` mode
+/// and in system-call mode alike; harness tasks are never matched. The
+/// rules of a run are forgotten at its end. Experimental (docs/stability.md).
+///
+/// ```zig
+/// env.calls().fail(.sync, .{ .path = "data/*.wal" }, error.InputOutput, .{ .times = 1 });
+/// env.calls().delay(.open, .{ .path = "etc/**" }, 5 * std.time.ns_per_ms, .{});
+/// ```
+pub const Calls = struct {
+    sim: *Sim,
+
+    /// Operations of `kind` that `m` matches fail with `err`. `err` must be
+    /// an error of every operation of the kind (`File.SyncError` for
+    /// `.sync`, both of `Dir.DeleteFileError` and `Dir.DeleteDirError`
+    /// for `.delete`, and so on), checked at compile time. In system-call
+    /// mode it reaches the program as the errno the emulator gives that
+    /// error.
+    pub fn fail(c: Calls, comptime kind: CallKind, m: CallMatch, comptime err: anyerror, count: CallCount) void {
+        comptime checkRuleError(kind, err);
+        c.sim.addRule(kind, m, .{ .fail = err }, count);
+    }
+
+    /// Operations of `kind` that `m` matches wait `ns` of virtual time
+    /// first (other tasks run). An operation on a handle waits before its
+    /// handle is looked up, so a close or a crash during the wait is seen.
+    pub fn delay(c: Calls, comptime kind: CallKind, m: CallMatch, ns: u64, count: CallCount) void {
+        c.sim.addRule(kind, m, .{ .delay_ns = ns }, count);
+    }
+};
+
+fn ruleErrorSets(comptime kind: CallKind) []const type {
+    const Dir = std.Io.Dir;
+    const File = std.Io.File;
+    const Op = std.Io.Operation;
+    return switch (kind) {
+        .open => &.{File.OpenError},
+        .create => &.{ File.OpenError, Dir.CreateFileAtomicError },
+        .open_dir => &.{Dir.OpenError},
+        .stat => &.{ Dir.StatFileError, Dir.AccessError },
+        .read => &.{ File.ReadPositionalError, Op.FileReadStreaming.Error },
+        .write => &.{ File.WritePositionalError, Op.FileWriteStreaming.Error },
+        .set_length => &.{File.SetLengthError},
+        .sync => &.{File.SyncError},
+        .mkdir => &.{ Dir.CreateDirError, Dir.CreateDirPathError, Dir.CreateDirPathOpenError },
+        .delete => &.{ Dir.DeleteFileError, Dir.DeleteDirError },
+        .rename => &.{ Dir.RenameError, Dir.RenamePreserveError },
+        .link => &.{ Dir.HardLinkError, File.HardLinkError, Dir.SymLinkError },
+        .chmod => &.{Dir.SetFilePermissionsError},
+    };
+}
+
+fn checkRuleError(comptime kind: CallKind, comptime err: anyerror) void {
+    inline for (ruleErrorSets(kind)) |E| {
+        if (!fault.hasError(E, @errorName(err)))
+            @compileError("tardis: error." ++ @errorName(err) ++ " is not an error of every ." ++ @tagName(kind) ++ " operation (not of " ++ @typeName(E) ++ ")");
+    }
+}
 
 /// What a `check` runs: how many iterations, on which filesystem personas,
 /// with which faults, and how it explores, reports and replays. Every field
@@ -776,6 +840,13 @@ pub const Env = struct {
     /// filesystem keeps only what `mode` lets survive.
     pub fn crashAndReboot(env: *Env, mode: CrashMode) !void {
         env.sim.crashAndReboot(mode);
+    }
+
+    /// Rules on the operations the code under test makes, in both modes
+    /// (`sim/rules.zig`; plan4.md R1, revision 177). Experimental
+    /// (docs/stability.md).
+    pub fn calls(env: *Env) Calls {
+        return .{ .sim = env.sim };
     }
 
     /// The next `successes` operations of kind `op` succeed; the one after
@@ -4333,6 +4404,8 @@ test {
     _ = syscalls;
     _ = atomic;
     _ = @import("tests/fs_test.zig");
+    _ = @import("tests/rules_test.zig");
+    _ = rules;
     _ = @import("tests/bugs_test.zig");
     _ = @import("tests/determinism_test.zig");
     _ = @import("tests/net_test.zig");

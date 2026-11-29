@@ -1350,6 +1350,10 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
         // Linux truncates a regular file even when it is opened read-only.
         if (flags & o_trunc != 0) {
             const held = holdTemp(s, f);
+            // Part of the open, not an operation of its own (revision 177).
+            const quiet = s.rulesQuiet();
+            quiet.* += 1;
+            defer quiet.* -= 1;
             truncateAny(s, f.handle) catch |err| {
                 releaseTemp(held);
                 f.close(io);
@@ -1568,6 +1572,10 @@ fn writeFrom(s: *Sim, fd: i32, bufs: []const []const u8, offset: ?u64) u64 {
     // that fails fails the write (Linux's `generic_write_sync`).
     const kind = (handleOf(s, fd) orelse return rc).sync_writes;
     if (kind != .none) {
+        // Part of the write (revision 177).
+        const quiet = s.rulesQuiet();
+        quiet.* += 1;
+        defer quiet.* -= 1;
         const synced = fsync(s, fd, kind == .data);
         if (synced != 0) return synced;
     }
@@ -1658,7 +1666,12 @@ fn fsync(s: *Sim, fd: i32, data_only: bool) u64 {
     if (fd == root_fd) {
         // The root has no handle of its own: one is opened for the sync.
         const io = s.io();
-        const root = Sim.rootDir().openFile(io, ".", .{}) catch |err| return fail(errnoOf(err));
+        // The open is the emulator's; the sync is the program's (revision 177).
+        const quiet = s.rulesQuiet();
+        quiet.* += 1;
+        const opened = Sim.rootDir().openFile(io, ".", .{});
+        quiet.* -= 1;
+        const root = opened catch |err| return fail(errnoOf(err));
         defer root.close(io);
         const held = holdTemp(s, root);
         defer releaseTemp(held);
@@ -1693,7 +1706,13 @@ fn truncate(s: *Sim, path_ptr: u64, len: u64) ?u64 {
     if (@as(i64, @bitCast(len)) < 0) return fail(.INVAL);
     if (hostPath(path)) return null;
     const io = s.io();
-    const f = Sim.rootDir().openFile(io, path, .{ .mode = .write_only, .allow_directory = false }) catch |err| return fail(errnoOf(err));
+    // The open is the emulator's; setting the length is the program's
+    // (revision 177).
+    const quiet = s.rulesQuiet();
+    quiet.* += 1;
+    const opened = Sim.rootDir().openFile(io, path, .{ .mode = .write_only, .allow_directory = false });
+    quiet.* -= 1;
+    const f = opened catch |err| return fail(errnoOf(err));
     defer f.close(io);
     const held = holdTemp(s, f);
     defer releaseTemp(held);
@@ -2443,6 +2462,10 @@ pub const PathFile = union(enum) { inode: vfs_mod.InodeId, err: E, foreign };
 /// `bind` of a Unix-domain socket to a path: makes its file there, which
 /// must not exist (`EADDRINUSE`), and gives the file's inode.
 pub fn makeSocketFile(s: *Sim, path: []const u8) PathFile {
+    // A socket's file is not a file operation of the program's (revision 177).
+    const quiet = s.rulesQuiet();
+    quiet.* += 1;
+    defer quiet.* -= 1;
     const dir = switch (dirOf(s, at_fdcwd, path)) {
         .dir => |d| d,
         .closed => return .{ .err = .BADF },
@@ -2460,6 +2483,9 @@ pub fn makeSocketFile(s: *Sim, path: []const u8) PathFile {
 /// `connect` of a Unix-domain socket to a path: the inode of what is
 /// there.
 pub fn socketFileInode(s: *Sim, path: []const u8) PathFile {
+    const quiet = s.rulesQuiet();
+    quiet.* += 1;
+    defer quiet.* -= 1;
     const dir = switch (dirOf(s, at_fdcwd, path)) {
         .dir => |d| d,
         .closed => return .{ .err = .BADF },

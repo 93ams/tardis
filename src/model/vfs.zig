@@ -230,6 +230,9 @@ pub const Handle = struct {
     direct: bool = false,
     /// System-call mode: `O_PATH`, a descriptor only to name the file.
     path_only: bool = false,
+    /// The rules (`rules.zig`) of handle kinds whose path matched the one
+    /// this handle was opened by, one bit per rule (revision 177).
+    rules: u16 = 0,
     /// System-call mode: where a `getdents64` listing has got to (entries
     /// passed, first slot, stride).
     list: [3]u32 = @splat(0),
@@ -854,6 +857,36 @@ pub const Vfs = struct {
         if (stem.len == 4 and (std.ascii.startsWithIgnoreCase(stem, "COM") or std.ascii.startsWithIgnoreCase(stem, "LPT"))) {
             if (stem[3] >= '1' and stem[3] <= '9') return error.BadPathName;
         }
+    }
+
+    /// The path of directory `ino` from the root, `/` first, written at the
+    /// end of `buf`; null if it does not fit or the directory has no name
+    /// (removed). For matching rules (revision 177): a walk of the parents,
+    /// each found in the dentry table.
+    pub fn dirPath(v: *const Vfs, ino: InodeId, buf: []u8) ?[]const u8 {
+        var end = buf.len;
+        var x = ino;
+        var hops: usize = 0;
+        while (x != root_inode) : (hops += 1) {
+            if (hops > v.inodes.len) return null;
+            const parent = v.inodes[x].parent;
+            const d = for (v.cur_dentries[0..v.cur_hwm]) |*d| {
+                if (d.used and d.inode == x and d.parent == parent) break d;
+            } else return null;
+            const name = d.nameSlice();
+            if (end < name.len + 1) return null;
+            end -= name.len;
+            @memcpy(buf[end..][0..name.len], name);
+            end -= 1;
+            buf[end] = '/';
+            x = parent;
+        }
+        if (end == buf.len) {
+            if (end == 0) return null;
+            end -= 1;
+            buf[end] = '/';
+        }
+        return buf[end..];
     }
 
     fn findCur(v: *Vfs, parent: InodeId, name: []const u8) ?usize {

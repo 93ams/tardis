@@ -18,6 +18,7 @@ const Dir = Io.Dir;
 const decide = @import("decide.zig");
 const trace_mod = @import("trace.zig");
 const fault = @import("fault.zig");
+const rules_mod = @import("rules.zig");
 const oracle = @import("../check/oracle.zig");
 const alloc_mod = @import("alloc.zig");
 const fiber = @import("fiber.zig");
@@ -233,6 +234,11 @@ const Task = struct {
     /// The harness's own work (chaos's nemesis, and tasks it starts other
     /// than by `spawnOn`): an armed crash does not count its operations.
     harness: bool = false,
+    /// Above 0 while the emulator makes operations of its own inside one of
+    /// this task's system calls (`sysemu.zig`): they match no rule
+    /// (revision 177). The task's own, since such an operation may wait
+    /// and let others run.
+    rules_quiet: u8 = 0,
     /// `Schedule.pct`: the highest among the runnable tasks runs.
     prio: u32 = 0,
     /// `Schedule.pct`: when (`pct_clock`) the task last ran, or became
@@ -318,6 +324,9 @@ trace_ring: []trace_mod.Event,
 catalog: oracle.Catalog,
 catalog_storage: []oracle.Entry,
 plan: fault.Plan,
+/// Rules on operations (`Env.calls`, revision 177): cleared at the start
+/// and end of every run.
+rules: rules_mod.Table = .{},
 /// The filesystem of the running task's node (updated on every switch).
 vfs: *vfs_mod.Vfs,
 nodes: []Node,
@@ -521,6 +530,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.catalog = .init(s.catalog_storage);
 
     s.plan = .init(config.faults);
+    s.rules = .{};
     assert(config.nodes >= 1 and config.nodes <= net_mod.nodes_limit);
     s.nodes = try gpa.alloc(Node, config.nodes);
     errdefer gpa.free(s.nodes);
@@ -741,6 +751,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.prev_kind = 0;
     s.plan = .init(s.config.faults);
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
+    s.rules.clear();
     s.trace.reset();
     s.now_ns = 0;
     const drift_max = s.config.faults.clock_drift_ppm_max;
@@ -917,6 +928,7 @@ pub fn endRun(s: *Sim) void {
     for (s.tasks) |*t| t.in_call = false;
     s.abandonAllExcept(0, 0);
     s.plan.clearTargeted();
+    s.rules.clear();
 }
 
 fn resetTask(s: *Sim, id: TaskId) void {
@@ -926,6 +938,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.reaper = false;
     t.daemon = false;
     t.harness = false;
+    t.rules_quiet = 0;
     t.block = .none;
     t.cancelable_block = false;
     t.deadline_ns = null;
@@ -1177,6 +1190,8 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     // Nor is a crash setup armed (`Env.crashAt`), nor a limit it reached.
     if (s.crash_at != null or s.limits_hit != 0) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
+    // Nor are rules registered by setup (`Env.calls`).
+    if (s.rules.len != 0) return false;
     // Programs registered by setup, processes and pipes are not in a snapshot.
     if (s.programs_len != 0 or !s.pipes.pristine()) return false;
     if (s.catalog.len != s.warm.catalog_len or s.catalogReached() != s.warm.catalog_reached) return false;
@@ -2228,6 +2243,7 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     for (s.nodes) |*n| n.heap.checkQuarantine();
     for (s.nodes) |*n| n.heap.reset();
     s.plan.clearTargeted();
+    s.rules.reboot();
     s.boot_count += 1;
     s.crash_count += 1;
 }
@@ -2295,6 +2311,7 @@ pub fn crashNode(s: *Sim, node: NodeId, mode: CrashMode) void {
 
 /// `crashNode`, sparing `spare` as well as the running task.
 fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void {
+    s.rules.reboot();
     sysemu.beforeCrash(s, node, mode);
     s.crashVfs(&s.nodes[node].vfs, node, mode);
     s.dropTasks(node, spare);
@@ -3061,6 +3078,126 @@ fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
     return null;
 }
 
+// ---------------------------------------------------------------------------
+// Rules on operations (`rules.zig`, `Env.calls`; revision 177)
+
+/// The matching context of an operation of `kind` by the running task, or
+/// null when no rule names the kind (the common case: no rule at all).
+fn ruleOp(s: *Sim, kind: rules_mod.Kind) ?rules_mod.Table.Op {
+    if (!s.rules.names(kind)) return null;
+    const t = &s.tasks[s.current];
+    if (t.rules_quiet != 0 or t.harness) return null;
+    // A rule's counts are state that later steps depend on: no step that
+    // reaches one commutes with another, and no two such states merge.
+    s.touchGlobal();
+    return .{ .kind = kind, .node = s.tasks[s.current].node, .fold = s.vfs.persona.caseInsensitive() };
+}
+
+/// `sub` from `dir`, as a path from the node's root, into `out`; null when
+/// the directory is gone or the path does not fit.
+fn rulePathInto(s: *Sim, out: []u8, dir: Dir, sub: []const u8) ?[]const u8 {
+    var tmp: [512]u8 = undefined;
+    const back = s.vfs.persona.backslashSeparator();
+    const absolute = sub.len > 0 and (sub[0] == '/' or (back and sub[0] == '\\'));
+    var len: usize = 0;
+    if (!absolute) {
+        const ino = s.dirInode(dir) catch return null;
+        const base = s.vfs.dirPath(ino, &tmp) orelse return null;
+        if (base.len > out.len) return null;
+        if (base.len > 1) {
+            @memcpy(out[0..base.len], base);
+            len = base.len;
+        }
+    }
+    var it = std.mem.tokenizeAny(u8, sub, if (back) "/\\" else "/");
+    while (it.next()) |c| {
+        if (std.mem.eql(u8, c, ".")) continue;
+        if (std.mem.eql(u8, c, "..")) {
+            while (len > 0 and out[len - 1] != '/') len -= 1;
+            if (len > 0) len -= 1;
+            continue;
+        }
+        if (len + 1 + c.len > out.len) return null;
+        out[len] = '/';
+        @memcpy(out[len + 1 ..][0..c.len], c);
+        len += 1 + c.len;
+    }
+    if (len == 0) {
+        out[0] = '/';
+        len = 1;
+    }
+    return out[0..len];
+}
+
+fn ruleDelay(s: *Sim, kind: rules_mod.Kind, ns: u64) void {
+    s.record(.note, @backingInt(kind), ns, 0, "rule delay");
+    if (ns > 0) s.sleepUntil(s.now_ns + ns, false);
+}
+
+fn ruleFail(s: *Sim, comptime E: type, kind: rules_mod.Kind, err: anyerror) E {
+    s.record(.note, @backingInt(kind), 0, 0, @errorName(err));
+    return fault.castError(E, err);
+}
+
+/// An operation on a path: a rule's delay now (nothing is looked up yet),
+/// then a rule's failure.
+fn rulesAtPath(s: *Sim, comptime E: type, kind: rules_mod.Kind, dir: Dir, sub: []const u8) ?E {
+    return s.rulesAtPaths(E, kind, dir, sub, null);
+}
+
+/// The same, for an operation that names two paths (a rename: its source
+/// and its destination); a rule matches if either matches.
+fn rulesAtPaths(s: *Sim, comptime E: type, kind: rules_mod.Kind, dir: Dir, sub: []const u8, other: ?struct { Dir, []const u8 }) ?E {
+    var op = s.ruleOp(kind) orelse return null;
+    var buf: [512]u8 = undefined;
+    var buf2: [512]u8 = undefined;
+    op.path = s.rulePathInto(&buf, dir, sub);
+    if (other) |o| op.path2 = s.rulePathInto(&buf2, o[0], o[1]);
+    if (s.rules.take(op, .delay_ns)) |a| s.ruleDelay(kind, a.delay_ns);
+    if (s.rules.take(op, .fail)) |a| return s.ruleFail(E, kind, a.fail);
+    return null;
+}
+
+/// An operation on a handle, before the handle is looked up for it: a
+/// rule's delay. The operation looks its handle up afresh afterwards, so a
+/// crash or a close during the wait is seen (a handle value closed and
+/// given out again meanwhile is not told apart, as for `ioLatency`).
+fn rulesDelayHandle(s: *Sim, kind: rules_mod.Kind, file: File) void {
+    var op = s.ruleOp(kind) orelse return;
+    op.handle_bits = if (s.fileHandle(file)) |h| h.rules else |_| 0;
+    if (s.rules.take(op, .delay_ns)) |a| s.ruleDelay(kind, a.delay_ns);
+}
+
+fn rulesFailHandle(s: *Sim, comptime E: type, kind: rules_mod.Kind, h: *const vfs_mod.Handle) ?E {
+    var op = s.ruleOp(kind) orelse return null;
+    op.handle_bits = h.rules;
+    if (s.rules.take(op, .fail)) |a| return s.ruleFail(E, kind, a.fail);
+    return null;
+}
+
+/// A file opened by `sub` from `dir`: which rules of handle kinds its path
+/// matches, kept on the handle.
+fn ruleMarkHandle(s: *Sim, value: u32, dir: Dir, sub: []const u8) void {
+    if (!s.rules.anyHandlePath()) return;
+    s.touchGlobal();
+    const h = s.vfs.handle(value) catch return;
+    var buf: [512]u8 = undefined;
+    const p = s.rulePathInto(&buf, dir, sub) orelse return;
+    h.rules = s.rules.handleBits(p, s.vfs.persona.caseInsensitive());
+}
+
+/// The running task's count of the emulator's own operations under way
+/// (`Task.rules_quiet`).
+pub fn rulesQuiet(s: *Sim) *u8 {
+    return &s.tasks[s.current].rules_quiet;
+}
+
+/// Registers a rule (`Env.calls`).
+pub fn addRule(s: *Sim, kind: rules_mod.Kind, m: rules_mod.Match, action: rules_mod.Action, count: rules_mod.Count) void {
+    s.touchGlobal();
+    _ = s.rules.add(kind, m, action, count);
+}
+
 /// Common prologue for operations that may be canceled.
 fn enter(s: *Sim, comptime E: type) E!void {
     if (comptime fault.hasError(E, "Canceled")) {
@@ -3696,6 +3833,7 @@ fn dirCreateDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissio
     const E = Dir.CreateDirError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .mkdir, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     _ = s.vfs.makeDir(parent, sub_path) catch |err| return vfsError(E, err);
@@ -3708,6 +3846,7 @@ fn dirCreateDirPath(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permi
     const E = Dir.CreateDirPathError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .mkdir, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const r = s.vfs.makePath(parent, sub_path) catch |err| return vfsError(E, err);
@@ -3725,10 +3864,12 @@ fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, p
     const E = Dir.CreateDirPathOpenError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .mkdir, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const r = s.vfs.makePath(parent, sub_path) catch |err| return vfsError(E, err);
     const h = s.vfs.openHandle(r.inode, true, false) catch |err| return vfsError(E, err);
+    s.ruleMarkHandle(h, dir, sub_path);
     s.record(.mkdir, 2, h, 0, sub_path);
     return .{ .handle = toHandle(h) };
 }
@@ -3738,11 +3879,13 @@ fn dirOpenDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Di
     const s = fromUserdata(userdata);
     const E = Dir.OpenError;
     try s.enter(E);
+    if (s.rulesAtPath(E, .open_dir, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
     if (s.vfs.inodes[ino].kind != .dir) return vfsError(E, error.NotDir);
     const h = s.vfs.openHandle(ino, true, false) catch |err| return vfsError(E, err);
+    s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, 1, 0, sub_path);
     return .{ .handle = toHandle(h) };
 }
@@ -3759,6 +3902,7 @@ fn dirStatFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: D
     const s = fromUserdata(userdata);
     const E = Dir.StatFileError;
     try s.enter(E);
+    if (s.rulesAtPath(E, .stat, dir, sub_path)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secVfs(.stat, parent, sub_path);
     const ino = s.vfs.lookupEx(parent, sub_path, options.follow_symlinks) catch |err| switch (err) {
@@ -3776,6 +3920,7 @@ fn dirAccess(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir
     const s = fromUserdata(userdata);
     const E = Dir.AccessError;
     try s.enter(E);
+    if (s.rulesAtPath(E, .stat, dir, sub_path)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secVfs(.access, parent, sub_path);
     _ = s.vfs.lookup(parent, sub_path) catch |err| switch (err) {
@@ -3791,12 +3936,14 @@ fn dirCreateFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options:
     const E = File.OpenError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .create, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.create, sub_path);
     const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate }) catch |err|
         return vfsError(E, err);
     const h = s.vfs.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
+    s.ruleMarkHandle(h, dir, sub_path);
     s.record(.create, h, ino, 0, sub_path);
     return makeFile(h);
 }
@@ -3805,6 +3952,7 @@ fn dirOpenFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: D
     const s = fromUserdata(userdata);
     const E = File.OpenError;
     try s.enter(E);
+    if (s.rulesAtPath(E, .open, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.open, sub_path);
@@ -3814,6 +3962,7 @@ fn dirOpenFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: D
     if (is_dir and (!options.allow_directory or options.mode != .read_only)) return vfsError(E, error.IsDir);
     const h = s.vfs.openHandle(ino, options.mode != .write_only, options.mode != .read_only) catch |err|
         return vfsError(E, err);
+    s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, ino, 0, sub_path);
     return makeFile(h);
 }
@@ -3833,6 +3982,7 @@ fn dirDeleteFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.Dele
     const E = Dir.DeleteFileError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .delete, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.delete, sub_path);
@@ -3845,6 +3995,7 @@ fn dirDeleteDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.Delet
     const E = Dir.DeleteDirError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .delete, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.vfs.deleteDir(parent, sub_path) catch |err| return vfsError(E, err);
@@ -3856,6 +4007,7 @@ fn dirRename(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_
     const E = Dir.RenameError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPaths(E, .rename, old_dir, old_sub_path, .{ new_dir, new_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
@@ -3883,6 +4035,7 @@ fn dirSetFilePermissions(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, 
     const s = fromUserdata(userdata);
     const E = Dir.SetFilePermissionsError;
     try s.enter(E);
+    if (s.rulesAtPath(E, .chmod, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
@@ -3905,6 +4058,7 @@ fn dirRenamePreserve(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const 
     const E = Dir.RenamePreserveError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPaths(E, .rename, old_dir, old_sub_path, .{ new_dir, new_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
@@ -3928,6 +4082,7 @@ fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, op
     const E = Dir.CreateFileAtomicError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .create, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
     const base = std.fs.path.basename(sub_path);
     const parent_path = sub_path[0 .. sub_path.len - base.len];
@@ -3942,6 +4097,7 @@ fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, op
             s.vfs.lookup(parent, trimmed) catch |err| return vfsError(E, err);
         if (s.vfs.inodes[parent].kind != .dir) return vfsError(E, error.NotDir);
         const dh = s.vfs.openHandle(parent, true, false) catch |err| return vfsError(E, err);
+        s.ruleMarkHandle(dh, dir, trimmed);
         target_dir = .{ .handle = toHandle(dh) };
         close_dir = true;
     }
@@ -3954,6 +4110,7 @@ fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, op
             else => return vfsError(E, err),
         };
         const h = s.vfs.openHandle(ino, true, true) catch |err| return vfsError(E, err);
+        s.ruleMarkHandle(h, dir, sub_path);
         s.record(.create, h, ino, 0, &name);
         return .{
             .file = makeFile(h),
@@ -4054,10 +4211,12 @@ fn fileWritePositional(userdata: ?*anyopaque, file: File, header: []const u8, da
     // A pipe has no position: std's reader and writer then stream.
     if (isPipe(file)) return fault.castError(E, error.Unseekable);
     s.ioLatency();
+    s.rulesDelayHandle(.write, file);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     if (!h.writable) return vfsError(E, error.NotOpenForWriting);
     if (s.lockViolation(file)) return fault.castError(E, error.LockViolation);
     const ino = h.inode;
+    if (s.rulesFailHandle(E, .write, h)) |e| return e;
     if (s.injected(E, .write)) |e| return e;
     s.syncClock();
     // An appending descriptor (system-call mode) writes at the end
@@ -4092,11 +4251,13 @@ fn fileReadPositional(userdata: ?*anyopaque, file: File, data: []const []u8, off
     // A pipe has no position: std's reader and writer then stream.
     if (isPipe(file)) return fault.castError(E, error.Unseekable);
     s.ioLatency();
+    s.rulesDelayHandle(.read, file);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     if (!h.readable) return vfsError(E, error.NotOpenForReading);
     if (s.lockViolation(file)) return fault.castError(E, error.LockViolation);
     const ino = h.inode;
     if (s.vfs.inodes[ino].kind == .dir) return vfsError(E, error.IsDir);
+    if (s.rulesFailHandle(E, .read, h)) |e| return e;
     if (s.injected(E, .read)) |e| return e;
     const n = s.readVectors(ino, data, offset);
     s.record(.read, ino, offset, n, "");
@@ -4137,8 +4298,10 @@ fn syncFile(s: *Sim, file: File, data_only: bool) File.SyncError!void {
     const E = File.SyncError;
     try s.enter(E);
     s.ioLatency();
+    s.rulesDelayHandle(.sync, file);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     const ino = h.inode;
+    if (s.rulesFailHandle(E, .sync, h)) |e| return e;
     if (s.injected(E, .sync)) |e| return e;
     s.syncClock();
     if (data_only) s.vfs.dataSync(ino) else s.vfs.sync(ino);
@@ -4150,10 +4313,12 @@ fn fileSetLength(userdata: ?*anyopaque, file: File, length: u64) File.SetLengthE
     const s = fromUserdata(userdata);
     const E = File.SetLengthError;
     try s.enter(E);
+    s.rulesDelayHandle(.set_length, file);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     if (!h.writable) return vfsError(E, error.NotOpenForWriting);
     if (s.lockViolation(file)) return fault.castError(E, error.LockViolation);
     const ino = h.inode;
+    if (s.rulesFailHandle(E, .set_length, h)) |e| return e;
     if (s.injected(E, .write)) |e| return e;
     s.syncClock();
     s.vfs.setLength(ino, length) catch |err| return vfsError(E, err);
@@ -4164,11 +4329,13 @@ fn readStreaming(s: *Sim, op: Io.Operation.FileReadStreaming) Io.Operation.FileR
     const E = Io.Operation.FileReadStreaming.Error;
     s.maybeYield();
     s.ioLatency();
+    s.rulesDelayHandle(.read, op.file);
     const h = s.fileHandle(op.file) catch |err| return vfsError(E, err);
     if (!h.readable) return vfsError(E, error.NotOpenForReading);
     if (s.lockViolation(op.file)) return fault.castError(E, error.LockViolation);
     const ino = h.inode;
     if (s.vfs.inodes[ino].kind == .dir) return vfsError(E, error.IsDir);
+    if (s.rulesFailHandle(E, .read, h)) |e| return e;
     if (s.injected(E, .read)) |e| return e;
     var total: usize = 0;
     for (op.data) |d| total += d.len;
@@ -4184,10 +4351,12 @@ fn writeStreaming(s: *Sim, op: Io.Operation.FileWriteStreaming) Io.Operation.Fil
     const E = Io.Operation.FileWriteStreaming.Error;
     s.maybeYield();
     s.ioLatency();
+    s.rulesDelayHandle(.write, op.file);
     const h = s.fileHandle(op.file) catch |err| return vfsError(E, err);
     if (!h.writable) return vfsError(E, error.NotOpenForWriting);
     if (s.lockViolation(op.file)) return fault.castError(E, error.LockViolation);
     const ino = h.inode;
+    if (s.rulesFailHandle(E, .write, h)) |e| return e;
     if (s.injected(E, .write)) |e| return e;
     s.syncClock();
     const pos = if (h.append) s.vfs.inodes[ino].cur_len_bytes else h.pos;
@@ -5440,6 +5609,7 @@ fn dirHardLink(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, ne
     const E = Dir.HardLinkError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPaths(E, .link, new_dir, new_sub_path, .{ old_dir, old_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
@@ -5454,6 +5624,7 @@ fn fileHardLink(userdata: ?*anyopaque, file: File, new_dir: Dir, new_sub_path: [
     const E = File.HardLinkError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .link, new_dir, new_sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     const ino = h.inode;
@@ -5468,6 +5639,7 @@ fn dirSymLink(userdata: ?*anyopaque, dir: Dir, target_path: []const u8, sym_link
     const E = Dir.SymLinkError;
     try s.enter(E);
     s.syncClock();
+    if (s.rulesAtPath(E, .link, dir, sym_link_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.vfs.symLink(parent, target_path, sym_link_path) catch |err| return vfsError(E, err);

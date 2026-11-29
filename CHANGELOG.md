@@ -5,6 +5,75 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 177 (core: rules on the file operations the code under test makes, in both modes; plan4.md R0, R1)
+
+A test could make one kind of operation fail after a count (`Env.injectIoErrorAfter`: any write, any sync), and nothing finer: not "the sync of the write-ahead log", not "the second open of the configuration", not "every rename onto the manifest, after a delay". It can now say that in one line, and the rest of the run stays the full simulation.
+
+**What it is** (`src/sim/rules.zig`, `Env.calls`). Experimental (docs/stability.md).
+
+```zig
+env.calls().fail(.sync, .{ .path = "data/*.wal" }, error.InputOutput, .{ .times = 1 });
+env.calls().delay(.open, .{ .path = "etc/**" }, 5 * std.time.ns_per_ms, .{ .skip = 1 });
+```
+
+- **Kinds** finer than `fault.OpKind`, set where each operation is made: open, create, open_dir, stat (`statFile` and `access`, which had no hook), read, write, set_length, sync, mkdir, delete, rename, link, chmod.
+- **Matching** by kind, an optional path pattern (`*` and `?` within a component, `**` across them; from the node's root; with the persona's case rule) and an optional node. A rename matches by its source or its destination, so a rule on `data/manifest` meets the atomic replace that renames a temporary name onto it.
+- **Counting.** Every rule that matches an operation counts it, and the first that is due acts: `skip` matches let through first, then at most `times`, 0 for no limit.
+- **Actions.** `fail` with an error, checked at compile time to be an error of every operation of the kind, so it never turns into another one on the way. In system-call mode it reaches the program as the errno the emulator gives that error. `delay` waits in virtual time while other tasks run.
+- **Where they act.** A delay comes before the operation looks its file up, so the wait never holds a handle that another task or a crash may drop. The operation looks it up afresh afterwards. A failure comes where the simulator's own faults are drawn.
+- **Handles.** Reads, writes, syncs and set-length name a handle, not a path. They are matched by the path the file, or the directory, was opened by. Rules are matched against it at the open and kept as bits on the handle, so a path rule registered after the open does not reach that handle.
+- **What matches nothing:**
+  - the harness's tasks (chaos's nemesis);
+  - the emulator's own operations inside one system call: the open behind `truncate(path)` and behind an fsync of the root, the truncation of `O_TRUNC`, the sync of `O_SYNC`, and a Unix-domain socket's file.
+- **Lifetime.** Rules live in a table of 16 owned by the simulator, with patterns copied in. They are forgotten at the end of every run, and those marked `until_reboot` at any crash. A forgotten rule keeps its index, which open handles on other nodes name it by.
+- **No effect on other runs.** Rules hold no draws, so a run with rules replays and shrinks as any other. A run without rules is unchanged, trace hash included, and the hooks cost one branch each. An operation a rule names is a global step, so step reduction and state merging do not prune across it. A setup that registers rules does not start warm.
+
+**Not in this revision**:
+- network operations;
+- seeded file contents;
+- short reads and writes;
+- rules drawn at random;
+- expectations;
+- answers to stray calls.
+
+The plan has them, and revisions 178 and 179 come next. A path is compared as written: Unicode normalization, the names a Windows persona strips (a trailing dot or space), 8.3 short names and symbolic links on the way are not resolved, and a path over 512 bytes matches no path pattern.
+
+**Review.** A fresh reviewer read the change and found:
+- forgetting `until_reboot` rules compacted the table and shifted the bits of handles open on other nodes;
+- directory handles were never marked, so a rule on a directory's sync never fired;
+- a rename matched only by its source;
+- the emulator's internal opens, truncations and syncs used up rules' counts;
+- registering a rule and marking a handle were not global steps;
+- the pattern matcher could backtrack without end;
+- a count could overflow.
+
+All are fixed, with tests.
+
+A second fresh reviewer, on the fixes, found:
+- the switch that keeps the emulator's own operations from matching was one per simulator, while those operations can wait and let another task's operations run unmatched (it is now the task's own);
+- several `**` in one pattern still backtracked without end;
+- the directory handle of an atomic file was not marked;
+- a hard link matched by its new path only.
+
+Fixed too. Also documented, not changed: a handle value closed and given out again during a delay is not told apart, as already for the simulator's own latency.
+
+**Tested** (`src/tests/rules_test.zig`, and unit tests in `rules.zig`):
+- a sync of a matching file fails once, and other files and later syncs do not;
+- skip and times;
+- several rules on one operation;
+- a delay in virtual time, and a path rule registered after an open;
+- case-insensitive matching on NTFS;
+- forgetting at the end of a run and at a crash;
+- stat, and a rename by a path with `..`;
+- a directory's sync, and a rename by its destination;
+- a node filter, and another node's crash leaving this node's handles their rules;
+- replay;
+- in system-call mode, a program's own `openat` and `fsync` meeting the rules as `EACCES` and `EIO`;
+- in system-call mode, `truncate(path)`'s own open and `O_TRUNC`'s truncation leaving the rules alone, while `truncate`'s setting of the length meets its rule;
+- patterns that used to backtrack without end.
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries with and without `TARDIS_TRAP_SYSCALLS`, and all 42 again built with `-Dsec`, both ways; Windows, every build step (86 of 86), 530 tests passed and 129 skipped. Two fresh reviewers read the change (the second the fixes of the first); their confirmed findings are fixed. Not run: release builds, the Rust crate, SQLite and CPython.
+
 ## Revision 176 (core: an exhaustive run the simulator could not answer is inconclusive, not the failure; plan4.md S4)
 
 `exhaustive` took any error a run ended with as its failure, and stopped. A run whose linearizability check ran out of budget (`error.LinearizabilityUnknown`) or that made a stray system call says nothing about the code under test either way, yet it was reported as a counterexample. A run that passed while the simulator refused a call or reached one of its own limits counted as a pass, although the limit can be why it passed.

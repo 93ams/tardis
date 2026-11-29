@@ -1,0 +1,240 @@
+//! Rules on operations (`Env.calls`, plan4.md R1, revision 177).
+
+const std = @import("std");
+const tardis = @import("../root.zig");
+const testing = std.testing;
+
+const opts: tardis.Options = .{ .iterations = 3, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } };
+
+test "rules: a sync of a matching file fails once; other files and later syncs do not" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            try env.dir.createDirPath(io, "data");
+            env.calls().fail(.sync, .{ .path = "data/*.wal" }, error.InputOutput, .{ .times = 1 });
+            var wal = try env.dir.createFile(io, "data/a.wal", .{});
+            defer wal.close(io);
+            var other = try env.dir.createFile(io, "data/a.txt", .{});
+            defer other.close(io);
+            try wal.writePositionalAll(io, "x", 0);
+            try other.sync(io);
+            try testing.expectError(error.InputOutput, wal.sync(io));
+            try wal.sync(io);
+        }
+    }.run, opts);
+}
+
+test "rules: skip lets the first matches through, times bounds the rest" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var f = try env.dir.createFile(io, "conf", .{});
+            f.close(io);
+            env.calls().fail(.open, .{ .path = "conf" }, error.AccessDenied, .{ .skip = 1, .times = 2 });
+            (try env.dir.openFile(io, "conf", .{})).close(io);
+            try testing.expectError(error.AccessDenied, env.dir.openFile(io, "conf", .{}));
+            try testing.expectError(error.AccessDenied, env.dir.openFile(io, "conf", .{}));
+            (try env.dir.openFile(io, "conf", .{})).close(io);
+        }
+    }.run, opts);
+}
+
+test "rules: every matching rule counts; the first that is due acts" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var f = try env.dir.createFile(io, "f", .{});
+            defer f.close(io);
+            env.calls().fail(.write, .{}, error.NoSpaceLeft, .{ .skip = 1 });
+            env.calls().fail(.write, .{}, error.InputOutput, .{ .skip = 1 });
+            // Both skip the first write. From the second on both are due,
+            // and only the first acts; the second counts all the same.
+            try f.writePositionalAll(io, "a", 0);
+            try testing.expectError(error.NoSpaceLeft, f.writePositionalAll(io, "a", 0));
+            try testing.expectError(error.NoSpaceLeft, f.writePositionalAll(io, "a", 0));
+            try testing.expectEqual(@as(u32, 3), env.sim.rules.rules[1].matched);
+            try testing.expectEqual(@as(u32, 0), env.sim.rules.rules[1].acted);
+        }
+    }.run, opts);
+}
+
+test "rules: a delay waits in virtual time; a path reaches handles opened after the rule" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().delay(.sync, .{ .path = "slow" }, 5 * std.time.ns_per_ms, .{});
+            var f = try env.dir.createFile(io, "slow", .{});
+            defer f.close(io);
+            // A path rule registered after a file was opened does not reach
+            // its handle; this one was registered first.
+            var late = try env.dir.createFile(io, "late", .{});
+            defer late.close(io);
+            env.calls().delay(.sync, .{ .path = "late" }, 7 * std.time.ns_per_ms, .{});
+            const before = env.sim.now_ns;
+            try f.sync(io);
+            const waited = env.sim.now_ns - before;
+            try testing.expect(waited >= 5 * std.time.ns_per_ms);
+            const before_late = env.sim.now_ns;
+            try late.sync(io);
+            try testing.expect(env.sim.now_ns - before_late < 5 * std.time.ns_per_ms);
+        }
+    }.run, opts);
+}
+
+test "rules: a path matches as the persona compares names" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().fail(.create, .{ .path = "Logs/*.LOG" }, error.AccessDenied, .{});
+            try env.dir.createDirPath(io, "logs");
+            const r = env.dir.createFile(io, "logs/a.log", .{});
+            if (env.persona == .windows_ntfs) {
+                try testing.expectError(error.AccessDenied, r);
+            } else {
+                (try r).close(io);
+            }
+        }
+    }.run, .{ .iterations = 2, .personas = &.{ .linux_ext4, .windows_ntfs } });
+}
+
+test "rules: a rule is forgotten at the end of its run, and until_reboot at a crash" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            try testing.expectEqual(@as(u8, 0), env.sim.rules.len);
+            env.calls().fail(.mkdir, .{}, error.AccessDenied, .{ .until_reboot = true });
+            env.calls().fail(.delete, .{}, error.AccessDenied, .{});
+            try testing.expectError(error.AccessDenied, env.dir.createDirPath(io, "d"));
+            try env.crashAndReboot(.process_crash);
+            try env.dir.createDirPath(io, "d");
+            try testing.expectError(error.AccessDenied, env.dir.deleteDir(io, "d"));
+        }
+    }.run, opts);
+}
+
+test "rules: stat and rename are hooked, by the path the operation names" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            try env.dir.createDirPath(io, "a/b");
+            (try env.dir.createFile(io, "a/b/x", .{})).close(io);
+            env.calls().fail(.stat, .{ .path = "a/**/x" }, error.AccessDenied, .{});
+            env.calls().fail(.rename, .{ .path = "/a/b/x" }, error.AccessDenied, .{ .times = 1 });
+            var sub = try env.dir.openDir(io, "a", .{});
+            defer sub.close(io);
+            try testing.expectError(error.AccessDenied, sub.statFile(io, "b/x", .{}));
+            try testing.expectError(error.AccessDenied, sub.rename("b/../b/x", sub, "y", io));
+            try sub.rename("b/x", sub, "y", io);
+        }
+    }.run, opts);
+}
+
+test "rules: a run with rules replays" {
+    const body = struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().delay(.write, .{}, 1000, .{ .skip = 2 });
+            var f = try env.dir.createFile(io, "r", .{});
+            defer f.close(io);
+            for (0..5) |i| try f.writePositionalAll(io, "z", i);
+        }
+    }.run;
+    const a = try tardis.traceHash(testing.allocator, body, 11, .linux_ext4, opts);
+    const b = try tardis.traceHash(testing.allocator, body, 11, .linux_ext4, opts);
+    try testing.expectEqual(a, b);
+}
+
+test "rules: a directory's sync, and a rename by its destination" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().fail(.sync, .{ .path = "data" }, error.InputOutput, .{ .times = 1 });
+            env.calls().fail(.rename, .{ .path = "data/manifest" }, error.AccessDenied, .{ .times = 1 });
+            try env.dir.createDirPath(io, "data");
+            (try env.dir.createFile(io, "data/tmp", .{})).close(io);
+            try testing.expectError(error.AccessDenied, env.dir.rename("data/tmp", env.dir, "data/manifest", io));
+            try env.dir.rename("data/tmp", env.dir, "data/manifest", io);
+            var d = try env.dir.openDir(io, "data", .{});
+            defer d.close(io);
+            const as_file: std.Io.File = .{ .handle = d.handle, .flags = .{ .nonblocking = false } };
+            try testing.expectError(error.InputOutput, as_file.sync(io));
+        }
+    }.run, opts);
+}
+
+test "rules: a node filter, and another node's crash leaves this node's handles their rules" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().fail(.mkdir, .{}, error.AccessDenied, .{ .until_reboot = true });
+            env.calls().fail(.sync, .{ .path = "b" }, error.InputOutput, .{});
+            env.calls().fail(.write, .{ .node = 1 }, error.NoSpaceLeft, .{});
+            var b = try env.dir.createFile(io, "b", .{});
+            defer b.close(io);
+            try b.writePositionalAll(io, "x", 0); // the write rule is node 1's
+            env.crashNode(1, .process_crash);
+            // The mkdir rule is gone; the sync rule still reaches `b`, and a
+            // rule added now does not reach it by path.
+            try env.dir.createDirPath(io, "d");
+            env.calls().fail(.sync, .{ .path = "**" }, error.NoSpaceLeft, .{});
+            try testing.expectError(error.InputOutput, b.sync(io));
+        }
+    }.run, .{ .iterations = 3, .nodes = 2, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}
+
+const linux = std.os.linux;
+
+fn errnoOf(rc: usize) linux.E {
+    return linux.errno(rc);
+}
+
+fn rawCalls(env: *tardis.Env) !void {
+    const at_fdcwd: i32 = -100;
+    env.calls().fail(.open, .{ .path = "etc/app.conf" }, error.AccessDenied, .{ .times = 1 });
+    env.calls().fail(.sync, .{ .path = "data/*" }, error.InputOutput, .{});
+    // The file exists (made through env.dir), so the open is an open.
+    (try env.dir.createFile(env.io, "conf-src", .{})).close(env.io);
+    try env.dir.createDirPath(env.io, "etc");
+    try env.dir.rename("conf-src", env.dir, "etc/app.conf", env.io);
+    try env.dir.createDirPath(env.io, "data");
+    const first = linux.openat(at_fdcwd, "/etc/app.conf", .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expectEqual(linux.E.ACCES, errnoOf(first));
+    const again = linux.openat(at_fdcwd, "/etc/app.conf", .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(again));
+    _ = linux.close(@intCast(again));
+    const fd = linux.openat(at_fdcwd, "/data/log", .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(fd));
+    defer _ = linux.close(@intCast(fd));
+    try testing.expectEqual(linux.E.IO, errnoOf(linux.fsync(@intCast(fd))));
+}
+
+/// The emulator's own operations inside a call match no rule; the
+/// program's do.
+fn rawInternal(env: *tardis.Env) !void {
+    const at_fdcwd: i32 = -100;
+    try env.dir.createDirPath(env.io, "data");
+    (try env.dir.createFile(env.io, "data/t", .{})).close(env.io);
+    env.calls().fail(.set_length, .{ .path = "data/t" }, error.InputOutput, .{ .times = 1 });
+    env.calls().fail(.open, .{}, error.AccessDenied, .{ .times = 1 });
+    // `truncate(path)` opens the file itself: that open is not the
+    // program's, and leaves the open rule for the next real one. Its
+    // setting of the length is the program's, and meets that rule.
+    try testing.expectEqual(linux.E.IO, errnoOf(linux.syscall2(.truncate, @intFromPtr("/data/t"), 0)));
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(linux.syscall2(.truncate, @intFromPtr("/data/t"), 0)));
+    try testing.expectEqual(linux.E.ACCES, errnoOf(linux.openat(at_fdcwd, "/data/t", .{ .ACCMODE = .RDONLY }, 0)));
+    // `O_TRUNC`'s truncation is part of the open, not a set-length.
+    env.calls().fail(.set_length, .{}, error.InputOutput, .{});
+    const fd = linux.openat(at_fdcwd, "/data/t", .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(fd));
+    _ = linux.close(@intCast(fd));
+}
+
+test "rules: in system-call mode, the emulator's own operations inside a call match no rule" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, rawInternal, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}
+
+test "rules: in system-call mode, a program's own open and fsync meet the rules" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, rawCalls, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}

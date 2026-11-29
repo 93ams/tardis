@@ -152,3 +152,5 @@ Free to change in any release, and marked "Experimental
 - the instrumented-object detectors of `tardis_sec` (shadow memory, the
   race detector, lock order for `std.Io.Mutex`);
 - state merging in the exhaustive search (`ExhaustiveOptions.merge`).
+- rules on operations (`Env.calls`, `tardis.rules`, `CallKind`,
+  `CallMatch`, `CallCount`).
