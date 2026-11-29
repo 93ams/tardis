@@ -5,6 +5,46 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 178 (core: rules that act by chance, and short reads and writes; plan4.md R1)
+
+Revision 177's rules acted on every match they were due for. A test can now also ask for a fault that comes now and then, as the simulator's own faults do, and for a read or write that moves less than it was asked to. The program must then loop on it.
+
+```zig
+env.calls().fail(.sync, .{ .path = "data/*.wal" }, error.InputOutput, .{ .chance_ppm = 100_000 });
+env.calls().short(.write, .{ .path = "data/**" }, .{ .times = 3 });
+```
+
+**Chance** (`CallCount.chance_ppm`). A due rule acts only if a draw says so. The draw is on a stream of its own, `decide.Stream.rule`, appended last so that no existing stream's draws, seeds, golden trace hash or replay tokens change. It is keyed by `Decider.chanceAt`: the rule, the task, and how many times that rule drew in that task, rather than the stream's next counter. So:
+- a run with such rules replays and shrinks; an unkept draw reads as "do not act";
+- `exhaustive` enumerates the draw;
+- another rule does not change it, unless it is of the same action and acts first;
+- a due rule that draws not to act leaves the turn to the next due rule.
+
+A rule's key comes from everything that defines it, and from its order among the rules defined alike. Two copies of a rule draw apart: together, two 50% rules fail about three operations in four, not one in two.
+
+**Short** (`Calls.short`, `.read` and `.write` only). A matching transfer moves half the bytes asked for, rounded down. It acts at the point where the bytes are moved, and counts a transfer of more than one byte asked for, whatever it then moves. A transfer the simulator's own fault or a crash ends first is not counted.
+
+**Also.** State merging in `exhaustive` is off while rules exist, since their counts are state no history records.
+
+**Review.** A fresh reviewer read the change and found these, all fixed:
+- duplicate rules shared their draws;
+- a rule's draw count was shared across tasks, so which draw a task got depended on other tasks, and shrinking could lose a failure;
+- merging ignored rules' counts;
+- a short rule was used up when a fault or a crash ended the operation before its transfer.
+
+A second reviewer, on the fixes, found no bug. Its points are taken:
+- the duplicate-rule test now checks a ratio, so it holds under `TARDIS_ITERATIONS_SCALE`;
+- the docs say what a short rule counts, and when another rule can change a rule's draws;
+- the error name is hashed with its length.
+
+**Tested** (`src/tests/rules_test.zig`):
+- a short write and a short read move three of six bytes, and a loop over them gets all six;
+- a 50% rule fails some syncs and not others, by the seed, over 64 seeds, with the determinism re-run on every one;
+- adding a rule of another action leaves a rule's pattern of failures unchanged, seed by seed;
+- two rules defined alike fail more than five syncs in eight (three in four expected).
+
+Verified: Linux (WSL2, kernel 6.18), all 42 test binaries with and without `TARDIS_TRAP_SYSCALLS`, and all 42 again built with `-Dsec`, both ways; Windows, every build step (86 of 86), 534 tests passed and 129 skipped. The golden trace hash is unchanged. Two fresh reviewers read the change; their findings are fixed. Not run: release builds, the Rust crate, SQLite and CPython.
+
 ## Revision 177 (core: rules on the file operations the code under test makes, in both modes; plan4.md R0, R1)
 
 A test could make one kind of operation fail after a count (`Env.injectIoErrorAfter`: any write, any sync), and nothing finer: not "the sync of the write-ahead log", not "the second open of the configuration", not "every rename onto the manifest, after a delay". It can now say that in one line, and the rest of the run stays the full simulation.

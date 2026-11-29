@@ -239,6 +239,8 @@ const Task = struct {
     /// (revision 177). The task's own, since such an operation may wait
     /// and let others run.
     rules_quiet: u8 = 0,
+    /// Draws each rule made for its chance in this task (revision 178).
+    rule_draws: [rules_mod.rules_max]u32 = @splat(0),
     /// `Schedule.pct`: the highest among the runnable tasks runs.
     prio: u32 = 0,
     /// `Schedule.pct`: when (`pct_clock`) the task last ran, or became
@@ -327,6 +329,9 @@ plan: fault.Plan,
 /// Rules on operations (`Env.calls`, revision 177): cleared at the start
 /// and end of every run.
 rules: rules_mod.Table = .{},
+/// The file read or write the short rules may act on next
+/// (`rulesFailHandle`, `shortLen`; revision 178).
+rule_short: ?rules_mod.Table.Op = null,
 /// The filesystem of the running task's node (updated on every switch).
 vfs: *vfs_mod.Vfs,
 nodes: []Node,
@@ -531,6 +536,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
 
     s.plan = .init(config.faults);
     s.rules = .{};
+    s.rule_short = null;
     assert(config.nodes >= 1 and config.nodes <= net_mod.nodes_limit);
     s.nodes = try gpa.alloc(Node, config.nodes);
     errdefer gpa.free(s.nodes);
@@ -752,6 +758,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.plan = .init(s.config.faults);
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
     s.rules.clear();
+    s.rule_short = null;
     s.trace.reset();
     s.now_ns = 0;
     const drift_max = s.config.faults.clock_drift_ppm_max;
@@ -939,6 +946,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.daemon = false;
     t.harness = false;
     t.rules_quiet = 0;
+    t.rule_draws = @splat(0);
     t.block = .none;
     t.cancelable_block = false;
     t.deadline_ns = null;
@@ -1462,7 +1470,8 @@ fn historyPoint(s: *Sim) void {
     const h = s.history orelse return;
     // A security layer keeps state across nodes, and a pending targeted
     // fault counts operations on every node: the histories miss both.
-    if (s.sec != null or s.plan.hasTargeted()) h.blind = true;
+    // So do rules' counts (revision 178).
+    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0) h.blind = true;
     if (h.blind or h.len == h.points.len) {
         h.blind = true;
         return;
@@ -3059,6 +3068,10 @@ fn heapLimitThunk(ctx: *anyopaque, node: u8) void {
 }
 
 fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
+    // A rule's short transfer is for the transfer this lets through; a
+    // fault or a crash here ends the operation without one.
+    const short = s.rule_short;
+    s.rule_short = null;
     switch (op) {
         .open, .read, .write, .sync, .metadata => if (s.crash_at != null) s.crashCountdown(),
         else => {},
@@ -3075,6 +3088,7 @@ fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
         s.record(.fault, @backingInt(op), 0, 0, "InputOutput");
         return fault.castError(E, error.InputOutput);
     }
+    s.rule_short = short;
     return null;
 }
 
@@ -3153,8 +3167,8 @@ fn rulesAtPaths(s: *Sim, comptime E: type, kind: rules_mod.Kind, dir: Dir, sub: 
     var buf2: [512]u8 = undefined;
     op.path = s.rulePathInto(&buf, dir, sub);
     if (other) |o| op.path2 = s.rulePathInto(&buf2, o[0], o[1]);
-    if (s.rules.take(op, .delay_ns)) |a| s.ruleDelay(kind, a.delay_ns);
-    if (s.rules.take(op, .fail)) |a| return s.ruleFail(E, kind, a.fail);
+    if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
     return null;
 }
 
@@ -3165,14 +3179,22 @@ fn rulesAtPaths(s: *Sim, comptime E: type, kind: rules_mod.Kind, dir: Dir, sub: 
 fn rulesDelayHandle(s: *Sim, kind: rules_mod.Kind, file: File) void {
     var op = s.ruleOp(kind) orelse return;
     op.handle_bits = if (s.fileHandle(file)) |h| h.rules else |_| 0;
-    if (s.rules.take(op, .delay_ns)) |a| s.ruleDelay(kind, a.delay_ns);
+    if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
 }
 
 fn rulesFailHandle(s: *Sim, comptime E: type, kind: rules_mod.Kind, h: *const vfs_mod.Handle) ?E {
     var op = s.ruleOp(kind) orelse return null;
     op.handle_bits = h.rules;
-    if (s.rules.take(op, .fail)) |a| return s.ruleFail(E, kind, a.fail);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    // A short transfer: kept for the read or write that follows with no
+    // step between, which counts it against the short rules when it asks
+    // for more than one byte (`shortLen`).
+    if (kind == .read or kind == .write) s.rule_short = op;
     return null;
+}
+
+fn ruleDraw(s: *Sim) rules_mod.Table.Draw {
+    return .{ .d = &s.decider, .per_rule = &s.tasks[s.current].rule_draws };
 }
 
 /// A file opened by `sub` from `dir`: which rules of handle kinds its path
@@ -3217,6 +3239,13 @@ fn ioLatency(s: *Sim) void {
 
 /// Possibly shortens a transfer of `n` bytes.
 fn shortLen(s: *Sim, n: usize) usize {
+    if (s.rule_short) |op| {
+        s.rule_short = null;
+        if (n > 1) if (s.rules.take(op, .short, s.ruleDraw())) |_| {
+            s.record(.note, @backingInt(op.kind), n, n / 2, "rule short");
+            return n / 2;
+        };
+    }
     if (n <= 1) return n;
     if (!s.plan.isEnabled(.short_io)) return n;
     if (!s.decider.chance(.fault, s.config.faults.short_io_ppm)) return n;

@@ -190,6 +190,14 @@ pub const Calls = struct {
     pub fn delay(c: Calls, comptime kind: CallKind, m: CallMatch, ns: u64, count: CallCount) void {
         c.sim.addRule(kind, m, .{ .delay_ns = ns }, count);
     }
+
+    /// Reads or writes (`kind` is `.read` or `.write`) that `m` matches
+    /// move half the bytes asked for, at least one, as a short transfer the
+    /// program must loop on (revision 178).
+    pub fn short(c: Calls, comptime kind: CallKind, m: CallMatch, count: CallCount) void {
+        comptime if (kind != .read and kind != .write) @compileError("tardis: a short rule is for .read or .write");
+        c.sim.addRule(kind, m, .short, count);
+    }
 };
 
 fn ruleErrorSets(comptime kind: CallKind) []const type {

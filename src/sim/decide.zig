@@ -23,6 +23,10 @@ pub const Stream = enum(u8) {
     swarm,
     net,
     clock,
+    /// Rules on operations (`rules.zig`, revision 178): their `chance`
+    /// draws, keyed by the rule (`Decider.chanceAt`). Last, so the keys and
+    /// states of the streams before it are unchanged.
+    rule,
 };
 
 const stream_count = @typeInfo(Stream).@"enum".field_names.len;
@@ -343,10 +347,22 @@ pub const Decider = struct {
         if (d.ctx) |c| {
             const counter = c.counters[@backingInt(stream)];
             c.counters[@backingInt(stream)] = counter +% 1;
-            d.keyed_draws += 1;
-            const key = mix(c.prefix(stream), counter);
-            d.last_key = key;
             if (d.anchors) |a| a.note(stream, c.path, counter, s.*);
+            return d.keyedValue(stream, mix(c.prefix(stream), counter));
+        }
+        s.* +%= golden_gamma;
+        var z = s.*;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+
+    /// A keyed draw's value: forced, kept or natural, as the overlay says.
+    fn keyedValue(d: *Decider, stream: Stream, key: u64) u64 {
+        const s = &d.state[@backingInt(stream)];
+        d.keyed_draws += 1;
+        d.last_key = key;
+        {
             if (d.overlay) |o| {
                 if (!o.contains(key)) {
                     if (d.on_draw) |h| h.f(h.ctx, stream, key, 0);
@@ -370,11 +386,24 @@ pub const Decider = struct {
             if (d.on_draw) |h| h.f(h.ctx, stream, key, v);
             return v;
         }
-        s.* +%= golden_gamma;
-        var z = s.*;
-        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
-        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
-        return z ^ (z >> 31);
+    }
+
+    /// A `chance` keyed by `id` instead of the stream's next counter
+    /// (revision 178): a rule draws by the rule and its own count, so that
+    /// adding or removing another rule does not move its draws. Outside a
+    /// task's key context it is `chance`. Not resolved by fuzzy replay's
+    /// anchors, which know counters only.
+    pub fn chanceAt(d: *Decider, stream: Stream, id: u64, p: Ppm) bool {
+        assert(p <= ppm_one);
+        if (p == 0) return false;
+        if (p == ppm_one) return true;
+        const c = d.ctx orelse return d.chance(stream, p);
+        // Salted apart from the counters' keys (`mix(prefix, counter)`).
+        const raw = d.keyedValue(stream, mix(c.prefix(stream), mix(id, 0x5275_6c65_4b65_79)));
+        const wide: u128 = @as(u128, raw) * @as(u128, ppm_one);
+        const r = @as(u64, @intCast(wide >> 64)) >= ppm_one - p;
+        d.logDomain(.chance, 2);
+        return r;
     }
 
     /// Uniform in `[0, n)`; `n` must be non-zero. Lemire multiply-shift.

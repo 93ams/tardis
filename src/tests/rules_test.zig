@@ -182,6 +182,108 @@ test "rules: a node filter, and another node's crash leaves this node's handles 
     }.run, .{ .iterations = 3, .nodes = 2, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
 }
 
+test "rules: a short read and a short write move half, and a loop over them gets everything" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().short(.write, .{ .path = "f" }, .{ .times = 1 });
+            env.calls().short(.read, .{ .path = "f" }, .{ .times = 1 });
+            var f = try env.dir.createFile(io, "f", .{ .read = true });
+            defer f.close(io);
+            try testing.expectEqual(@as(usize, 3), try f.writePositional(io, &.{"abcdef"}, 0));
+            try f.writePositionalAll(io, "def", 3);
+            var buf: [6]u8 = undefined;
+            try testing.expectEqual(@as(usize, 3), try f.readPositional(io, &.{&buf}, 0));
+            try testing.expectEqual(@as(usize, 6), try f.readPositionalAll(io, &buf, 0));
+            try testing.expectEqualStrings("abcdef", &buf);
+        }
+    }.run, opts);
+}
+
+var acts_seen: [64]u8 = undefined;
+
+fn sometimes(env: *tardis.Env) !void {
+    const io = env.io;
+    env.calls().fail(.sync, .{}, error.InputOutput, .{ .chance_ppm = 500_000 });
+    var f = try env.dir.createFile(io, "c", .{});
+    defer f.close(io);
+    var n: u8 = 0;
+    for (0..8) |_| {
+        if (f.sync(io)) |_| {} else |_| n += 1;
+    }
+    acts_seen[env.seed % 64] = n;
+}
+
+test "rules: a rule with a chance acts on some operations, by the seed, and replays" {
+    @memset(&acts_seen, 0xFF);
+    try tardis.check(testing.allocator, sometimes, .{ .iterations = 64, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .determinism_check_every = 1 });
+    var some = false;
+    var all_or_none = true;
+    for (acts_seen) |n| {
+        if (n == 0xFF) continue;
+        if (n > 0) some = true;
+        if (n != 0 and n != 8) all_or_none = false;
+    }
+    try testing.expect(some and !all_or_none);
+}
+
+fn withOtherRule(comptime other: bool) fn (*tardis.Env) anyerror!void {
+    return struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            if (other) env.calls().delay(.sync, .{}, 1, .{ .chance_ppm = 500_000 });
+            env.calls().fail(.sync, .{}, error.InputOutput, .{ .chance_ppm = 500_000 });
+            var f = try env.dir.createFile(io, "c", .{});
+            defer f.close(io);
+            var pattern: u8 = 0;
+            for (0..8) |i| {
+                if (f.sync(io)) |_| {} else |_| pattern |= @as(u8, 1) << @intCast(i);
+            }
+            try env.always("pattern recorded", true);
+            patterns[@intFromBool(other)] = pattern;
+        }
+    }.run;
+}
+
+var patterns: [2]u8 = .{ 0, 0 };
+
+test "rules: another rule's draws do not move a rule's" {
+    var o = opts;
+    o.iterations = 1;
+    for (1..9) |seed| {
+        _ = try tardis.traceHash(testing.allocator, withOtherRule(false), seed, .linux_ext4, o);
+        _ = try tardis.traceHash(testing.allocator, withOtherRule(true), seed, .linux_ext4, o);
+        try testing.expectEqual(patterns[0], patterns[1]);
+    }
+}
+
+var failures_total: u32 = 0;
+var syncs_total: u32 = 0;
+
+fn twice(env: *tardis.Env) !void {
+    const io = env.io;
+    // Two rules defined alike draw apart: together they fail about three
+    // syncs in four, not one in two.
+    env.calls().fail(.sync, .{}, error.InputOutput, .{ .chance_ppm = 500_000 });
+    env.calls().fail(.sync, .{}, error.InputOutput, .{ .chance_ppm = 500_000 });
+    var f = try env.dir.createFile(io, "c", .{});
+    defer f.close(io);
+    for (0..8) |_| {
+        syncs_total += 1;
+        if (f.sync(io)) |_| {} else |_| failures_total += 1;
+    }
+}
+
+test "rules: two rules defined alike draw apart" {
+    failures_total = 0;
+    syncs_total = 0;
+    try tardis.check(testing.allocator, twice, .{ .iterations = 64, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .determinism_check_every = 0 });
+    // Three in four expected (384 of 512 syncs, give or take 10); one
+    // shared draw would give one in two (256, give or take 11). Checked as
+    // a ratio, so it holds however many iterations run.
+    try testing.expect(failures_total * 8 > syncs_total * 5);
+}
+
 const linux = std.os.linux;
 
 fn errnoOf(rc: usize) linux.E {

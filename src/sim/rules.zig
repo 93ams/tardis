@@ -2,13 +2,18 @@
 //! revision 177). Experimental (docs/stability.md).
 //!
 //! A rule names an operation kind (`Kind`), optionally a path pattern and
-//! a node, and an action: fail the operation with an error, or delay it.
-//! Rules are tried in the order they were registered; every rule that
-//! matches an operation counts it, and the first one that is due acts
-//! (`skip` matches first, then at most `times`, 0 for no limit). A rule
-//! acts at its own point of the operation: a delay before the operation
-//! looks its file up (so the wait never holds a handle another task or a
-//! crash may drop), a failure where the simulator's own faults are drawn.
+//! a node, and an action: fail the operation with an error, delay it, or
+//! (a read or a write) make it short. Each action has its point in the
+//! operation: a delay before the operation looks its file up (so the wait
+//! never holds a handle another task or a crash may drop), a failure where
+//! the simulator's own faults are drawn, a short transfer where the bytes
+//! are moved (counted for a transfer of more than one byte asked for,
+//! whatever it then moves). At its point, every rule of that action that matches the
+//! operation counts it, and the first one that is due acts (`skip` matches
+//! first, then at most `times`, 0 for no limit); an operation that ends
+//! before a point (a failure, a crash) is not counted there. A due rule
+//! with a chance (`Count.chance_ppm`) that draws not to act leaves the turn
+//! to the next due rule.
 //!
 //! Paths are the operation's, from the node's root, and are matched with
 //! the persona's case rule (ASCII case folding where the persona ignores
@@ -25,11 +30,17 @@
 //! that file's handle by path (a rule with no path does). A rename of an
 //! open file keeps what its handle matched.
 //!
-//! Tasks of the harness (chaos's nemesis) are never matched. Rules hold no
-//! draws, so a run with rules replays as any other; they are cleared at
+//! Tasks of the harness (chaos's nemesis) are never matched. A rule draws
+//! only for its chance, on a stream of its own (`decide.Stream.rule`),
+//! keyed by the rule, the task and how many times that rule drew in that
+//! task, so a run with rules replays and shrinks as any other, and adding
+//! or removing a rule of another action, or one that never acts before
+//! it, does not change its draws (a rule of the same action that acts
+//! first takes operations it would have drawn for). Rules are cleared at
 //! the end of every run, and those marked `until_reboot` at a crash.
 
 const std = @import("std");
+const decide = @import("decide.zig");
 
 /// The kinds of operation a rule can name. Finer than `fault.OpKind`:
 /// each is set where the operation is made.
@@ -80,11 +91,21 @@ pub const Count = struct {
     times: u32 = 0,
     /// Forgotten at the next crash (`crashAndReboot`, or any node's crash).
     until_reboot: bool = false,
+    /// When due, act only with this chance, in parts per million, drawn
+    /// from the run's seed (revision 178): a draw of the rule's own, keyed
+    /// by the rule, the task, and the rule's draws in that task, so it
+    /// replays and shrinks and `exhaustive` enumerates it, and another
+    /// rule does not change it unless it is of the same action and acts
+    /// first. Null: always.
+    chance_ppm: ?u32 = null,
 };
 
 pub const Action = union(enum) {
     fail: anyerror,
     delay_ns: u64,
+    /// A read or write moves half the bytes asked for, at least one
+    /// (revision 178).
+    short,
 };
 
 pub const rules_max = 16;
@@ -104,6 +125,11 @@ pub const Rule = struct {
     /// Forgotten at a crash (`until_reboot`). Kept in its place: an open
     /// handle's bits name rules by their index.
     dead: bool = false,
+    /// What the rule's draws are keyed by: everything that defines it, and
+    /// how many rules defined alike came before it; not its place in the
+    /// table.
+    id: u64 = 0,
+    alike: u64 = 0,
 
     pub fn path(r: *const Rule) []const u8 {
         return r.path_buf[0..r.path_len];
@@ -128,6 +154,28 @@ pub const Table = struct {
             @memcpy(r.path_buf[0..p.len], p);
             r.path_len = @intCast(p.len);
         }
+        var h = std.hash.Wyhash.init(0x5275_6c65);
+        h.update(&.{ @backingInt(kind), if (m.node) |n| n +% 1 else 0, @backingInt(std.meta.activeTag(action)), @intFromBool(r.has_path), @intFromBool(count.until_reboot) });
+        h.update(std.mem.asBytes(&[_]u64{ count.skip, count.times, if (count.chance_ppm) |p| @as(u64, p) + 1 else 0 }));
+        switch (action) {
+            .fail => |e| {
+                const name = @errorName(e);
+                h.update(std.mem.asBytes(&name.len));
+                h.update(name);
+            },
+            .delay_ns => |ns| h.update(std.mem.asBytes(&ns)),
+            .short => {},
+        }
+        h.update(r.path());
+        const alike = h.final();
+        // Rules defined alike are told apart by their order among
+        // themselves, which adding a rule defined otherwise does not change.
+        var before: u64 = 0;
+        for (t.rules[0..t.len]) |*o| {
+            if (o.alike == alike) before += 1;
+        }
+        r.alike = alike;
+        r.id = decide.mix(alike, before);
         const index = t.len;
         t.rules[index] = r;
         t.len += 1;
@@ -186,9 +234,14 @@ pub const Table = struct {
         fold: bool = false,
     };
 
+    /// Where a rule's chance is drawn: the decider, and the running task's
+    /// count of draws per rule (`Sim.Task.rule_draws`).
+    pub const Draw = struct { d: *decide.Decider, per_rule: *[rules_max]u32 };
+
     /// Counts `op` against every rule of its kind and phase that matches,
-    /// and returns the action of the first that is due.
-    pub fn take(t: *Table, op: Op, comptime phase: std.meta.Tag(Action)) ?Action {
+    /// and returns the action of the first that is due (and, with a
+    /// chance, drew to act).
+    pub fn take(t: *Table, op: Op, comptime phase: std.meta.Tag(Action), draw: ?Draw) ?Action {
         var acted: ?Action = null;
         for (t.rules[0..t.len], 0..) |*r, i| {
             if (r.dead or r.kind != op.kind or std.meta.activeTag(r.action) != phase) continue;
@@ -203,6 +256,12 @@ pub const Table = struct {
             }
             r.matched +|= 1;
             if (acted == null and r.due()) {
+                if (r.count.chance_ppm) |p| {
+                    const dr = draw orelse continue;
+                    const n = dr.per_rule[i];
+                    dr.per_rule[i] = n +% 1;
+                    if (!dr.d.chanceAt(.rule, decide.mix(r.id, n), @min(p, decide.ppm_one))) continue;
+                }
                 r.acted +|= 1;
                 acted = r.action;
             }
@@ -326,10 +385,10 @@ test "every matching rule counts; the first due acts" {
     _ = t.add(.sync, .{}, .{ .fail = error.A }, .{ .skip = 1, .times = 1 });
     _ = t.add(.sync, .{}, .{ .fail = error.B }, .{});
     const op: Table.Op = .{ .kind = .sync, .node = 0 };
-    try std.testing.expectEqual(@as(anyerror, error.B), t.take(op, .fail).?.fail); // A skips its first
-    try std.testing.expectEqual(@as(anyerror, error.A), t.take(op, .fail).?.fail);
-    try std.testing.expectEqual(@as(anyerror, error.B), t.take(op, .fail).?.fail); // A used up
-    try std.testing.expect(t.take(.{ .kind = .write, .node = 0 }, .fail) == null);
+    try std.testing.expectEqual(@as(anyerror, error.B), t.take(op, .fail, null).?.fail); // A skips its first
+    try std.testing.expectEqual(@as(anyerror, error.A), t.take(op, .fail, null).?.fail);
+    try std.testing.expectEqual(@as(anyerror, error.B), t.take(op, .fail, null).?.fail); // A used up
+    try std.testing.expect(t.take(.{ .kind = .write, .node = 0 }, .fail, null) == null);
 }
 
 test "a rule forgotten at a crash keeps the others' indices" {
@@ -340,5 +399,5 @@ test "a rule forgotten at a crash keeps the others' indices" {
     t.reboot();
     try std.testing.expect(!t.names(.mkdir));
     try std.testing.expectEqual(bits, t.handleBits("/x", false));
-    try std.testing.expectEqual(@as(anyerror, error.B), t.take(.{ .kind = .sync, .node = 0, .handle_bits = bits }, .fail).?.fail);
+    try std.testing.expectEqual(@as(anyerror, error.B), t.take(.{ .kind = .sync, .node = 0, .handle_bits = bits }, .fail, null).?.fail);
 }
