@@ -19,9 +19,14 @@
 //!   `fn step(state: State, input: Input, output: ?Output) ?State`
 //!       (null: this output is impossible here; `output == null` means the
 //!       operation's outcome is unknown, so accept any result),
-//!   `fn hash(state: State) u64` (two different states must hash
-//!   differently: the search remembers visited states by this hash alone,
-//!   so a collision can report a history that is linearizable as not),
+//!   `fn hash(state: State) u64` (equal states must hash alike; the search
+//!   finds visited states by this hash and the set of operations placed,
+//!   then compares both exactly, so a collision costs time, never a wrong
+//!   answer; revision 175: each configuration seen is kept, one bit per
+//!   operation of the partition plus the state, until the check ends),
+//!   `fn eql(a: State, b: State) bool` when `State` holds a pointer or a
+//!   slice (else a compile error; a plain value is compared with
+//!   `std.meta.eql`),
 //!   optionally `fn partition(input: Input) u64`.
 
 const std = @import("std");
@@ -227,8 +232,17 @@ fn checkPartition(gpa: Allocator, comptime M: type, ops: []const History(M).Op, 
         if (ops[hi].status == .ok) completed_left += 1;
     }
 
-    var cache: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    // Visited (set of linearized operations, state) pairs, found by a hash
+    // of both and compared exactly: a hash collision must not make the
+    // search skip a configuration it has not seen.
+    const Seen = struct { words: []u64, state: M.State, next: ?*@This() };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var cache: std.AutoHashMapUnmanaged(u64, *Seen) = .empty;
     defer cache.deinit(gpa);
+    const words = try gpa.alloc(u64, (n + 63) / 64);
+    defer gpa.free(words);
+    @memset(words, 0);
 
     const Frame = struct { call: u32, state: M.State, zobrist: u64 };
     var stack: std.ArrayList(Frame) = .empty;
@@ -249,7 +263,7 @@ fn checkPartition(gpa: Allocator, comptime M: type, ops: []const History(M).Op, 
             // Only pending operations remain unplaced beyond this point but
             // a completed one is still unlinearized: backtrack.
             if (stack.items.len == 0) return .{ .not_linearizable = .{ .partition = 0, .ops = n, .deepest = deepest, .stuck = stuck } };
-            cur = backtrack(M, entries, &stack, &state, &zobrist, linearized, ops, members, &completed_left);
+            cur = backtrack(M, entries, &stack, &state, &zobrist, linearized, words, ops, members, &completed_left);
             continue;
         }
         const e = entries[cur];
@@ -259,11 +273,26 @@ fn checkPartition(gpa: Allocator, comptime M: type, ops: []const History(M).Op, 
                 const z = zobrist ^ decide.splitmix64(@as(u64, e.op) +% 0x51ed);
                 const key = decide.mix(z, M.hash(next_state));
                 const gop = try cache.getOrPut(gpa, key);
-                if (!gop.found_existing) {
+                var seen = false;
+                if (gop.found_existing) {
+                    var p: ?*Seen = gop.value_ptr.*;
+                    while (p) |v| : (p = v.next) {
+                        if (sameSetWith(v.words, words, e.op) and stateEql(M, v.state, next_state)) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                }
+                if (!seen) {
+                    const v = try arena.allocator().create(Seen);
+                    v.* = .{ .words = try arena.allocator().dupe(u64, words), .state = next_state, .next = if (gop.found_existing) gop.value_ptr.* else null };
+                    v.words[e.op / 64] |= @as(u64, 1) << @intCast(e.op % 64);
+                    gop.value_ptr.* = v;
                     try stack.append(gpa, .{ .call = cur, .state = state, .zobrist = zobrist });
                     state = next_state;
                     zobrist = z;
                     linearized[e.op] = true;
+                    words[e.op / 64] |= @as(u64, 1) << @intCast(e.op % 64);
                     if (op.status == .ok) completed_left -= 1;
                     lift(entries, cur);
                     if (stack.items.len > deepest) deepest = stack.items.len;
@@ -277,7 +306,7 @@ fn checkPartition(gpa: Allocator, comptime M: type, ops: []const History(M).Op, 
             // after this point. It is not, so backtrack.
             if (stack.items.len >= deepest) stuck = members[e.op];
             if (stack.items.len == 0) return .{ .not_linearizable = .{ .partition = 0, .ops = n, .deepest = deepest, .stuck = stuck } };
-            cur = backtrack(M, entries, &stack, &state, &zobrist, linearized, ops, members, &completed_left);
+            cur = backtrack(M, entries, &stack, &state, &zobrist, linearized, words, ops, members, &completed_left);
         }
     }
 }
@@ -309,6 +338,7 @@ fn backtrack(
     state: *M.State,
     zobrist: *u64,
     linearized: []bool,
+    words: []u64,
     ops: []const History(M).Op,
     members: []const usize,
     completed_left: *usize,
@@ -318,9 +348,43 @@ fn backtrack(
     zobrist.* = f.zobrist;
     const e = entries[f.call];
     linearized[e.op] = false;
+    words[e.op / 64] &= ~(@as(u64, 1) << @intCast(e.op % 64));
     if (ops[members[e.op]].status == .ok) completed_left.* += 1;
     unlift(entries, f.call);
     return e.next;
+}
+
+/// `seen` is the set `current` would be with operation `op` added.
+fn sameSetWith(seen: []const u64, current: []const u64, op: u32) bool {
+    for (seen, current, 0..) |a, b, i| {
+        const add: u64 = if (i == op / 64) @as(u64, 1) << @intCast(op % 64) else 0;
+        if (a != b | add) return false;
+    }
+    return true;
+}
+
+fn stateEql(comptime M: type, a: M.State, b: M.State) bool {
+    if (comptime @hasDecl(M, "eql")) return M.eql(a, b);
+    // By address, two equal states would never meet, and the search would
+    // lose its memory of them.
+    if (comptime holdsPointer(M.State)) @compileError("lin: a model whose State holds a pointer or slice needs fn eql(a: State, b: State) bool");
+    return std.meta.eql(a, b);
+}
+
+fn holdsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .array => |a| holdsPointer(a.child),
+        .optional => |o| holdsPointer(o.child),
+        .error_union => |e| holdsPointer(e.payload),
+        .@"struct" => |st| inline for (st.fields) |f| {
+            if (holdsPointer(f.type)) break true;
+        } else false,
+        .@"union" => |u| inline for (u.fields) |f| {
+            if (holdsPointer(f.type)) break true;
+        } else false,
+        else => false,
+    };
 }
 
 /// Checks `h` and, on a violation, prints the partition (if `report`) and
@@ -431,6 +495,36 @@ test "sequential register history is linearizable" {
     const b = try h.invoke(0, .read);
     h.ok(b, .{ .value = 5 });
     try testing.expectEqual(Result.linearizable, try check(testing.allocator, Register, &h, .{}));
+}
+
+test "states whose hashes collide are still told apart (revision 175)" {
+    // Every state hashes alike. Two orders of the concurrent writes reach
+    // the same set of operations in different states; only the second
+    // order (2, then 1) explains the read. A search that knew states by
+    // their hash alone skipped it and called the history not linearizable.
+    const Colliding = struct {
+        pub const State = Register.State;
+        pub const Input = Register.Input;
+        pub const Output = Register.Output;
+        pub fn init() State {
+            return Register.init();
+        }
+        pub fn hash(_: State) u64 {
+            return 0;
+        }
+        pub fn step(s: State, input: Input, output: ?Output) ?State {
+            return Register.step(s, input, output);
+        }
+    };
+    var h = History(Colliding).init(testing.allocator);
+    defer h.deinit();
+    const w1 = try h.invoke(0, .{ .write = 1 });
+    const w2 = try h.invoke(1, .{ .write = 2 });
+    h.ok(w1, .ok);
+    h.ok(w2, .ok);
+    const r = try h.invoke(2, .read);
+    h.ok(r, .{ .value = 1 });
+    try testing.expectEqual(Result.linearizable, try check(testing.allocator, Colliding, &h, .{}));
 }
 
 test "a stale read after a completed write is not linearizable" {

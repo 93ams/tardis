@@ -5,6 +5,52 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 176 (core: an exhaustive run the simulator could not answer is inconclusive, not the failure; plan4.md S4)
+
+`exhaustive` took any error a run ended with as its failure, and stopped. A run whose linearizability check ran out of budget (`error.LinearizabilityUnknown`) or that made a stray system call says nothing about the code under test either way, yet it was reported as a counterexample. A run that passed while the simulator refused a call or reached one of its own limits counted as a pass, although the limit can be why it passed.
+
+**Fix** (`src/root.zig`). Such runs are counted in `ExhaustiveResult.inconclusive`, with the first one's error (`StraySyscall`, `LinearizabilityUnknown`, or `SimulatorLimit` and `RefusedCall` for one that passed) and replay token (`inconclusiveToken`). They do not stop the search, and any of them makes the result not `complete`. A run that ended on a stray call is not extended past it. A run that failed otherwise stays the failure, limit or no limit, so a real counterexample is not lost because something unrelated was full (found by review: the first version counted those as inconclusive too).
+
+**Tested** (`src/tests/determinism_test.zig`): a body whose second outcome returns `LinearizabilityUnknown` passes with one inconclusive execution, its error and token, and `complete` false. Before the fix it was the failure.
+
+## Revision 175 (core: the linearizability check tells states apart exactly; plan4.md S3)
+
+`lin.zig` remembered the configurations its search had visited by a 64-bit key alone: a Zobrist hash of the operations placed, mixed with the model's hash of the state. Two configurations whose keys collided were taken as one, so the second was never searched, and a history that is linearizable could be reported as not.
+
+**Fix** (`src/check/lin.zig`). Each configuration seen is kept: one bit per operation of the partition, and the state. A key that matches is compared with both, the state with the model's `eql`, or `std.meta.eql` for a plain value. A collision now costs time, never a wrong answer. A model whose `State` holds a pointer or a slice must declare `eql`, or the build fails: compared by address, two equal states would never meet, and the search would lose its memory of them (found by review). The cost is memory: what is kept per configuration grows from a 16-byte slot to the state plus one bit per operation, until the check ends.
+
+**Tested**: a model whose states all hash alike, with two concurrent writes and a read that only the second order explains. Before the fix it was reported not linearizable.
+
+## Revision 174 (core: exhaustive checks that each execution repeats; plan4.md S2)
+
+`exhaustive` forces one decision more for each child, and takes the child to be its parent's execution with that one change. It never checked. A body that keeps state from one execution to the next, or reads the host, made other executions than the ones enumerated, and the search could call itself complete over executions it never ran.
+
+**Fix** (`src/root.zig`).
+- A child must make its parent's first draws again, up to and including the one it forces: same keys, kinds and numbers of outcomes, compared by a hash of them. If not, the search stops with `error.NonDeterministic` and the child's token.
+- Every `Options.determinism_check_every`-th execution (16 by default) is run again, as `check` does, and a different trace hash is `error.NonDeterministic` too.
+- `Options.prime`'s run is made before the search begins, with no log installed. It used to run inside the first execution, whose log then held the prime run's draws before its own, so its children's first draws were measured against the wrong ones (found by review; with this revision's check every such search failed).
+
+The re-run does not count as an execution, so the execution counts the tests pin are unchanged.
+
+**Tested** (`src/tests/determinism_test.zig`):
+- a body that draws differently in its second execution fails with `NonDeterministic` after two executions;
+- one that writes a file in every other execution fails at the first re-run;
+- one whose once-only work is done in the prime run passes, complete, in two executions.
+
+Before the fix the first two passed.
+
+## Revision 173 (core: exhaustive says when a draw past the window took its benign value; plan4.md S1, S5)
+
+`ExhaustiveResult.depth_bounded` was set only when an execution made more than `depth_max` branchable decisions. An execution with exactly `depth_max` of them, followed by a raw or wide draw (a latency, a short length, generated input), left it false. That draw had taken only its benign value, and nothing said so. So `complete` with `depth_bounded` false, which reads as "every execution was enumerated whole", was not true.
+
+**Fix** (`src/root.zig`). A raw or wide draw after the window sets `depth_bounded`, as does a log that overflowed `draws_max`, whose later draws were not looked at. `complete` and `depth_bounded` now say what they mean: complete over the first `depth_max` decisions, and whole executions only when `depth_bounded` is false.
+
+**Stale docs** (S5). `exhaustive`'s doc said no partial-order reduction is applied. `sec.verifyExhaustive`'s said that, and that the cost is always the full product. Both now say what `reduce` and `merge` prune, and that with a security layer attached nothing is pruned.
+
+**Tested**: a body that draws a boolean and then a raw value. With a window that holds both, the raw draw is unenumerated. With a window that ends after the boolean, the result is complete and depth-bounded. Before the fix it was complete and not depth-bounded.
+
+Verified (revisions 173 to 176): Linux (WSL2, kernel 6.18), all 42 test binaries with and without `TARDIS_TRAP_SYSCALLS`, and all 42 again built with `-Dsec`, both ways; Windows, every build step (86 of 86). Each new test was run against the code before its fix and failed there. A fresh reviewer read the change; its confirmed findings are fixed (noted in 174, 175, 176). Not run: release builds, the Rust crate, SQLite and CPython (none of them reaches `exhaustive` or `lin.zig`).
+
 ## Revision 172 (core and CI: a campaign stopped before its end goes on where it stopped)
 
 A campaign that kept a corpus kept its failures and, guided, its corpus; but its iterations started over. A nightly job cut off by its time limit ran the same first iterations every night and never reached the rest (plan3.md E4, "a campaign resumed in the middle").

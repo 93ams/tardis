@@ -20,6 +20,8 @@
 
 ## S. Soundness fixes to what exists (first; small and independent)
 
+**Done**: S1 and S5 in revision 173, S2 in 174, S3 in 175, S4 in 176 (`CHANGELOG.md`). S4 keeps a run that failed for another reason as the failure even when it hit a limit: a counterexample is not dropped because something unrelated was full.
+
 The review found these in today's code. They are bugs whatever happens to the rest of this plan.
 
 - **S1. `exhaustive`'s hole at the bound.** An execution with exactly `depth_max` branchable draws followed by wide or raw draws reports `complete && !depth_bounded`, though those draws took only their benign value (root.zig:3872-3900). Fix: count unenumerated draws over the whole execution, and set `depth_bounded` when any branchable draw follows the window.

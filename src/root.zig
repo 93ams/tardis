@@ -3728,8 +3728,27 @@ pub const ExhaustiveResult = struct {
     /// Draws inside the depth window that could not be enumerated: raw
     /// values (`fuzz`, `random`) and draws wider than `outcomes_max`.
     unenumerated: u32 = 0,
-    /// Some execution made more than `depth_max` branchable decisions.
+    /// Some execution made a draw past the window, which took its benign
+    /// value: more than `depth_max` branchable decisions, or a raw or wide
+    /// draw after the `depth_max`-th, or more draws than `draws_max`. When
+    /// false, every draw of every execution was inside the window
+    /// (revision 173: a raw or wide draw right after the window used to
+    /// leave it false).
     depth_bounded: bool = false,
+    /// Executions that say nothing either way about the code under test:
+    /// one that ended on a stray system call (not extended past it), one
+    /// whose oracle ran out of budget (`error.LinearizabilityUnknown`), and
+    /// one that passed although the simulator refused a call or reached
+    /// one of its own limits, which can make a run pass. A run that failed
+    /// otherwise is the `failure`, limit or no limit. They do not stop the
+    /// search; any of them makes the result not `complete` (revision 176).
+    inconclusive: u32 = 0,
+    /// The first inconclusive execution's error: `StraySyscall`,
+    /// `LinearizabilityUnknown`, or, for one that passed, `SimulatorLimit`
+    /// (a limit reached) or `RefusedCall` (a call refused).
+    inconclusive_error: ?anyerror = null,
+    inconclusive_token_buf: [ShrinkReport.token_bytes_max]u8 = undefined,
+    inconclusive_token_len: usize = 0,
     /// With `reduce`: alternatives not run because an execution that
     /// orders two commuting steps the other way covers them.
     pruned: u32 = 0,
@@ -3737,13 +3756,18 @@ pub const ExhaustiveResult = struct {
     merged: u32 = 0,
     /// True when every combination of outcomes of the first `depth_max`
     /// branchable decisions was run and passed, no draw in that window was
-    /// unenumerated, and `executions_max` was not reached. "Complete" is
+    /// unenumerated, no execution was inconclusive, and `executions_max`
+    /// was not reached. Only with `depth_bounded` false does it speak of
+    /// whole executions rather than their first decisions. "Complete" is
     /// relative to the simulated model and to the depth bound. With
     /// `reduce`, "was run" includes "or differs from one that was run only
     /// in the order of commuting steps"; when `depth_bounded` is also
     /// true, the two orders may put different decisions past the bound.
     complete: bool = false,
     /// The first failing execution, if any (exploration stops there).
+    /// `error.NonDeterministic` when an execution did not repeat: a child
+    /// that did not make its parent's first decisions again, or a sampled
+    /// re-run whose trace differed (revision 174).
     failure: ?anyerror = null,
     /// Its replay token (`TARDIS_REPLAY`), when it fits.
     token_buf: [ShrinkReport.token_bytes_max]u8 = undefined,
@@ -3754,7 +3778,39 @@ pub const ExhaustiveResult = struct {
     pub fn token(r: *const ExhaustiveResult) []const u8 {
         return r.token_buf[0..r.token_len];
     }
+
+    /// The first inconclusive execution's replay token, when it fits.
+    pub fn inconclusiveToken(r: *const ExhaustiveResult) []const u8 {
+        return r.inconclusive_token_buf[0..r.inconclusive_token_len];
+    }
 };
+
+/// An execution's end that says nothing about the code under test
+/// (`ExhaustiveResult.inconclusive`).
+/// A run that failed otherwise is the failure, limit or no limit: a real
+/// counterexample must not be lost because something unrelated was full.
+fn inconclusiveEnd(s: *const Sim, result: anyerror!void) ?anyerror {
+    if (result) |_| {} else |err| return switch (err) {
+        error.LinearizabilityUnknown, error.StraySyscall => err,
+        else => null,
+    };
+    if (s.limits_hit != 0) return error.SimulatorLimit;
+    if (s.refused_calls != 0) return error.RefusedCall;
+    return null;
+}
+
+fn noteInconclusive(result: *ExhaustiveResult, err: anyerror, x: ExhaustiveOptions, keys: []const u64, forced: []const decide.Forced) void {
+    result.inconclusive += 1;
+    if (result.inconclusive_error != null) return;
+    result.inconclusive_error = err;
+    if (shrink.formatToken(&result.inconclusive_token_buf, @tagName(x.persona), x.seed, keys, forced)) |t| result.inconclusive_token_len = t.len;
+}
+
+/// A draw's identity, for comparing an execution's first decisions with
+/// its parent's.
+fn domainHash(h: u64, d: decide.Domain) u64 {
+    return decide.mix(decide.mix(h, d.key), @as(u64, @backingInt(d.kind)) << 56 ^ d.outcomes);
+}
 
 /// Runs every execution of `body` that differs in the outcomes of its
 /// first `depth_max` branchable decisions (scheduling choices, `chance`
@@ -3763,7 +3819,7 @@ pub const ExhaustiveResult = struct {
 /// outcomes forced on its prefix; children only vary decisions after the
 /// parent's last forced one, so each execution runs once. This is
 /// stateless model checking (no snapshots): each execution replays from
-/// the start, and no partial-order reduction is applied yet.
+/// the start. `ExhaustiveOptions.reduce` and `merge` prune it.
 pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: ExhaustiveOptions) !ExhaustiveResult {
     var result: ExhaustiveResult = .{};
     var config = simConfig(options);
@@ -3774,6 +3830,9 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
     defer s.destroy();
     applySetup(s, options);
     s.config.report = false;
+    // `Options.prime`'s run, before any log is installed: its draws are not
+    // the first execution's, which its children must repeat (revision 174).
+    if (s.config.prime) primeRun(s, body, x.persona);
 
     const log_buf = try gpa.alloc(decide.Domain, x.draws_max);
     defer gpa.free(log_buf);
@@ -3787,7 +3846,9 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
     var states: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     defer states.deinit(gpa);
 
-    const Node = struct { forced: []decide.Forced };
+    // A child must make its parent's first `prefix_len` draws again, the
+    // last being the one it forces; `prefix_hash` is theirs.
+    const Node = struct { forced: []decide.Forced, prefix_len: usize = 0, prefix_hash: u64 = 0 };
     var stack: std.ArrayList(Node) = .empty;
     defer {
         for (stack.items) |n| gpa.free(n.forced);
@@ -3816,20 +3877,60 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
         s.step_log = if (x.reduce) &steps else null;
         s.history = if (x.merge) &history else null;
         const out = runOnce(s, body, x.seed, x.persona, result.executions, options.leak_check);
-        s.overlay = null;
         s.domain_log = null;
         s.step_log = null;
         s.history = null;
+        const draws = log.slice();
+        // A stray call ended the run where the simulator could not answer:
+        // inconclusive, and nothing after it is the model's to enumerate.
+        if (out.result) |_| {} else |err| if (err == error.StraySyscall) {
+            s.overlay = null;
+            result.executions += 1;
+            noteInconclusive(&result, err, x, keys, node.forced);
+            continue;
+        }
+        // The execution repeats (revision 174): its first draws are its
+        // parent's, up to the one it forces, and a sample of executions run
+        // again gives the same trace. A body that keeps state from one
+        // execution to the next, or reads the host, fails here, rather than
+        // silently making another execution than the one enumerated.
+        const repeated = repeats: {
+            if (node.prefix_len > 0) {
+                if (draws.len < node.prefix_len) break :repeats false;
+                var h: u64 = 0;
+                for (draws[0..node.prefix_len]) |d| h = domainHash(h, d);
+                if (h != node.prefix_hash) break :repeats false;
+            }
+            const every = options.determinism_check_every;
+            if (every != 0 and result.executions % every == 0) {
+                s.rerun = true;
+                const again = runOnce(s, body, x.seed, x.persona, result.executions, options.leak_check);
+                s.rerun = false;
+                if (again.trace_hash != out.trace_hash) break :repeats false;
+            }
+            break :repeats true;
+        };
+        s.overlay = null;
         result.executions += 1;
-        if (out.result) |_| {} else |err| {
+        if (!repeated) {
+            result.failure = error.NonDeterministic;
+            if (shrink.formatToken(&result.token_buf, @tagName(x.persona), x.seed, keys, node.forced)) |t| result.token_len = t.len;
+            return result;
+        }
+        if (inconclusiveEnd(s, out.result)) |err| {
+            noteInconclusive(&result, err, x, keys, node.forced);
+        } else if (out.result) |_| {} else |err| {
             result.failure = err;
             if (shrink.formatToken(&result.token_buf, @tagName(x.persona), x.seed, keys, node.forced)) |t| result.token_len = t.len;
             return result;
         }
-        if (log.overflowed) result.unenumerated += 1;
+        if (log.overflowed) {
+            // Draws past `draws_max` were not looked at.
+            result.unenumerated += 1;
+            result.depth_bounded = true;
+        }
 
         // Children vary only decisions after the last forced one.
-        const draws = log.slice();
         var from: usize = 0;
         for (draws, 0..) |d, i| {
             if (overlay.forcedValue(d.key) != null) from = i + 1;
@@ -3869,11 +3970,16 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
             }
         }
         var depth: u32 = 0;
+        var prefix_hash: u64 = 0;
         for (draws, 0..) |d, i| {
+            prefix_hash = domainHash(prefix_hash, d);
             const branchable = d.kind != .raw and d.outcomes >= 2 and d.outcomes <= x.outcomes_max;
             const inside = depth < x.depth_max;
             if (d.kind == .raw or d.outcomes > x.outcomes_max) {
-                if (inside and i >= from) result.unenumerated += 1;
+                if (!inside) {
+                    // Past the window: it took its benign value only.
+                    result.depth_bounded = true;
+                } else if (i >= from) result.unenumerated += 1;
                 continue;
             }
             if (!branchable) continue;
@@ -3893,13 +3999,13 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
                         return a.key < b.key;
                     }
                 }.lt);
-                try stack.append(gpa, .{ .forced = child });
+                try stack.append(gpa, .{ .forced = child, .prefix_len = i + 1, .prefix_hash = prefix_hash });
             }
         }
         result.depth_seen = @max(result.depth_seen, depth);
         if (depth > x.depth_max) result.depth_bounded = true;
     }
-    result.complete = !truncated and result.unenumerated == 0;
+    result.complete = !truncated and result.unenumerated == 0 and result.inconclusive == 0;
     return result;
 }
 

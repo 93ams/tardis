@@ -1453,10 +1453,13 @@ pub const ExhaustiveResult = tardis.ExhaustiveResult;
 
 /// Bounded exhaustive exploration (§7.2): every combination of outcomes of
 /// the first `depth_max` branchable decisions of `body`, by stateless
-/// replay in core (`tardis.exhaustive`). Partial-order reduction and
-/// snapshot restore are not applied yet, so the cost is the full product
-/// of outcomes; `ExhaustiveResult.complete` says whether the bound was
-/// covered without gaps. Evidence within the model and the bound, never a
+/// replay in core (`tardis.exhaustive`). Snapshot restore is not applied,
+/// so each execution replays from the start; partial-order reduction and
+/// state merging prune the product of outcomes when asked for
+/// (`ExhaustiveOptions.reduce`, `merge`), except while a security layer
+/// is attached (`-Dsec`), where no step commutes and nothing merges. `ExhaustiveResult.complete` says whether the bound was
+/// covered without gaps, and `depth_bounded` false that the bound held
+/// whole executions. Evidence within the model and the bound, never a
 /// proof beyond them.
 pub fn verifyExhaustive(
     gpa: Allocator,

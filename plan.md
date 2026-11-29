@@ -840,6 +840,14 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 172: resumable campaigns.** `Options.resume_campaign` / `TARDIS_RESUME=1`: a campaign kept in a corpus directory goes on where it stopped (a time limit, a crash, a failure), with the seeds it would have had; the nightly workflow takes a cut-off night's salt for the next (plan3.md E4).
 
+**Revision 173: exhaustive says when a draw past the window took its benign value.** A raw or wide draw right after the `depth_max`-th decision, or an overflowed log, sets `depth_bounded`, so `complete` with `depth_bounded` false means whole executions (plan4.md S1, S5).
+
+**Revision 174: exhaustive checks that each execution repeats.** A child must make its parent's first draws again, and a sampled re-run must give the same trace, or the search stops with `NonDeterministic`; the prime run is made before the search (plan4.md S2).
+
+**Revision 175: the linearizability check tells states apart exactly.** Visited configurations are compared by their set of operations and their state, not by a 64-bit key, so a collision costs time, never a wrong answer; a `State` with pointers needs `eql` (plan4.md S3).
+
+**Revision 176: an exhaustive run the simulator could not answer is inconclusive.** A stray call, an oracle out of budget, or a pass with a refused call or a limit reached is counted apart, does not stop the search and makes the result not complete; a run that failed otherwise stays the failure (plan4.md S4).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.
