@@ -5,6 +5,16 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 180 (termancy suite: sys.files.Lock, and a lock a power loss left naming another process)
+
+termancy's lock file (`sys.files.Lock`, also its daemon PID file) had no test under TARDIS. It holds the owner's PID; a taker that finds a PID whose process runs is refused.
+
+**Tested** (`test/termancy.zig`, section `sys.files.Lock`): three tasks race to take and release the lock four times each, and no two hold it at once, with a taker refused while another holds it in some runs (with one real PID, that is the exclusive create and the release); and a power loss at a drawn point of `acquire`, on every persona, leaves a file that names this process or no one, and once the stale-lock grace has passed the lock is taken again. Every task is the one real process, so a holder that died while another process waits is not covered: that needs processes of their own in system-call mode and a `kill(pid, 0)` that answers for them.
+
+**Found**: on NTFS, a power loss between the two parts of a short write of the PID left a prefix of it (`93` of `932`), which termancy read as PID 93, another process's; while a process of that number ran (on Linux a torn `1` names init), the lock could not be taken. On APFS the file kept its size and not its data (zeros), which termancy already read as no PID. Fixed in termancy (local commit, not yet pushed): a PID counts only with the newline its writer ends it with. The pinned termancy predates the fix, so until the pin moves the test checks that the campaign still finds the torn PID; a probe of the termancy built against tells the two apart. Against the fixed checkout (`--fork=../termancy`) the property holds.
+
+**Review.** A fresh reviewer found the fix, the torn variants (zeros, a prefix, zeros then digits), the probe and the power-loss test sound. It found, and these were fixed: the race test could pass with no contention at all (it now asks that a taker be refused while another holds the lock); termancy's daemon PID file is the same lock, so a PID file another program wrote without the newline now reads as not running, which its doc now says, and one of its tests had lost its meaning (it wrote a dead PID without the newline); the probe's name said the opposite of what it tells, and a comment left out the torn prefix.
+
 ## Revision 178 (core: rules that act by chance, and short reads and writes; plan4.md R1)
 
 Revision 177's rules acted on every match they were due for. A test can now also ask for a fault that comes now and then, as the simulator's own faults do, and for a read or write that moves less than it was asked to. The program must then loop on it.

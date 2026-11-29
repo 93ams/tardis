@@ -105,6 +105,124 @@ test "termancy Store: blobs are old or new after power loss" {
 }
 
 // ---------------------------------------------------------------------------
+// sys.files.Lock
+//
+// Every task here is the one real process, with its one PID, so these are
+// the properties that hold whatever the PIDs: one holder at a time (which,
+// with one PID, is the exclusive create and the release: a taker that finds
+// the file sees its own PID and is refused at once, never breaking it), and
+// a lock a power loss left half made is taken again. A holder that died
+// while another process waits needs processes of their own (system-call
+// mode, `env.spawnProcess`) and a `kill(pid, 0)` that answers for them.
+
+const LockRace = struct {
+    holders: u32 = 0,
+    taken: u32 = 0,
+    /// Refused while another held it: the race happened.
+    refused_held: u32 = 0,
+    /// Two held it at once.
+    shared: bool = false,
+
+    fn run(env: *Env, race: *LockRace) void {
+        const io = env.io;
+        for (0..4) |_| {
+            const lock = sys.files.Lock.acquire(io, env.dir, "app.lock") catch {
+                if (race.holders == 1) race.refused_held += 1;
+                io.sleep(.fromMicroseconds(50), .awake) catch {};
+                continue;
+            };
+            race.holders += 1;
+            race.taken += 1;
+            if (race.holders != 1) race.shared = true;
+            io.sleep(.fromMicroseconds(env.fuzz(u8) catch 0), .awake) catch {};
+            race.holders -= 1;
+            lock.release(io);
+        }
+    }
+};
+
+fn lockRace(env: *Env) !void {
+    const io = env.io;
+    var race: LockRace = .{};
+    var a = try io.concurrent(LockRace.run, .{ env, &race });
+    var b = try io.concurrent(LockRace.run, .{ env, &race });
+    var c = try io.concurrent(LockRace.run, .{ env, &race });
+    a.await(io);
+    b.await(io);
+    c.await(io);
+    try env.always("Lock: one holder at a time", !race.shared);
+    env.sometimes("Lock: taken more than once in a run", race.taken > 1);
+    env.sometimes("Lock: a taker refused while another held it", race.refused_held > 0);
+    // Released every time: free now.
+    const lock = try sys.files.Lock.acquire(io, env.dir, "app.lock");
+    lock.release(io);
+}
+
+test "termancy Lock: one holder at a time among racing takers" {
+    try tardis.check(gpa, lockRace, .{ .iterations = 100 });
+}
+
+/// Takes the lock, and power fails at a drawn point of it. What the file
+/// holds then may be nothing, the PID whole, zeros (a file system that kept
+/// the file's size and not its data), or a prefix of the PID (a power loss
+/// between the two parts of a short write); termancy must read the last two
+/// as no PID. It never names another process; and once the stale-lock grace has passed
+/// the lock can be taken again, unless the file names this very process
+/// (the one real process lives on through the simulated reboot, where a real
+/// one would have a new PID).
+fn lockAfterPowerLoss(env: *Env) !void {
+    const io = env.io;
+    const Taker = struct {
+        fn run(e: *Env) void {
+            const lock = sys.files.Lock.acquire(e.io, e.dir, "app.lock") catch return;
+            _ = lock;
+        }
+    };
+    var t = try io.concurrent(Taker.run, .{env});
+    io.sleep(.fromMicroseconds(try env.fuzz(u8)), .awake) catch {};
+    _ = t.cancel(io);
+    try env.crashAndReboot(.power_loss);
+    const me = sys.process.currentId();
+    const holder = try sys.files.Lock.owner(io, env.dir, "app.lock");
+    try env.always("Lock: a lock file a power loss left names its holder or no one", holder == null or holder.? == me);
+    if (holder != null) return;
+    env.sometimes("Lock: a power loss left a lock file with no PID in it", blk: {
+        var buf: [32]u8 = undefined;
+        break :blk readOr(env, env.dir, "app.lock", &buf).len > 0;
+    });
+    io.sleep(sys.files.Lock.stale_grace, .awake) catch {};
+    io.sleep(.fromMilliseconds(1), .awake) catch {};
+    const lock = sys.files.Lock.acquire(io, env.dir, "app.lock") catch |err| {
+        try env.always("Lock: a lock a power loss left half made is taken again after the grace", false);
+        return err;
+    };
+    lock.release(io);
+}
+
+/// Found by this campaign: a power loss between the two parts of a short
+/// write left a prefix of the PID (`93` of `932`), which termancy read as
+/// PID 93, another process's, perhaps one that never exits, so the lock
+/// was held for good. Fixed in termancy (a PID counts only with the newline
+/// its writer ends it with). Told apart by what the termancy built against
+/// makes of such a prefix.
+fn termancyIgnoresTornPid() !bool {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "torn.lock", .data = "93" });
+    return (try sys.files.Lock.owner(testing.io, tmp.dir, "torn.lock")) == null;
+}
+
+test "termancy Lock: a lock a power loss left half made is taken again" {
+    const options: tardis.Options = .{ .iterations = 150, .personas = all_personas };
+    if (try termancyIgnoresTornPid()) return tardis.check(gpa, lockAfterPowerLoss, options);
+    // The pinned termancy predates the fix: the campaign must still find
+    // the torn PID, until the pin moves past it.
+    var o = options;
+    o.report = false;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, lockAfterPowerLoss, o));
+}
+
+// ---------------------------------------------------------------------------
 // sys.update.install
 
 fn repeat(comptime text: []const u8, comptime n: usize) *const [text.len * n]u8 {

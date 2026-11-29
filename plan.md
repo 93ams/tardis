@@ -852,6 +852,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 178: rules by chance, and short transfers.** `CallCount.chance_ppm`: a due rule acts by a draw of its own (`decide.Stream.rule`, appended last; `Decider.chanceAt`, keyed by the rule, the task and its draws there), so it replays, shrinks and is enumerated; `Calls.short` halves a read or write (plan4.md R1).
 
+**Revision 180: termancy's lock.** `sys.files.Lock` under TARDIS: one holder at a time, and a lock a power loss left half made is taken again; found that a torn PID named another process (fixed in termancy, pin to move).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.
