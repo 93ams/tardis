@@ -254,6 +254,35 @@ pub const Options = struct {
     /// files. Two checks that share a name share a file: harmless (each
     /// run still replays from its token) but it dilutes both corpora.
     corpus_name: ?[]const u8 = null,
+    /// With `corpus_dir`: a campaign stopped before its end (a job's time
+    /// limit, a crash, a failure) goes on in the next where it stopped,
+    /// rather than from iteration 0. The campaign keeps, in its corpus
+    /// file, the first of its iterations not yet run (every
+    /// `resume_save_ns`, and when it stops); the next campaign that is the
+    /// same one (the same seeds and salt, iterations, personas and
+    /// `explore`) runs the kept failures first, as always, then the rest of
+    /// its iterations from there, with the seeds they would have had. One
+    /// that ran to its end leaves nothing to resume: the same campaign
+    /// again runs its kept failures and no iteration (it says so), so a
+    /// job cut off and run again spends its time on what is left; another
+    /// salt, or this off, runs it all again. Off by default: a resumed
+    /// campaign does not run again the iterations that passed before,
+    /// perhaps against other code. In
+    /// tests `TARDIS_RESUME=1` sets it. On one worker in this process
+    /// only: a campaign on several (`workers`), on the fork server (`fork`
+    /// with `setup`), or under the security layer (whose evidence counts
+    /// the runs of the process as the campaign's) starts at 0 and keeps no
+    /// progress. With `explore = .guided` the corpus is saved with the
+    /// progress, so it goes on too, though not in the very order an
+    /// unbroken campaign's would; so are the failures `keep_going` found.
+    /// A resumed campaign does not check `sometimes` (its earlier part may
+    /// have seen it true, and that is not kept): a check that is always
+    /// cut off never has it checked. One that fails with
+    /// `SometimesNeverTrue` keeps no progress, and the next runs it all.
+    resume_campaign: bool = false,
+    /// How often, at most, a campaign with `resume_campaign` saves its
+    /// progress (0: after every iteration).
+    resume_save_ns: u64 = 10 * std.time.ns_per_s,
     /// The `std.Io` that reads and writes the corpus file and writes
     /// the trace files of `trace_dir`. Tests use `std.testing.io` when
     /// this is null; elsewhere nothing is kept or written without it.
@@ -1487,6 +1516,11 @@ fn campaignFromEnv(gpa: Allocator, o: *Options) void {
         } else |_| std.debug.print("tardis: ignoring unparsable TARDIS_ITERATIONS_SCALE=\"{s}\"\n", .{text});
     } else |_| {}
     shrinkFromEnv(gpa, o);
+    if (std.testing.environ.getAlloc(gpa, "TARDIS_RESUME")) |text| {
+        defer gpa.free(text);
+        const t = std.mem.trim(u8, text, " \t\r\n");
+        if (std.mem.eql(u8, t, "1")) o.resume_campaign = true else if (std.mem.eql(u8, t, "0") or t.len == 0) o.resume_campaign = false else std.debug.print("tardis: ignoring TARDIS_RESUME=\"{s}\" (1 or 0)\n", .{text});
+    } else |_| {}
     if (std.testing.environ.getAlloc(gpa, "TARDIS_EXPLORE")) |text| {
         defer gpa.free(text);
         if (std.meta.stringToEnum(Explore, std.mem.trim(u8, text, " \t\r\n"))) |e| {
@@ -2222,6 +2256,13 @@ const Keeping = struct {
     /// `dir` and the file's name.
     path: []u8,
     report: bool,
+    /// `Options.resume_campaign`: this campaign's `progressKey`, the
+    /// iteration it is at, and when it last saved its progress.
+    resuming: bool = false,
+    key: u64 = 0,
+    at: u32 = 0,
+    end: u32 = 0,
+    saved_ns: i96 = 0,
 
     /// Null when nothing is to be kept (no directory, or no `std.Io` for
     /// it outside tests). A file that cannot be read or decoded gives an
@@ -2252,7 +2293,7 @@ const Keeping = struct {
             gpa.free(dir);
             return null;
         };
-        var k: Keeping = .{ .kept = .{}, .io = io, .dir = dir, .path = path, .report = options.report };
+        var k: Keeping = .{ .kept = .{}, .io = io, .dir = dir, .path = path, .report = options.report, .resuming = options.resume_campaign, .key = progressKey(options), .end = options.iterations };
         if (std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20))) |bytes| {
             defer gpa.free(bytes);
             if (persist.decode(gpa, bytes)) |kept| {
@@ -2264,6 +2305,44 @@ const Keeping = struct {
             else => if (k.report) std.debug.print("tardis: cannot read corpus {s} ({s}): starting empty\n", .{ path, @errorName(err) }),
         }
         return k;
+    }
+
+    /// Where this campaign begins: the kept progress of the same campaign,
+    /// or 0.
+    fn start(k: *Keeping, options: Options) u32 {
+        if (!k.resuming) return 0;
+        k.saved_ns = std.Io.Clock.awake.now(k.io).nanoseconds;
+        const p = k.kept.progress orelse return 0;
+        if (p.key != k.key or p.next == 0) return 0;
+        if (p.next >= options.iterations) {
+            if (k.report) std.debug.print("tardis: the campaign kept in {s} ran to its end before: nothing left to resume (another salt, or resume_campaign off, runs it again)\n", .{k.path});
+            return options.iterations;
+        }
+        if (k.report) std.debug.print("tardis: resuming the campaign kept in {s} at iteration {d} of {d}\n", .{ k.path, p.next, options.iterations });
+        return p.next;
+    }
+
+    /// Iteration `next` is the first not yet run: saved if the last save
+    /// was `resume_save_ns` ago, with the guided corpus as it is and the
+    /// failures `keep_going` has found so far (which a campaign resumed
+    /// past them would not run again).
+    fn tick(k: *Keeping, gpa: Allocator, s: *const Sim, next: u32, guided: ?*Guided, options: Options) void {
+        k.at = next;
+        if (!k.resuming) return;
+        const now = std.Io.Clock.awake.now(k.io).nanoseconds;
+        if (now - k.saved_ns < options.resume_save_ns) return;
+        k.saved_ns = now;
+        k.kept.progress = .{ .key = k.key, .next = next };
+        for (s.reported[0..s.reported_len]) |r| k.kept.addFailure(r);
+        if (guided) |g| k.kept.fromCorpus(gpa, &g.corpus, g.seen, options.personas) catch {};
+        k.save(gpa);
+    }
+
+    /// The campaign has stopped: at its end (`ok`: nothing is left of it
+    /// to resume), or before it, at `k.at`.
+    fn finish(k: *Keeping, ok: bool) void {
+        if (!k.resuming) return;
+        k.kept.progress = .{ .key = k.key, .next = if (ok) k.end else @min(k.at, k.end) };
     }
 
     fn close(k: *Keeping, gpa: Allocator) void {
@@ -2302,6 +2381,21 @@ const Keeping = struct {
         };
     }
 };
+
+/// What makes two campaigns the same one for `resume_campaign`: their
+/// seeds (salt included), iterations (scale included), personas and
+/// exploration.
+fn progressKey(options: Options) u64 {
+    var h = std.hash.Wyhash.init(0x7E5E_5E5E);
+    h.update(std.mem.asBytes(&options.campaign_seed));
+    h.update(std.mem.asBytes(&options.iterations));
+    h.update(@tagName(options.explore));
+    for (options.personas) |p| {
+        h.update(@tagName(p));
+        h.update(&.{0});
+    }
+    return h.final();
+}
 
 fn BodyName(comptime body: fn (*Env) anyerror!void) type {
     return struct {
@@ -2592,12 +2686,14 @@ fn checkOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opti
 
 fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) anyerror!void {
     if (keep) |k| try runKept(gpa, s, body, options, k);
+    var resumed = false;
+    var progress: ?*Keeping = null;
     const fork_server = options.fork and forkserver.supported and options.setup != null;
     if (options.workers > 1 and options.explore == .random and !fork_server) {
         if (try runParallel(gpa, s, body, options)) |failed_at| {
             // Re-run the lowest failing iteration on this thread to report
             // and shrink it exactly as a one-thread campaign would.
-            try campaignRange(gpa, s, body, options, null, failed_at, failed_at + 1);
+            try campaignRange(gpa, s, body, options, null, failed_at, failed_at + 1, null);
             return error.NonDeterministic; // it passed here: not reproducible
         }
         if (options.keep_going) |log| if (log.len > 0) return log.entries[0].err;
@@ -2606,10 +2702,29 @@ fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opt
     } else {
         var guided: ?Guided = if (options.explore == .guided) try Guided.init(gpa, options, keep) else null;
         defer if (guided) |*g| g.deinit(gpa, options, keep);
-        try campaignRange(gpa, s, body, options, if (guided) |*g| g else null, 0, options.iterations);
+        // On one worker, in this process, and not under the security layer
+        // (whose evidence counts the runs of this process as the whole
+        // campaign's): a campaign kept may go on where it stopped.
+        const one = options.workers <= 1 and !fork_server and s.sec == null;
+        const first: u32 = if (keep) |k| (if (one) k.start(options) else 0) else 0;
+        resumed = first > 0;
+        if (keep) |k| k.at = first;
+        progress = if (one) keep else null;
+        campaignRange(gpa, s, body, options, if (guided) |*g| g else null, first, options.iterations, progress) catch |err| {
+            if (progress) |k| k.finish(false);
+            return err;
+        };
+        if (progress) |k| k.finish(true);
         if (guided) |*g| g.report(options, null);
     }
-    if (s.catalog.reportUnsatisfied(s.config.report) > 0) return error.SometimesNeverTrue;
+    // A resumed campaign ran only its rest: a `sometimes` its earlier part
+    // saw true is not seen again, nor are its runs counted for the note.
+    if (resumed) return;
+    if (s.catalog.reportUnsatisfied(s.config.report) > 0) {
+        // Not a campaign that ran to its end: the next runs it all again.
+        if (progress) |k| k.kept.progress = null;
+        return error.SometimesNeverTrue;
+    }
     reportNeverInterleaved(s);
 }
 
@@ -2629,7 +2744,7 @@ fn reportNeverInterleaved(s: *const Sim) void {
 }
 
 /// Runs iterations `[first, end)` on `s`, reporting and shrinking the first failure.
-fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, guided: ?*Guided, first: u32, end: u32) anyerror!void {
+fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, guided: ?*Guided, first: u32, end: u32, progress: ?*Keeping) anyerror!void {
     if (options.fork and forkserver.supported and guided == null and s.setup_fn != null) {
         var in_process = options;
         in_process.fork = false;
@@ -2641,13 +2756,14 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
             try forkRange(gpa, s, body, options, first, end, 1, keep, null);
         if (options.keep_going) |log| {
             // A worker that could not run: the whole range here instead.
-            if (found != null) return campaignRange(gpa, s, body, in_process, null, first, end);
+            if (found != null) return campaignRange(gpa, s, body, in_process, null, first, end, progress);
             logFound(gpa, s, body, log, &runs, in_process);
             if (log.len > 0) return log.entries[0].err;
             return;
         }
         if (found) |failed_at| {
-            try campaignRange(gpa, s, body, in_process, null, failed_at, failed_at + 1);
+            if (progress) |k| k.at = failed_at;
+            try campaignRange(gpa, s, body, in_process, null, failed_at, failed_at + 1, null);
             return error.NonDeterministic; // failed in a child, passed here
         }
         return;
@@ -2657,6 +2773,8 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
     defer if (rerun_ring.len > 0) s.gpa.free(rerun_ring);
     var iteration: u32 = first;
     while (iteration < end) : (iteration += 1) {
+        // Stopped in this iteration: it is the one to resume at.
+        if (progress) |k| k.at = iteration;
         for (options.personas, 0..) |persona, pi| {
             var seed = runSeed(options.campaign_seed, iteration, pi);
             var child: explore.Entry = undefined;
@@ -2723,7 +2841,10 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
             }
             s.overlay = null;
         }
+        if (progress) |k| k.tick(gpa, s, iteration + 1, guided, options);
     }
+    // Run to its end, failures or not (`keep_going`).
+    if (progress) |k| k.at = end;
     if (options.keep_going) |log| if (log.len > 0) return log.entries[0].err;
 }
 

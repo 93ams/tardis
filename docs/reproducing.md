@@ -181,8 +181,8 @@ Things to know:
 - **A token replay** runs once. The token carries its persona and seed, so
   `TARDIS_PERSONA` is not needed. On failure it prints `tardis: FAILED
   replay token` and the last 32 events. It does not shrink again.
-- `TARDIS_CAMPAIGN_SALT`, `TARDIS_ITERATIONS_SCALE`, `TARDIS_PRESET` and
-  `TARDIS_CORPUS_DIR` are not needed. They decide which runs a campaign
+- `TARDIS_CAMPAIGN_SALT`, `TARDIS_ITERATIONS_SCALE`, `TARDIS_PRESET`,
+  `TARDIS_CORPUS_DIR` and `TARDIS_RESUME` are not needed. They decide which runs a campaign
   chooses. The replay lines name the run itself.
 - The README says of the salt and the scale that `zig build` does not know
   when they change, so a cached test result is not run again. We expect

@@ -1,6 +1,7 @@
 //! What a campaign keeps between runs (plan3.md E4): the guided explorer's
-//! corpus, its comparison constants and the coverage it reached, and the
-//! runs that failed, which the next campaign runs first.
+//! corpus, its comparison constants and the coverage it reached, the
+//! runs that failed, which the next campaign runs first, and how far a
+//! campaign got (`Options.resume_campaign`).
 //!
 //! One file per `check`, written whole and renamed into place, so a
 //! campaign killed while saving leaves the previous file. A file that does
@@ -14,7 +15,9 @@
 //! `explore.map_words` words); the corpus entries (`u32` count; each: the
 //! persona's name, the seed, the forced decisions, the sampled keys); the
 //! failed runs (`u32` count; each: the persona's name, the seed, the forced
-//! decisions); and a Wyhash of everything before it. A persona is kept by
+//! decisions); the progress, if kept (`u8` 1, the campaign's key as `u64`,
+//! the next iteration as `u32`; absent in a file written before it); and a
+//! Wyhash of everything before it. A persona is kept by
 //! name, so a file outlives a reordered `personas` list.
 
 const std = @import("std");
@@ -45,6 +48,10 @@ pub const Failed = struct {
     }
 };
 
+/// The campaign a progress is of (`key`: its seeds, iterations, personas
+/// and exploration), and the first of its iterations not yet run.
+pub const Progress = struct { key: u64, next: u32 };
+
 pub const Kept = struct {
     /// Corpus entries with their persona by name (`persona_index` unused).
     entries: std.ArrayList(Entry) = .empty,
@@ -53,6 +60,12 @@ pub const Kept = struct {
     seen: ?*[explore.map_words]u64 = null,
     failures: [failures_max]Failed = undefined,
     failures_len: u8 = 0,
+    /// How far a campaign got: the iteration it stopped in, or its
+    /// iteration count once it ran to its end (nothing left). Null when no
+    /// campaign with `resume_campaign` kept one, or when the last ended in
+    /// `SometimesNeverTrue`. A build from before it reads a file that has
+    /// one as damaged, and starts empty.
+    progress: ?Progress = null,
 
     pub const Entry = struct { persona: Persona, entry: explore.Entry };
 
@@ -156,6 +169,11 @@ fn encodeTo(w: *std.Io.Writer, k: *const Kept) std.Io.Writer.Error!void {
         try w.writeInt(u64, f.seed, .little);
         try writeForced(w, f.forcedSlice());
     }
+    if (k.progress) |p| {
+        try w.writeByte(1);
+        try w.writeInt(u64, p.key, .little);
+        try w.writeInt(u32, p.next, .little);
+    }
 }
 
 fn writePersona(w: *std.Io.Writer, p: Persona) !void {
@@ -223,6 +241,10 @@ pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Kept {
             k.failures[k.failures_len] = f;
             k.failures_len += 1;
         }
+    }
+    if (r.at != body.len) {
+        if (try r.int(u8) != 1) return error.Malformed;
+        k.progress = .{ .key = try r.int(u64), .next = try r.int(u32) };
     }
     if (r.at != body.len) return error.Malformed;
     return k;
@@ -312,4 +334,31 @@ test "the oldest failure goes when the list is full" {
     try std.testing.expectEqual(@as(u64, 2), k.failedSlice()[0].seed);
     k.removeFailure(0);
     try std.testing.expectEqual(@as(u64, 3), k.failedSlice()[0].seed);
+}
+
+test "a campaign's progress is kept, and a file without one still decodes" {
+    const gpa = std.testing.allocator;
+    var k: Kept = .{};
+    defer k.deinit(gpa);
+    const without = try encode(gpa, &k);
+    defer gpa.free(without);
+    k.progress = .{ .key = 0x1234_5678_9ABC_DEF0, .next = 77 };
+    const with = try encode(gpa, &k);
+    defer gpa.free(with);
+    var a = try decode(gpa, without);
+    defer a.deinit(gpa);
+    try std.testing.expect(a.progress == null);
+    var b = try decode(gpa, with);
+    defer b.deinit(gpa);
+    try std.testing.expectEqual(k.progress.?, b.progress.?);
+    // A progress cut short does not decode.
+    const cut = try gpa.dupe(u8, with[0 .. with.len - 8 - 4]);
+    defer gpa.free(cut);
+    var fixed: std.ArrayList(u8) = .empty;
+    defer fixed.deinit(gpa);
+    try fixed.appendSlice(gpa, cut);
+    var sum: [8]u8 = undefined;
+    std.mem.writeInt(u64, &sum, std.hash.Wyhash.hash(0, cut), .little);
+    try fixed.appendSlice(gpa, &sum);
+    try std.testing.expectError(error.Malformed, decode(gpa, fixed.items));
 }

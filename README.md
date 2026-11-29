@@ -140,6 +140,7 @@ events, and prints two ways to run it again:
 | `TARDIS_CAMPAIGN_SALT=<number>` | nothing: it gives every `check` other seeds than its usual ones, for a long run on new ground |
 | `TARDIS_ITERATIONS_SCALE=<n>` | nothing: it multiplies every `check`'s iterations |
 | `TARDIS_CORPUS_DIR=<dir>` | nothing: each `check` keeps a file there, and the next campaign runs the runs that failed first and goes on exploring where the last stopped |
+| `TARDIS_RESUME=1` | nothing: with `TARDIS_CORPUS_DIR`, a campaign stopped before its end goes on in the next where it stopped ([`docs/guide.md`](docs/guide.md) §8) |
 | `TARDIS_EXPLORE=guided` | nothing: every `check` explores guided by coverage |
 | `TARDIS_PRESET=quick\|thorough\|nightly` | nothing: it sizes every `check` whose `iterations` is the default 100, written out or not (20, 1,000 or 10,000; `nightly` is also guided) |
 | `TARDIS_TRACE_DIR=<dir>` | nothing: a failing check that is reported writes a Chrome trace of the failing run and of the shrunk run there ([`docs/trace.md`](docs/trace.md)) |

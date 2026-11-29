@@ -838,6 +838,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 171: a crash of one process.** `Env.CrashAt.process`: the crash counts only that process's file operations and kills it alone at the drawn one, its exit closing what it had open (zusql R3 for one process).
 
+**Revision 172: resumable campaigns.** `Options.resume_campaign` / `TARDIS_RESUME=1`: a campaign kept in a corpus directory goes on where it stopped (a time limit, a crash, a failure), with the seeds it would have had; the nightly workflow takes a cut-off night's salt for the next (plan3.md E4).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.

@@ -213,3 +213,123 @@ test "corpus: the default file name follows the test, and two checks in one test
     try tardis.check(gpa, rareBug, .{ .iterations = 5, .report = false, .corpus_dir = dir, .personas = &.{.windows_ntfs} });
     try testing.expectEqual(@as(usize, 2), try corpusFiles(&tmp));
 }
+
+var resume_seen: [64]u64 = undefined;
+var resume_len: usize = 0;
+/// The seed whose run fails, if any.
+var resume_fails: ?u64 = null;
+
+/// Notes each run's seed; fails for `resume_fails`.
+fn resumable(env: *Env) !void {
+    if (resume_len < resume_seen.len) {
+        resume_seen[resume_len] = env.sim.seed;
+        resume_len += 1;
+    }
+    if (resume_fails) |seed| if (env.sim.seed == seed) return error.Stopped;
+}
+
+fn iterationSeed(i: u32) u64 {
+    return tardis.runSeed(tardis.default_campaign_seed, i, 0);
+}
+
+fn resumeCampaign(dir: []const u8, iterations: u32, on: bool, fails_at: ?u32) !void {
+    resume_len = 0;
+    resume_fails = if (fails_at) |i| iterationSeed(i) else null;
+    defer resume_fails = null;
+    try tardis.check(gpa, resumable, .{
+        .iterations = iterations,
+        .report = false,
+        .shrink = false,
+        .corpus_dir = dir,
+        .corpus_name = "resume",
+        .resume_campaign = on,
+        .resume_save_ns = 0,
+        .determinism_check_every = 0,
+    });
+}
+
+test "resume_campaign: a campaign stopped before its end goes on where it stopped, with the seeds it would have had" {
+    // Not under the security layer, where a campaign is never resumed.
+    if (tardis.security_by_default) return error.SkipZigTest;
+    // Not when the environment chooses the runs.
+    for ([_][]const u8{ "TARDIS_EXPLORE", "TARDIS_PRESET", "TARDIS_SEED", "TARDIS_REPLAY", "TARDIS_CAMPAIGN_SALT", "TARDIS_ITERATIONS_SCALE", "TARDIS_RESUME" }) |name| {
+        if (testing.environ.getAlloc(gpa, name)) |value| {
+            gpa.free(value);
+            return error.SkipZigTest;
+        } else |_| {}
+    }
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = tmpPath(&tmp, &buf);
+
+    // Stopped at iteration 7, by a failure.
+    try testing.expectError(error.Stopped, resumeCampaign(dir, 20, true, 7));
+    // Iterations 0 to 7 ran.
+    for (resume_seen[0..8], 0..) |seed, i| try testing.expectEqual(iterationSeed(@intCast(i)), seed);
+    // The next goes on at 7 (after the failed run, kept and run first):
+    // iterations 7 to 19, with the seeds an unbroken campaign gives them.
+    try resumeCampaign(dir, 20, true, null);
+    try testing.expectEqual(@as(usize, 1 + 13), resume_len);
+    try testing.expectEqual(iterationSeed(7), resume_seen[0]);
+    for (resume_seen[1..resume_len], 7..) |seed, i| try testing.expectEqual(iterationSeed(@intCast(i)), seed);
+    // That one ran to its end: nothing is left of it.
+    try resumeCampaign(dir, 20, true, null);
+    try testing.expectEqual(@as(usize, 0), resume_len);
+
+    // Another campaign (other iterations) is its own: it starts at 0, and
+    // goes on where it stopped.
+    try testing.expectError(error.Stopped, resumeCampaign(dir, 30, true, 5));
+    for (resume_seen[0..6], 0..) |seed, i| try testing.expectEqual(iterationSeed(@intCast(i)), seed);
+    try resumeCampaign(dir, 30, true, null);
+    try testing.expectEqual(@as(usize, 1 + 25), resume_len);
+    try testing.expectEqual(iterationSeed(5), resume_seen[1]);
+
+    // Off: nothing is kept to resume...
+    try testing.expectError(error.Stopped, resumeCampaign(dir, 40, false, 4));
+    try resumeCampaign(dir, 40, true, null);
+    try testing.expectEqual(@as(usize, 1 + 40), resume_len);
+    try testing.expectEqual(iterationSeed(0), resume_seen[1]);
+    // ... and nothing kept is resumed.
+    try testing.expectError(error.Stopped, resumeCampaign(dir, 50, true, 9));
+    try resumeCampaign(dir, 50, false, null);
+    try testing.expectEqual(@as(usize, 1 + 50), resume_len);
+}
+
+var sometimes_fails: ?u64 = null;
+
+/// True only in the run of iteration 0; fails at `sometimes_fails`.
+fn sometimesEarly(env: *Env) !void {
+    env.sometimes("only the first iteration", env.sim.seed == iterationSeed(0));
+    if (sometimes_fails) |seed| if (env.sim.seed == seed) return error.Stopped;
+}
+
+test "resume_campaign: a resumed campaign does not fail a sometimes that only its earlier part saw" {
+    for ([_][]const u8{ "TARDIS_EXPLORE", "TARDIS_PRESET", "TARDIS_SEED", "TARDIS_REPLAY", "TARDIS_CAMPAIGN_SALT", "TARDIS_ITERATIONS_SCALE", "TARDIS_RESUME" }) |name| {
+        if (testing.environ.getAlloc(gpa, name)) |value| {
+            gpa.free(value);
+            return error.SkipZigTest;
+        } else |_| {}
+    }
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = tmpPath(&tmp, &buf);
+    const options: tardis.Options = .{ .iterations = 10, .report = false, .shrink = false, .corpus_dir = dir, .corpus_name = "sometimes", .resume_campaign = true, .determinism_check_every = 0 };
+    sometimes_fails = iterationSeed(4);
+    try testing.expectError(error.Stopped, tardis.check(gpa, sometimesEarly, options));
+    sometimes_fails = null;
+    try tardis.check(gpa, sometimesEarly, options);
+    // Nothing left: no iteration, and no failure for it.
+    try tardis.check(gpa, sometimesEarly, options);
+    // Found by review: a sometimes never true is not hidden by the next
+    // campaign taking the first for one that ran to its end.
+    var never = options;
+    never.corpus_name = "never";
+    try testing.expectError(error.SometimesNeverTrue, tardis.check(gpa, sometimesNever, never));
+    try testing.expectError(error.SometimesNeverTrue, tardis.check(gpa, sometimesNever, never));
+}
+
+fn sometimesNever(env: *Env) !void {
+    env.sometimes("never", false);
+}

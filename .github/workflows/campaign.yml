@@ -22,6 +22,17 @@
 # (`TARDIS_EXPLORE=guided`). The directory also holds the history of the
 # runs (salt, scale, outcome) and the failures seen with their tokens.
 #
+# A campaign cut off by its time limit (`minutes`) goes on the next night
+# where it stopped: the next run takes the same salt, and with
+# `TARDIS_RESUME=1` every check that had not reached its end runs the rest
+# of its iterations (plan3.md E4). A campaign that ran to its end, failures
+# or not, leaves the next night a new salt. A night cut off is not a
+# failure: the job fails, and issues are opened, only for failures the
+# checks reported, or for a command that failed before its time was up.
+# The job itself is stopped by GitHub after six hours, and then nothing is
+# saved: keep `minutes` well under that (300 leaves an hour for the build
+# and the saving).
+#
 # Only tests that state a property for any seed belong here. A test that
 # expects a planted bug to be found within its usual iterations, or
 # compares against recorded numbers, is tied to its seeds.
@@ -59,6 +70,10 @@ on:
         description: How checks choose their runs (guided or random)
         type: string
         default: guided
+      minutes:
+        description: The campaign's time limit; one cut off goes on the next run
+        type: string
+        default: "300"
   workflow_call:
     inputs:
       command:
@@ -81,6 +96,10 @@ on:
         description: Open or update an issue for each failure
         type: boolean
         default: false
+      minutes:
+        description: The campaign's time limit; one cut off goes on the next run
+        type: string
+        default: "300"
 
 permissions:
   contents: read
@@ -96,9 +115,9 @@ jobs:
       run:
         shell: bash
     env:
-      # A new salt each run: the run's number, so a failure's run page
-      # names the seeds it used.
-      TARDIS_CAMPAIGN_SALT: ${{ github.run_id }}
+      # The salt (`TARDIS_CAMPAIGN_SALT`) is chosen by the step "Choose
+      # the salt". A check stopped before its end goes on where it stopped.
+      TARDIS_RESUME: "1"
       TARDIS_ITERATIONS_SCALE: ${{ inputs.scale || '20' }}
       # Guided exploration, whatever a check asks for, so the corpus
       # kept between nights is used.
@@ -125,19 +144,44 @@ jobs:
           path: campaign-corpus
           key: tardis-campaign-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: tardis-campaign-corpus-${{ runner.os }}-
+      # A new salt each run (the run's number, so a failure's run page
+      # names the seeds it used), unless the last run was cut off before
+      # its end: then its salt, so its checks go on where they stopped.
+      - name: Choose the salt
+        run: |
+          mkdir -p "$TARDIS_CORPUS_DIR"
+          marker="$TARDIS_CORPUS_DIR/unfinished-salt"
+          if [ -s "$marker" ]; then
+            salt=$(tr -dc '0-9' < "$marker")
+            echo "the last campaign was cut off: going on with its salt $salt"
+          else
+            salt=${{ github.run_id }}
+          fi
+          echo "TARDIS_CAMPAIGN_SALT=$salt" >> "$GITHUB_ENV"
+          if [ "${{ inputs.minutes || '300' }}" -gt 330 ]; then
+            echo "::warning::minutes=${{ inputs.minutes }} leaves too little of the job's six hours: a campaign cut off by the job, not the step, saves nothing"
+          fi
+      # Its outcome is judged below ("The campaign's outcome"): a campaign
+      # cut off by its time limit is not a failure.
       - name: Campaign
         id: campaign
         working-directory: project
+        continue-on-error: true
+        timeout-minutes: ${{ fromJSON(inputs.minutes || '300') }}
         run: |
           set -o pipefail
-          mkdir -p "$TARDIS_CORPUS_DIR"
           if [ -f "$TARDIS_CORPUS_DIR/history.tsv" ]; then
             echo "corpus: $(wc -l < "$TARDIS_CORPUS_DIR/history.tsv") earlier runs on this system"
           fi
           echo "salt $TARDIS_CAMPAIGN_SALT, scale $TARDIS_ITERATIONS_SCALE: $CAMPAIGN_COMMAND"
-          $CAMPAIGN_COMMAND 2>&1 | tee campaign.log
+          # Left behind only if the time limit stops the command.
+          echo "$TARDIS_CAMPAIGN_SALT" > "$TARDIS_CORPUS_DIR/unfinished-salt"
+          status=0
+          $CAMPAIGN_COMMAND 2>&1 | tee campaign.log || status=$?
+          rm -f "$TARDIS_CORPUS_DIR/unfinished-salt"
+          exit $status
       - name: The replay lines of a failure
-        if: failure()
+        if: steps.campaign.outcome == 'failure'
         working-directory: project
         run: |
           grep -E "tardis: (FAILED|replay)" campaign.log || true
@@ -145,6 +189,7 @@ jobs:
       # does (src/cmd/tardis/main.zig), and records the run in the corpus.
       # In JavaScript, so it runs on all three systems with no setup.
       - name: The failure reports
+        id: reports
         if: ${{ !cancelled() }}
         uses: actions/github-script@v7
         env:
@@ -199,9 +244,13 @@ jobs:
                 open = false;
               }
             }
+            // Cut off by its time limit: the marker the step removes when
+            // its command ends is still there. Not a failure of its own.
+            const cutOff = fs.existsSync(path.join(corpus, 'unfinished-salt'));
+            const outcome = cutOff ? 'cut off' : env.CAMPAIGN_OUTCOME;
             // A failure with no TARDIS report (a build error, a crash):
             // one entry with the end of the log.
-            if (found.length === 0 && env.CAMPAIGN_OUTCOME === 'failure') {
+            if (found.length === 0 && outcome === 'failure') {
               found.push({ test: '(no tardis report)', error: 'the campaign command failed', iteration: '', persona: '', seed: '', replay: '', shrunk: false, report: lines.slice(-80) });
             }
             const known = new Set();
@@ -217,18 +266,19 @@ jobs:
               fs.writeFileSync(path.join(out, file), header.concat(f.report).join('\n') + '\n');
               return { key, test, error, os: env.MATRIX_OS, persona: f.persona, seed: f.seed, iteration: f.iteration, replay: f.replay, shrunk: f.shrunk, known: known.has(key), file };
             });
-            fs.writeFileSync(path.join(out, 'failures.json'), JSON.stringify({ salt: env.TARDIS_CAMPAIGN_SALT, scale: env.TARDIS_ITERATIONS_SCALE, os: env.MATRIX_OS, outcome: env.CAMPAIGN_OUTCOME, failures }, null, 2) + '\n');
+            fs.writeFileSync(path.join(out, 'failures.json'), JSON.stringify({ salt: env.TARDIS_CAMPAIGN_SALT, scale: env.TARDIS_ITERATIONS_SCALE, os: env.MATRIX_OS, outcome, failures }, null, 2) + '\n');
             fs.writeFileSync(path.join(out, 'replay-tokens.txt'), failures.filter((f) => f.replay).map((f) => `${f.test}\t${f.error}\tTARDIS_REPLAY=${f.replay}`).join('\n') + '\n');
             // The corpus: this run, and each failure the first time seen.
             const date = new Date().toISOString();
-            fs.appendFileSync(path.join(corpus, 'history.tsv'), `${env.TARDIS_CAMPAIGN_SALT}\t${env.TARDIS_ITERATIONS_SCALE}\t${env.CAMPAIGN_OUTCOME}\t${failures.length}\t${date}\n`);
+            fs.appendFileSync(path.join(corpus, 'history.tsv'), `${env.TARDIS_CAMPAIGN_SALT}\t${env.TARDIS_ITERATIONS_SCALE}\t${outcome}\t${failures.length}\t${date}\n`);
             for (const f of failures) {
               if (known.has(f.key)) continue;
               known.add(f.key);
               fs.appendFileSync(knownFile, `${f.key}\t${f.test}\t${f.error}\t${f.replay}\t${env.TARDIS_CAMPAIGN_SALT}\n`);
             }
+            core.setOutput('failed', failures.length > 0 ? 'true' : 'false');
             await core.summary
-              .addHeading(`Campaign on ${env.MATRIX_OS}: ${failures.length} failure(s)`, 3)
+              .addHeading(`Campaign on ${env.MATRIX_OS}: ${failures.length} failure(s)${cutOff ? ', cut off by its time limit (the next run goes on)' : ''}`, 3)
               .addTable([[{ data: 'test', header: true }, { data: 'error', header: true }, { data: 'persona', header: true }, { data: 'seen before', header: true }, { data: 'replay token', header: true }]]
                 .concat(failures.map((f) => [f.test, f.error, f.persona, f.known ? 'yes' : 'no', f.replay])))
               .write();
@@ -244,6 +294,13 @@ jobs:
         with:
           path: campaign-corpus
           key: tardis-campaign-corpus-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # A failure the checks reported, or a command that failed before its
+      # time was up, fails the job (and opens issues); a cut-off does not.
+      - name: The campaign's outcome
+        if: ${{ !cancelled() && steps.campaign.outcome == 'failure' && steps.reports.outputs.failed != 'false' }}
+        run: |
+          echo "the campaign failed: see the failure reports"
+          exit 1
 
   # One issue per failure key (the test's name and its error), across the
   # three systems: a new key opens an issue, a key with an open issue gets

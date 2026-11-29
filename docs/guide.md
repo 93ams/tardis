@@ -784,9 +784,25 @@ In a test the file is read and written through `std.testing.io`. Outside
 a test nothing is kept unless `Options.corpus_io` is set. A seed or a
 replay token replays without the directory.
 
-For a nightly job, combine the three: `TARDIS_PRESET=nightly`, a new
-`TARDIS_CAMPAIGN_SALT`, and a `TARDIS_CORPUS_DIR` that the job keeps
-between runs. `.github/workflows/campaign.yml` is such a job.
+With `Options.resume_campaign` (`TARDIS_RESUME=1` in tests) the file
+also keeps how far the campaign got. A campaign stopped before its end,
+by a job's time limit, a crash or a failure, goes on in the next where it
+stopped: the next campaign that is the same one (the same seeds and
+salt, iterations, personas and exploration) runs the kept failures
+first, then the rest of its iterations, with the seeds an unbroken
+campaign gives them. One that ran to its end leaves nothing: the same
+campaign again runs no iteration, and says so. Progress is saved every
+10 seconds (`Options.resume_save_ns`) and when the campaign stops, on one
+worker only. It is off by default because a resumed campaign does not
+run again the iterations that passed before, perhaps against other code;
+and a resumed campaign does not check `sometimes`, which its earlier part
+may have seen true.
+
+For a nightly job, combine them: `TARDIS_PRESET=nightly`, a new
+`TARDIS_CAMPAIGN_SALT`, a `TARDIS_CORPUS_DIR` that the job keeps between
+runs, and `TARDIS_RESUME=1`. `.github/workflows/campaign.yml` is such a
+job: a night cut off by its time limit leaves its salt for the next,
+which goes on where it stopped.
 
 ## 9. Reading a failure and replaying it
 
