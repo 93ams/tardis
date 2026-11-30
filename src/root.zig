@@ -137,6 +137,33 @@ pub const rules = @import("sim/rules.zig");
 pub const CallKind = rules.Kind;
 pub const CallMatch = rules.Match;
 pub const CallCount = rules.Count;
+
+/// What `Calls.expect` expects of the operations it matches that succeed
+/// (revision 182). Experimental (docs/stability.md).
+pub const CallExpect = struct {
+    /// At least this many by the end of the run (per boot: in its last
+    /// boot). Checked only when the body passed.
+    at_least: u32 = 0,
+    /// At most this many; checked as each succeeds. Null: no limit.
+    at_most: ?u32 = null,
+    /// Each must come after an operation `after` matches that succeeded.
+    after: ?CallAfter = null,
+    /// Counts and order start again at a crash that reboots a node: for an
+    /// expectation on no node, any (`crashAndReboot` in either mode, which
+    /// reboots them all, or one node's crash); for one on a node
+    /// (`CallMatch.node`), that node's. Its `after` starts again with it.
+    /// A process's own crash (`crashAt` naming a process) is not a reboot.
+    per_boot: bool = false,
+};
+
+/// The operations that must come first (`CallExpect.after`).
+pub const CallAfter = struct {
+    kind: CallKind,
+    match: CallMatch = .{},
+    /// One since the previous operation the expectation matched, rather
+    /// than one at all before it.
+    each: bool = false,
+};
 pub const FaultOptions = fault.FaultOptions;
 pub const Limits = Sim.Limits;
 pub const Schedule = Sim.Schedule;
@@ -202,6 +229,42 @@ pub const Calls = struct {
         checkRuleMatch(kind, m);
         c.sim.addRule(kind, m, .short, count);
     }
+
+    /// Expects the operations of `kind` that `m` matches and that succeed
+    /// (return without an error) to be as many as `e` says, each after
+    /// what it says (revision 182). They are matched as rules are, by
+    /// the code under test's tasks only, from now to the end of the run.
+    /// One that breaks the order, or goes past `at_most`, fails the run
+    /// with `error.ExpectationFailed` whatever the body returns after it;
+    /// `at_least` is checked when the body has passed. An expectation with
+    /// `after` takes two of the run's 32 rules and expectations.
+    ///
+    /// As for rules, a path on `.read`, `.write`, `.sync` or `.set_length`
+    /// reaches only files opened after the expectation (and its `after`)
+    /// was registered: register it first. A read at the end of a file
+    /// counts. In system-call mode the sync after an `O_SYNC` or `O_DSYNC`
+    /// write is the emulator's, inside the write, and is not a `.sync`.
+    ///
+    /// ```zig
+    /// calls.expect(.rename, .{ .path = "data/current" }, .{ .at_least = 1, .after = .{ .kind = .sync, .match = .{ .path = "data/current.tmp" }, .each = true } });
+    /// ```
+    pub fn expect(c: Calls, comptime kind: CallKind, m: CallMatch, e: CallExpect) void {
+        checkRuleMatch(kind, m);
+        if (e.after) |a| checkRuleMatch(a.kind, a.match);
+        if (e.at_least == 0 and e.at_most == null and e.after == null) @panic("tardis: an expectation with no .at_least, .at_most or .after expects nothing");
+        if (e.at_most) |most| if (most < e.at_least) @panic("tardis: an expectation's .at_most is below its .at_least");
+        c.sim.addExpect(kind, m, .{
+            .at_least = e.at_least,
+            .at_most = e.at_most orelse std.math.maxInt(u32),
+            .each = if (e.after) |a| a.each else false,
+            .per_boot = e.per_boot,
+        }, if (e.after) |a| .{ a.kind, a.match } else null);
+    }
+
+    /// Expects no operation of `kind` that `m` matches to succeed.
+    pub fn expectNone(c: Calls, comptime kind: CallKind, m: CallMatch) void {
+        c.expect(kind, m, .{ .at_most = 0 });
+    }
 };
 
 fn ruleErrorSets(comptime kind: CallKind) []const type {
@@ -231,11 +294,11 @@ fn ruleErrorSets(comptime kind: CallKind) []const type {
 }
 
 /// A field the kind never has would make a rule that never matches: refused.
-fn checkRuleMatch(comptime kind: CallKind, m: CallMatch) void {
-    const file = comptime @backingInt(kind) < @backingInt(CallKind.connect);
-    if (m.path != null and !file) @panic("tardis: a rule's .path is for file kinds (" ++ @tagName(kind) ++ ")");
-    if (m.host != null and kind != .lookup) @panic("tardis: a rule's .host is for .lookup (" ++ @tagName(kind) ++ ")");
-    if ((m.peer_node != null or m.port != null) and (file or kind == .lookup)) @panic("tardis: a rule's .peer_node and .port are for network kinds (" ++ @tagName(kind) ++ ")");
+fn checkRuleMatch(kind: CallKind, m: CallMatch) void {
+    const file = @backingInt(kind) < @backingInt(CallKind.connect);
+    if (m.path != null and !file) std.debug.panic("tardis: a rule's .path is for file kinds (.{s})", .{@tagName(kind)});
+    if (m.host != null and kind != .lookup) std.debug.panic("tardis: a rule's .host is for .lookup (.{s})", .{@tagName(kind)});
+    if ((m.peer_node != null or m.port != null) and (file or kind == .lookup)) std.debug.panic("tardis: a rule's .peer_node and .port are for network kinds (.{s})", .{@tagName(kind)});
     if (m.peer_node != null and kind == .accept) @panic("tardis: an accept knows no peer before it completes: match it by .port");
 }
 
@@ -811,6 +874,9 @@ pub const Error = error{
     /// A block freed through `env.allocator` was changed after its free
     /// (`Options.poison_freed`).
     WriteAfterFree,
+    /// An expectation registered with `env.calls().expect` was broken
+    /// (revision 182).
+    ExpectationFailed,
 };
 
 /// A simulated process: what a program registered with
@@ -1763,7 +1829,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     const vdso_lifted = vdso_trapped and vdso.end();
     if (virtual_counter) _ = tsc.end();
     s.endRunChecks();
-    var result = r.outcome;
+    var result = withExpectations(s, r.outcome);
     if (vdso_lifted) {
         if (s.config.report) std.debug.print("tardis: the vDSO could not stay trapped (a thread was inside it when the run began, the code read its image, or it called a vDSO function tardis does not answer): the run's later clock reads may have been the host's\n", .{});
         result = error.StraySyscall;
@@ -1798,10 +1864,23 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     const hash = s.trace.hash;
     // Fold the outcome in so a different error is a different trace.
     const outcome_word: u64 = if (result) |_| 0 else |err| @intFromError(err);
-    const finding: u64 = if (result) |_| 0 else |err| if (err == error.SecurityViolation) s.secFindingKey() else 0;
+    const finding: u64 = if (result) |_| 0 else |err| if (err == error.SecurityViolation) s.secFindingKey() else if (err == error.ExpectationFailed) s.expectFindingKey() else 0;
     if (!s.rerun) s.countConcurrency();
     s.endRun();
     return .{ .result = result, .trace_hash = decide.mix(hash, outcome_word), .finding = finding };
+}
+
+/// A run's outcome with its expectations (revision 182): one broken
+/// while it ran fails it, whatever the body then returned, since it came
+/// first; one counted too few times fails a run that passed.
+fn withExpectations(s: *Sim, result: anyerror!void) anyerror!void {
+    // A failed daemon task or a security finding is the run's error, not
+    // the count it left short.
+    if (result) |_| {
+        if (s.daemon_error == null) s.expectEnd();
+    } else |_| {}
+    if (s.expect_broken != null) return error.ExpectationFailed;
+    return result;
 }
 
 fn reportFailure(s: *Sim, err: anyerror, iteration: u32, iterations: u32, seed: u64, persona: Persona, forced: []const decide.Forced) void {
@@ -3539,6 +3618,7 @@ fn ForkServer(comptime body: fn (*Env) anyerror!void) type {
                     s.iteration = it;
                     var result: anyerror!void = if (startAutoChaos(c.env)) body(c.env) else |err| err;
                     s.endRunChecks();
+                    result = withExpectations(s, result);
                     if (result) |_| {
                         if (s.daemon_error) |e| result = e;
                     } else |_| {}
@@ -4171,6 +4251,8 @@ pub const Simulation = struct {
             // A write after free fails the iteration as `fail` would,
             // whether it was found during it or at its end.
             if (failed_now == null and self.s.daemon_error != null and self.s.daemon_error.? == error.WriteAfterFree) failed_now = error.WriteAfterFree;
+            // So does a broken expectation (revision 182).
+            failed_now = if (withExpectations(self.s, if (failed_now) |e| e else {})) |_| null else |e| e;
             self.s.endRun();
             self.s.overlay = null;
             self.s.recorder = null;
@@ -4308,6 +4390,9 @@ pub const Simulation = struct {
             // in `step`.
             const freed_written = self.s.daemon_error != null and self.s.daemon_error.? == error.WriteAfterFree;
             if (freed_written and self.target == null) self.target = error.WriteAfterFree;
+            if (self.target == null) withExpectations(self.s, {}) catch |e| {
+                self.target = e;
+            };
             self.s.endRun();
             self.s.overlay = null;
             self.s.recorder = null;

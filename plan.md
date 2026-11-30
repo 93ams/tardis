@@ -856,6 +856,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 180: termancy's lock.** `sys.files.Lock` under TARDIS: one holder at a time, and a lock a power loss left half made is taken again; found that a torn PID named another process (fixed in termancy, pin to move).
 
+**Revision 182: expectations.** `env.calls().expect(kind, match, .{ .at_least, .at_most, .after, .per_boot })` and `expectNone`: operations that succeed are counted; order and `at_most` fail the run with `error.ExpectationFailed` as they happen, `at_least` at the end of a passing run (plan4.md R2).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.

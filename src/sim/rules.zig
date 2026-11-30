@@ -45,6 +45,11 @@
 //! task meanwhile. Unix-domain sockets and pipes are not network
 //! operations here.
 //!
+//! Expectations (revision 182) share the table: an entry that never acts,
+//! and counts the operations it matches that succeed (`Expect`). They are
+//! matched as rules are, at the same points and with the same paths, and
+//! counted when the operation returns without an error.
+//!
 //! Tasks of the harness (chaos's nemesis) are never matched. A rule draws
 //! only for its chance, on a stream of its own (`decide.Stream.rule`),
 //! keyed by the rule, the task and how many times that rule drew in that
@@ -143,9 +148,30 @@ pub const Action = union(enum) {
     /// A read or write moves half the bytes asked for, at least one
     /// (revision 178).
     short,
+    /// Never acts: counts (revision 182).
+    expect: Expect,
 };
 
-pub const rules_max = 16;
+/// An expectation on the operations an entry matches (revision 182): of
+/// those that succeed, how many there may be, and what must come before
+/// each.
+pub const Expect = struct {
+    at_least: u32 = 0,
+    at_most: u32 = std.math.maxInt(u32),
+    /// The entry whose operations must have succeeded before each of
+    /// these (`none`: no order).
+    after: u8 = none,
+    /// One of them since the previous one of these, not one at all.
+    each: bool = false,
+    /// Counts start again at a crash; the order too.
+    per_boot: bool = false,
+    /// Only counts, for another entry's `after`.
+    witness: bool = false,
+
+    pub const none: u8 = 0xff;
+};
+
+pub const rules_max = 32;
 pub const path_max = 255;
 
 pub const Rule = struct {
@@ -158,9 +184,13 @@ pub const Rule = struct {
     has_path: bool,
     action: Action,
     count: Count,
-    /// Operations it matched, and times it acted.
+    /// Operations it matched, and times it acted (an expectation:
+    /// operations it counted).
     matched: u32 = 0,
     acted: u32 = 0,
+    /// An expectation with an order: its `after` entry's count when it
+    /// last counted.
+    seen: u32 = 0,
     /// Forgotten at a crash (`until_reboot`). Kept in its place: an open
     /// handle's bits name rules by their index.
     dead: bool = false,
@@ -184,9 +214,11 @@ pub const Table = struct {
     len: u8 = 0,
     /// Bit k: some rule names kind k.
     kinds: u32 = 0,
+    /// Entries that are expectations (revision 182).
+    expects: u8 = 0,
 
     pub fn add(t: *Table, kind: Kind, m: Match, action: Action, count: Count) u8 {
-        if (t.len == rules_max) @panic("tardis: more than 16 rules in one run (env.calls(); rules forgotten at a crash count)");
+        if (t.len == rules_max) @panic("tardis: more than 32 rules and expectations in one run (env.calls(); an expectation with .after takes two; rules forgotten at a crash count)");
         var r: Rule = .{ .kind = kind, .node = m.node, .peer_node = m.peer_node, .port = m.port, .has_path = (m.path orelse m.host) != null, .action = action, .count = count };
         if (m.path orelse m.host) |p| {
             if (p.len > path_max) @panic("tardis: a rule's path pattern is longer than 255 bytes");
@@ -207,6 +239,7 @@ pub const Table = struct {
             },
             .delay_ns => |ns| h.update(std.mem.asBytes(&ns)),
             .short => {},
+            .expect => |e| h.update(std.mem.asBytes(&[_]u64{ e.at_least, e.at_most, e.after, @intFromBool(e.each), @intFromBool(e.per_boot), @intFromBool(e.witness) })),
         }
         h.update(r.path());
         const alike = h.final();
@@ -222,21 +255,34 @@ pub const Table = struct {
         t.rules[index] = r;
         t.len += 1;
         t.kinds |= @as(u32, 1) << @intCast(@backingInt(kind));
+        if (action == .expect) t.expects += 1;
         return index;
     }
 
     pub fn clear(t: *Table) void {
         t.len = 0;
         t.kinds = 0;
+        t.expects = 0;
     }
 
     /// Forgets the rules marked `until_reboot`. Every rule keeps its index,
-    /// which handles still open on another node name it by.
-    pub fn reboot(t: *Table) void {
+    /// which handles still open on another node name it by. Per-boot
+    /// expectations start again: those on `node` (null: every node
+    /// crashed), and those on no node; each with its `after`, whatever
+    /// node that names.
+    pub fn reboot(t: *Table, node: ?u8) void {
         t.kinds = 0;
         for (t.rules[0..t.len]) |*r| {
             if (r.count.until_reboot) r.dead = true;
             if (!r.dead) t.kinds |= @as(u32, 1) << @intCast(@backingInt(r.kind));
+            if (r.action != .expect) continue;
+            const e = r.action.expect;
+            if (!e.per_boot or e.witness) continue;
+            const crashed = if (node) |n| (r.node == null or r.node.? == n) else true;
+            if (!crashed) continue;
+            r.acted = 0;
+            r.seen = 0;
+            if (e.after != Expect.none) t.rules[e.after].acted = 0;
         }
     }
 
@@ -254,11 +300,11 @@ pub const Table = struct {
 
     /// The rules of a handle kind whose path matches `p`, as bits, for the
     /// handle opened by that path.
-    pub fn handleBits(t: *const Table, p: []const u8, fold: bool) u16 {
-        var bits: u16 = 0;
+    pub fn handleBits(t: *const Table, p: []const u8, fold: bool) u32 {
+        var bits: u32 = 0;
         for (t.rules[0..t.len], 0..) |*r, i| {
             if (r.dead or !r.kind.onHandle() or !r.has_path) continue;
-            if (globMatch(r.path(), p, fold)) bits |= @as(u16, 1) << @intCast(i);
+            if (globMatch(r.path(), p, fold)) bits |= @as(u32, 1) << @intCast(i);
         }
         return bits;
     }
@@ -272,7 +318,7 @@ pub const Table = struct {
         /// A second path the operation names (a rename's destination).
         path2: ?[]const u8 = null,
         /// For handle kinds: the bits `handleBits` gave at open.
-        handle_bits: u16 = 0,
+        handle_bits: u32 = 0,
         /// For network kinds, when known (see `Match`).
         peer_node: ?u8 = null,
         port: ?u16 = null,
@@ -286,21 +332,23 @@ pub const Table = struct {
     /// Counts `op` against every rule of its kind and phase that matches,
     /// and returns the action of the first that is due (and, with a
     /// chance, drew to act).
+    fn matches(r: *const Rule, i: usize, op: Op) bool {
+        if (r.dead or r.kind != op.kind) return false;
+        if (r.node) |n| if (n != op.node) return false;
+        if (r.peer_node) |n| if (op.peer_node == null or op.peer_node.? != n) return false;
+        if (r.port) |p| if (op.port == null or op.port.? != p) return false;
+        if (!r.has_path) return true;
+        return if (op.kind.onHandle())
+            op.handle_bits & (@as(u32, 1) << @intCast(i)) != 0
+        else
+            (if (op.path) |p| globMatch(r.path(), p, op.fold) else false) or
+                (if (op.path2) |p| globMatch(r.path(), p, op.fold) else false);
+    }
+
     pub fn take(t: *Table, op: Op, comptime phase: std.meta.Tag(Action), draw: ?Draw) ?Action {
         var acted: ?Action = null;
         for (t.rules[0..t.len], 0..) |*r, i| {
-            if (r.dead or r.kind != op.kind or std.meta.activeTag(r.action) != phase) continue;
-            if (r.node) |n| if (n != op.node) continue;
-            if (r.peer_node) |n| if (op.peer_node == null or op.peer_node.? != n) continue;
-            if (r.port) |p| if (op.port == null or op.port.? != p) continue;
-            if (r.has_path) {
-                const ok = if (op.kind.onHandle())
-                    op.handle_bits & (@as(u16, 1) << @intCast(i)) != 0
-                else
-                    (if (op.path) |p| globMatch(r.path(), p, op.fold) else false) or
-                        (if (op.path2) |p| globMatch(r.path(), p, op.fold) else false);
-                if (!ok) continue;
-            }
+            if (std.meta.activeTag(r.action) != phase or !matches(r, i, op)) continue;
             r.matched +|= 1;
             if (acted == null and r.due()) {
                 if (r.count.chance_ppm) |p| {
@@ -314,6 +362,73 @@ pub const Table = struct {
             }
         }
         return acted;
+    }
+
+    /// The expectations `op` matches, as bits, to count if it succeeds.
+    pub fn expectBits(t: *const Table, op: Op) u32 {
+        var bits: u32 = 0;
+        for (t.rules[0..t.len], 0..) |*r, i| {
+            if (r.action == .expect and matches(r, i, op)) bits |= @as(u32, 1) << @intCast(i);
+        }
+        return bits;
+    }
+
+    pub const Broken = struct {
+        index: u8,
+        why: enum { order, too_many, too_few },
+        /// The count that broke it.
+        count: u32,
+    };
+
+    /// An operation that succeeded, matched by the expectations `bits`:
+    /// checks their order against what succeeded before it (an operation
+    /// that matches an expectation and its `after` does not come before
+    /// itself), then counts it. The first expectation it breaks.
+    pub fn commit(t: *Table, bits: u32) ?Broken {
+        var broken: ?Broken = null;
+        var it = bits;
+        while (it != 0) : (it &= it - 1) {
+            const i = @ctz(it);
+            const r = &t.rules[i];
+            const e = r.action.expect;
+            if (e.after == Expect.none) continue;
+            const w = &t.rules[e.after];
+            const ok = if (e.each) w.acted > r.seen else w.acted > 0;
+            r.seen = w.acted;
+            if (!ok and broken == null) broken = .{ .index = @intCast(i), .why = .order, .count = r.acted + 1 };
+        }
+        it = bits;
+        while (it != 0) : (it &= it - 1) {
+            const i = @ctz(it);
+            const r = &t.rules[i];
+            r.acted +|= 1;
+            const e = r.action.expect;
+            if (!e.witness and r.acted > e.at_most and broken == null) broken = .{ .index = @intCast(i), .why = .too_many, .count = r.acted };
+        }
+        return broken;
+    }
+
+    /// The run's end: the first expectation counted fewer times than it
+    /// asks (per boot: in the last boot).
+    pub fn endCheck(t: *const Table) ?Broken {
+        for (t.rules[0..t.len], 0..) |*r, i| {
+            if (r.action != .expect) continue;
+            const e = r.action.expect;
+            if (!e.witness and r.acted < e.at_least) return .{ .index = @intCast(i), .why = .too_few, .count = r.acted };
+        }
+        return null;
+    }
+
+    /// `kind` and what an entry matches, for a report.
+    pub fn describe(t: *const Table, i: u8, buf: []u8) []const u8 {
+        const r = &t.rules[i];
+        var w: std.Io.Writer = .fixed(buf);
+        w.print(".{s}", .{@tagName(r.kind)}) catch return buf[0..w.end];
+        if (r.has_path) w.print(" matching {s} \"{s}\"", .{ if (r.kind == .lookup) "host" else "path", r.path() }) catch return buf[0..w.end];
+        if (r.node) |n| w.print(" on node {d}", .{n}) catch return buf[0..w.end];
+        if (r.peer_node) |n| w.print(" with node {d}", .{n}) catch return buf[0..w.end];
+        if (r.port) |p| w.print(" port {d}", .{p}) catch return buf[0..w.end];
+        return buf[0..w.end];
     }
 };
 
@@ -438,12 +553,69 @@ test "every matching rule counts; the first due acts" {
     try std.testing.expect(t.take(.{ .kind = .write, .node = 0 }, .fail, null) == null);
 }
 
+test "expectations count, keep order, and start again per boot (revision 182)" {
+    var t: Table = .{};
+    const sync_i = t.add(.sync, .{}, .{ .expect = .{ .witness = true } }, .{});
+    const ren = t.add(.rename, .{}, .{ .expect = .{ .at_least = 1, .at_most = 2, .after = sync_i, .each = true } }, .{});
+    const op_sync: Table.Op = .{ .kind = .sync, .node = 0 };
+    const op_ren: Table.Op = .{ .kind = .rename, .node = 0 };
+    try std.testing.expectEqual(Broken0.too_few, t.endCheck().?.why);
+    try std.testing.expectEqual(@as(u32, 1) << @intCast(ren), t.expectBits(op_ren));
+    // A rename before any sync breaks the order.
+    try std.testing.expectEqual(Broken0.order, t.commit(t.expectBits(op_ren)).?.why);
+    try std.testing.expect(t.commit(t.expectBits(op_sync)) == null);
+    try std.testing.expect(t.commit(t.expectBits(op_ren)) == null);
+    // `each`: a second rename needs a sync of its own; and a third is too many.
+    try std.testing.expectEqual(Broken0.order, t.commit(t.expectBits(op_ren)).?.why);
+    try std.testing.expect(t.endCheck() == null);
+    try std.testing.expect(t.commit(t.expectBits(op_sync)) == null);
+    try std.testing.expectEqual(Broken0.too_many, t.commit(t.expectBits(op_ren)).?.why);
+    // Rules ignore expectations, and expectations ignore rules.
+    try std.testing.expect(t.take(op_sync, .fail, null) == null);
+    _ = t.add(.sync, .{}, .{ .fail = error.A }, .{});
+    try std.testing.expectEqual(@as(u32, 1) << @intCast(sync_i), t.expectBits(op_sync));
+}
+
+test "a per-boot expectation starts again at a crash (revision 182)" {
+    var t: Table = .{};
+    _ = t.add(.open, .{}, .{ .expect = .{ .at_most = 1, .per_boot = true } }, .{});
+    const op: Table.Op = .{ .kind = .open, .node = 0 };
+    try std.testing.expect(t.commit(t.expectBits(op)) == null);
+    t.reboot(null);
+    try std.testing.expect(t.commit(t.expectBits(op)) == null);
+    try std.testing.expectEqual(Broken0.too_many, t.commit(t.expectBits(op)).?.why);
+    // One on node 0 keeps its count when node 1 crashes.
+    var u: Table = .{};
+    _ = u.add(.open, .{ .node = 0 }, .{ .expect = .{ .at_most = 1, .per_boot = true } }, .{});
+    try std.testing.expect(u.commit(u.expectBits(op)) == null);
+    u.reboot(1);
+    try std.testing.expectEqual(Broken0.too_many, u.commit(u.expectBits(op)).?.why);
+    u.reboot(0);
+    try std.testing.expect(u.commit(u.expectBits(op)) == null);
+    // An expectation and its `after` on different nodes start again
+    // together, by the expectation's node.
+    var v: Table = .{};
+    const w = v.add(.sync, .{}, .{ .expect = .{ .per_boot = true, .witness = true } }, .{});
+    _ = v.add(.rename, .{ .node = 0 }, .{ .expect = .{ .per_boot = true, .after = w, .each = true } }, .{});
+    const sy: Table.Op = .{ .kind = .sync, .node = 0 };
+    const rn: Table.Op = .{ .kind = .rename, .node = 0 };
+    try std.testing.expect(v.commit(v.expectBits(sy)) == null);
+    try std.testing.expect(v.commit(v.expectBits(rn)) == null);
+    v.reboot(1); // neither starts again
+    try std.testing.expect(v.commit(v.expectBits(sy)) == null);
+    try std.testing.expect(v.commit(v.expectBits(rn)) == null);
+    v.reboot(0); // both do
+    try std.testing.expectEqual(Broken0.order, v.commit(v.expectBits(rn)).?.why);
+}
+
+const Broken0 = @FieldType(Table.Broken, "why");
+
 test "a rule forgotten at a crash keeps the others' indices" {
     var t: Table = .{};
     _ = t.add(.mkdir, .{}, .{ .fail = error.A }, .{ .until_reboot = true });
     _ = t.add(.sync, .{ .path = "x" }, .{ .fail = error.B }, .{});
     const bits = t.handleBits("/x", false);
-    t.reboot();
+    t.reboot(null);
     try std.testing.expect(!t.names(.mkdir));
     try std.testing.expectEqual(bits, t.handleBits("/x", false));
     try std.testing.expectEqual(@as(anyerror, error.B), t.take(.{ .kind = .sync, .node = 0, .handle_bits = bits }, .fail, null).?.fail);

@@ -469,3 +469,241 @@ test "rules: in system-call mode, a program's own connect meets the rules" {
     if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(testing.allocator, rawConnect, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
 }
+
+// ---------------------------------------------------------------------------
+// Expectations (revision 182)
+
+const quiet: tardis.Options = .{ .iterations = 3, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .report = false };
+
+/// Writes `data/current` by a temporary file, synced (or not), renamed.
+fn saveCurrent(env: *tardis.Env, contents: []const u8, sync: bool) !void {
+    const io = env.io;
+    var tmp = try env.dir.createFile(io, "data/current.tmp", .{});
+    defer tmp.close(io);
+    try tmp.writePositionalAll(io, contents, 0);
+    if (sync) try tmp.sync(io);
+    try env.dir.rename("data/current.tmp", env.dir, "data/current", io);
+}
+
+fn expectRenameAfterSync(env: *tardis.Env) void {
+    env.calls().expect(.rename, .{ .path = "data/current" }, .{
+        .at_least = 1,
+        .after = .{ .kind = .sync, .match = .{ .path = "data/current.tmp" }, .each = true },
+    });
+}
+
+test "expectations: each rename after a sync of its own passes" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            try env.dir.createDirPath(env.io, "data");
+            expectRenameAfterSync(env);
+            try saveCurrent(env, "one", true);
+            try saveCurrent(env, "two", true);
+        }
+    }.run, opts);
+}
+
+test "expectations: a rename with no sync since the previous one fails the run" {
+    try testing.expectError(error.ExpectationFailed, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            try env.dir.createDirPath(env.io, "data");
+            expectRenameAfterSync(env);
+            try saveCurrent(env, "one", true);
+            try saveCurrent(env, "two", false);
+        }
+    }.run, quiet));
+}
+
+test "expectations: a sync that failed does not count" {
+    try testing.expectError(error.ExpectationFailed, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            try env.dir.createDirPath(io, "data");
+            expectRenameAfterSync(env);
+            env.calls().fail(.sync, .{ .path = "data/current.tmp" }, error.InputOutput, .{ .times = 1 });
+            var tmp = try env.dir.createFile(io, "data/current.tmp", .{});
+            defer tmp.close(io);
+            try tmp.writePositionalAll(io, "x", 0);
+            // A program that goes on after a failed sync.
+            tmp.sync(io) catch {};
+            try env.dir.rename("data/current.tmp", env.dir, "data/current", io);
+        }
+    }.run, quiet));
+}
+
+test "expectations: at_least is checked at the end, and only when the body passed" {
+    try testing.expectError(error.ExpectationFailed, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            env.calls().expect(.sync, .{}, .{ .at_least = 1 });
+            var f = try env.dir.createFile(env.io, "f", .{});
+            f.close(env.io);
+        }
+    }.run, quiet));
+    try testing.expectError(error.Mine, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            env.calls().expect(.sync, .{}, .{ .at_least = 1 });
+            return error.Mine;
+        }
+    }.run, quiet));
+}
+
+test "expectations: expectNone fails the run as the operation succeeds, whatever the body returns after" {
+    try testing.expectError(error.ExpectationFailed, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().expectNone(.open, .{ .path = "home/**" });
+            try env.dir.createDirPath(io, "home/u");
+            (try env.dir.createFile(io, "home/u/secret", .{})).close(io);
+            // A create is not an open, and an open that fails does not count.
+            try testing.expectError(error.FileNotFound, env.dir.openFile(io, "home/u/none", .{}));
+            (try env.dir.openFile(io, "home/u/secret", .{})).close(io);
+            return error.Mine;
+        }
+    }.run, quiet));
+}
+
+test "expectations: writes count by the path their file was opened by" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            try env.dir.createDirPath(io, "data");
+            env.calls().expect(.write, .{ .path = "data/*" }, .{ .at_least = 2, .at_most = 2 });
+            var a = try env.dir.createFile(io, "data/a", .{});
+            defer a.close(io);
+            var b = try env.dir.createFile(io, "b", .{});
+            defer b.close(io);
+            try a.writePositionalAll(io, "1", 0);
+            try b.writePositionalAll(io, "1", 0);
+            try b.writePositionalAll(io, "2", 1);
+            try a.writePositionalAll(io, "2", 1);
+        }
+    }.run, opts);
+    try testing.expectError(error.ExpectationFailed, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().expect(.write, .{ .path = "a" }, .{ .at_most = 1 });
+            var a = try env.dir.createFile(io, "a", .{});
+            defer a.close(io);
+            try a.writePositionalAll(io, "1", 0);
+            try a.writePositionalAll(io, "2", 1);
+        }
+    }.run, quiet));
+}
+
+test "expectations: per boot, counts start again at a crash" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            (try env.dir.createFile(io, "wal", .{})).close(io);
+            env.calls().expect(.open, .{ .path = "wal" }, .{ .at_least = 1, .at_most = 1, .per_boot = true });
+            (try env.dir.openFile(io, "wal", .{})).close(io);
+            try env.crashAndReboot(.process_crash);
+            (try env.dir.openFile(io, "wal", .{})).close(io);
+        }
+    }.run, opts);
+}
+
+test "expectations: connects, sends and receives count when they succeed, batched or not" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var server = try (IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+            defer server.deinit(io);
+            const port = server.socket.address.ip4.port;
+            env.calls().expect(.connect, .{ .port = port }, .{ .at_least = 1, .at_most = 1 });
+            env.calls().expect(.accept, .{ .port = port }, .{ .at_least = 1, .at_most = 1 });
+            env.calls().expect(.send, .{ .port = port }, .{ .at_least = 1, .after = .{ .kind = .connect, .match = .{ .port = port } } });
+            env.calls().expect(.recv, .{ .port = port }, .{ .at_least = 1 });
+            env.calls().expectNone(.connect, .{ .port = port +% 1 });
+            env.calls().expectNone(.lookup, .{ .host = "evil.*" });
+            var f = try io.concurrent(echoOnce, .{ io, &server });
+            var out: [64]u8 = undefined;
+            try testing.expectEqualStrings("ping", try roundTrip(io, port, "ping\n", &out));
+            try f.await(io);
+            const sock = try (IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram });
+            defer sock.close(io);
+            env.calls().expect(.send, .{ .port = 9998 }, .{ .at_least = 1, .at_most = 1 });
+            const other: IpAddress = .{ .ip4 = .loopback(9998) };
+            try sock.send(io, &other, "x");
+        }
+    }.run, opts);
+}
+
+test "expectations: a connect a rule refuses does not count" {
+    try testing.expectError(error.ExpectationFailed, tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            var server = try (IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+            defer server.deinit(io);
+            const port = server.socket.address.ip4.port;
+            env.calls().fail(.connect, .{ .port = port }, error.ConnectionRefused, .{});
+            env.calls().expect(.connect, .{ .port = port }, .{ .at_least = 1 });
+            _ = (IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream }) catch {};
+        }
+    }.run, quiet));
+}
+
+fn rawExpect(env: *tardis.Env) !void {
+    const at_fdcwd: i32 = -100;
+    try env.dir.createDirPath(env.io, "data");
+    env.calls().expect(.sync, .{ .path = "data/*" }, .{ .at_least = 1, .after = .{ .kind = .write, .match = .{ .path = "data/*" } } });
+    // `O_TRUNC`'s truncation is the emulator's own operation inside the
+    // open: it is not a set-length of the program's.
+    env.calls().expectNone(.set_length, .{});
+    const fd = linux.openat(at_fdcwd, "/data/log", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(fd));
+    defer _ = linux.close(@intCast(fd));
+    try testing.expectEqual(@as(usize, 3), linux.write(@intCast(fd), "abc", 3));
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(linux.fsync(@intCast(fd))));
+}
+
+test "expectations: in system-call mode, a program's own calls count, the emulator's do not" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, rawExpect, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}
+
+test "expectations: the loop form fails an iteration that breaks one" {
+    var sim = try tardis.sim(testing.allocator, quiet);
+    defer sim.deinit();
+    while (sim.step()) |env| {
+        env.calls().expectNone(.mkdir, .{ .path = "x" });
+        try env.dir.createDirPath(env.io, "x");
+    }
+    try testing.expectError(error.ExpectationFailed, sim.finish());
+}
+
+test "expectations: a read at the end of a file counts, streaming or not" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            (try env.dir.createFile(io, "empty", .{})).close(io);
+            env.calls().expect(.read, .{ .path = "empty" }, .{ .at_least = 2, .at_most = 2 });
+            var f = try env.dir.openFile(io, "empty", .{});
+            defer f.close(io);
+            var buf: [4]u8 = undefined;
+            try testing.expectEqual(@as(usize, 0), try f.readPositional(io, &.{&buf}, 0));
+            var rbuf: [16]u8 = undefined;
+            var r = f.readerStreaming(io, &rbuf);
+            try testing.expectError(error.EndOfStream, r.interface.takeByte());
+        }
+    }.run, opts);
+}
+
+test "expectations: an order between tasks, without each" {
+    try tardis.check(testing.allocator, struct {
+        fn writer(env: *tardis.Env) !void {
+            var f = try env.dir.createFile(env.io, "ready", .{});
+            defer f.close(env.io);
+            try f.sync(env.io);
+        }
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            env.calls().expect(.open, .{ .path = "ready" }, .{ .at_least = 2, .after = .{ .kind = .sync, .match = .{ .path = "ready" } } });
+            var t = try io.concurrent(writer, .{env});
+            try t.await(io);
+            // Both opens follow the one sync.
+            (try env.dir.openFile(io, "ready", .{})).close(io);
+            (try env.dir.openFile(io, "ready", .{})).close(io);
+        }
+    }.run, opts);
+}

@@ -245,6 +245,12 @@ const Task = struct {
     /// the short rules: taken at its first step that moves more than one
     /// byte (revision 179). Cleared when the operation ends, however.
     net_short_op: ?rules_mod.Table.Op = null,
+    /// The expectations this task's operation under way matched, counted
+    /// if it succeeds (`expecting`; revision 182).
+    expect_pending: u32 = 0,
+    /// A send or receive's expectations wait in `expect_pending` for the
+    /// system call to decide (`expectHold`).
+    expect_held: bool = false,
     /// `Schedule.pct`: the highest among the runnable tasks runs.
     prio: u32 = 0,
     /// `Schedule.pct`: when (`pct_clock`) the task last ran, or became
@@ -336,6 +342,8 @@ rules: rules_mod.Table = .{},
 /// The file read or write the short rules may act on next
 /// (`rulesFailHandle`, `shortLen`; revision 178).
 rule_short: ?rules_mod.Table.Op = null,
+/// The run's first broken expectation (revision 182).
+expect_broken: ?rules_mod.Table.Broken = null,
 /// The filesystem of the running task's node (updated on every switch).
 vfs: *vfs_mod.Vfs,
 nodes: []Node,
@@ -541,6 +549,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.plan = .init(config.faults);
     s.rules = .{};
     s.rule_short = null;
+    s.expect_broken = null;
     assert(config.nodes >= 1 and config.nodes <= net_mod.nodes_limit);
     s.nodes = try gpa.alloc(Node, config.nodes);
     errdefer gpa.free(s.nodes);
@@ -763,6 +772,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
     s.rules.clear();
     s.rule_short = null;
+    s.expect_broken = null;
     s.trace.reset();
     s.now_ns = 0;
     const drift_max = s.config.faults.clock_drift_ppm_max;
@@ -952,6 +962,8 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.rules_quiet = 0;
     t.rule_draws = @splat(0);
     t.net_short_op = null;
+    t.expect_pending = 0;
+    t.expect_held = false;
     t.block = .none;
     t.cancelable_block = false;
     t.deadline_ns = null;
@@ -2257,7 +2269,7 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     for (s.nodes) |*n| n.heap.checkQuarantine();
     for (s.nodes) |*n| n.heap.reset();
     s.plan.clearTargeted();
-    s.rules.reboot();
+    s.rules.reboot(null);
     s.boot_count += 1;
     s.crash_count += 1;
 }
@@ -2325,7 +2337,7 @@ pub fn crashNode(s: *Sim, node: NodeId, mode: CrashMode) void {
 
 /// `crashNode`, sparing `spare` as well as the running task.
 fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void {
-    s.rules.reboot();
+    s.rules.reboot(node);
     sysemu.beforeCrash(s, node, mode);
     s.crashVfs(&s.nodes[node].vfs, node, mode);
     s.dropTasks(node, spare);
@@ -3174,6 +3186,7 @@ fn rulesAtPaths(s: *Sim, comptime E: type, kind: rules_mod.Kind, dir: Dir, sub: 
     if (other) |o| op.path2 = s.rulePathInto(&buf2, o[0], o[1]);
     if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
     if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    s.expectPend(op);
     return null;
 }
 
@@ -3191,6 +3204,7 @@ fn rulesFailHandle(s: *Sim, comptime E: type, kind: rules_mod.Kind, h: *const vf
     var op = s.ruleOp(kind) orelse return null;
     op.handle_bits = h.rules;
     if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    s.expectPend(op);
     // A short transfer: kept for the read or write that follows with no
     // step between, which counts it against the short rules when it asks
     // for more than one byte (`shortLen`).
@@ -3242,12 +3256,16 @@ fn datagramPeer(s: *Sim, handle: ionet.Socket.Handle, messages: []const ionet.Ou
 }
 
 /// A network operation: a rule's delay now, then a rule's failure.
-fn rulesAtNet(s: *Sim, comptime E: type, kind: rules_mod.Kind, peer_node: ?u8, port: ?u16) ?E {
+/// `pend`: its expectations are counted when its entry point returns
+/// (`expecting`); a send or a receive's are counted at its completion
+/// (`expectOperation`).
+fn rulesAtNet(s: *Sim, comptime E: type, kind: rules_mod.Kind, peer_node: ?u8, port: ?u16, pend: bool) ?E {
     var op = s.ruleOp(kind) orelse return null;
     op.peer_node = peer_node;
     op.port = port;
     if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
     if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    if (pend) s.expectPend(op);
     return null;
 }
 
@@ -3257,6 +3275,7 @@ fn rulesAtLookup(s: *Sim, comptime E: type, name: []const u8) ?E {
     op.fold = true;
     if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(.lookup, a.delay_ns);
     if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, .lookup, a.fail);
+    s.expectPend(op);
     return null;
 }
 
@@ -3289,6 +3308,180 @@ fn takeNetShort(s: *Sim) bool {
 pub fn addRule(s: *Sim, kind: rules_mod.Kind, m: rules_mod.Match, action: rules_mod.Action, count: rules_mod.Count) void {
     s.touchGlobal();
     _ = s.rules.add(kind, m, action, count);
+}
+
+/// Registers an expectation (`Env.calls`; revision 182), and the entry
+/// its order names, if any.
+pub fn addExpect(s: *Sim, kind: rules_mod.Kind, m: rules_mod.Match, e: rules_mod.Expect, after: ?struct { rules_mod.Kind, rules_mod.Match }) void {
+    s.touchGlobal();
+    var x = e;
+    if (after) |a| x.after = s.rules.add(a[0], a[1], .{ .expect = .{ .per_boot = e.per_boot, .witness = true } }, .{});
+    _ = s.rules.add(kind, m, .{ .expect = x }, .{});
+}
+
+/// The running task's operation passed its fail point: the expectations
+/// it matches wait for it to succeed.
+fn expectPend(s: *Sim, op: rules_mod.Table.Op) void {
+    if (s.rules.expects == 0) return;
+    s.tasks[s.current].expect_pending |= s.rules.expectBits(op);
+}
+
+/// An operation succeeded, matched by the expectations `bits`.
+fn expectCommit(s: *Sim, bits: u32) void {
+    // Counts are state later steps depend on, and this may be a later
+    // step than the one that matched.
+    s.touchGlobal();
+    if (s.rules.commit(bits)) |b| s.expectBroke(b);
+}
+
+/// What tells one broken expectation from another when a failure is
+/// shrunk: which, and how (0: none).
+pub fn expectFindingKey(s: *Sim) u64 {
+    const b = s.expect_broken orelse return 0;
+    return decide.mix(@as(u64, b.index) + 1, @intFromEnum(b.why)) | 1;
+}
+
+/// The body returned: expectations counted too few times.
+pub fn expectEnd(s: *Sim) void {
+    if (s.rules.expects == 0) return;
+    if (s.rules.endCheck()) |b| s.expectBroke(b);
+}
+
+fn expectBroke(s: *Sim, b: rules_mod.Table.Broken) void {
+    const r = &s.rules.rules[b.index];
+    s.record(.note, @backingInt(r.kind), b.index, @intFromEnum(b.why), "expectation failed");
+    if (s.expect_broken != null) return;
+    s.expect_broken = b;
+    if (!s.config.report) return;
+    const e = r.action.expect;
+    var buf: [400]u8 = undefined;
+    var buf2: [400]u8 = undefined;
+    const what = s.rules.describe(b.index, &buf);
+    switch (b.why) {
+        .order => std.debug.print("tardis: expectation failed: a {s} succeeded with no {s} succeeding {s}\n", .{ what, s.rules.describe(e.after, &buf2), if (e.each) "since the previous one" else "before it" }),
+        .too_many => std.debug.print("tardis: expectation failed: {s} succeeded {d} times{s}, more than the {d} expected\n", .{ what, b.count, if (e.per_boot) " in one boot" else "", e.at_most }),
+        .too_few => std.debug.print("tardis: expectation failed: {s} succeeded {d} times{s}, fewer than the {d} expected\n", .{ what, b.count, if (e.per_boot) " in the run's last boot" else "", e.at_least }),
+    }
+    if (b.why != .too_few) std.debug.print("tardis: the operation was task {d}'s, on node {d}, at {d} ns\n", .{ s.current, s.tasks[s.current].node, s.now_ns });
+}
+
+/// An operation's entry point, wrapped so that the expectations its fail
+/// point matched are counted if it returns without an error (revision
+/// 182). Nothing more than a branch without expectations.
+fn expecting(comptime f: anytype) @TypeOf(f) {
+    const F = @typeInfo(@TypeOf(f)).@"fn";
+    const P = F.param_types;
+    const R = F.return_type.?;
+    return switch (P.len) {
+        2 => struct {
+            fn g(a: P[0].?, b: P[1].?) R {
+                return expectAround(simOf(a), f, .{ a, b });
+            }
+        }.g,
+        3 => struct {
+            fn g(a: P[0].?, b: P[1].?, c: P[2].?) R {
+                return expectAround(simOf(a), f, .{ a, b, c });
+            }
+        }.g,
+        4 => struct {
+            fn g(a: P[0].?, b: P[1].?, c: P[2].?, d: P[3].?) R {
+                return expectAround(simOf(a), f, .{ a, b, c, d });
+            }
+        }.g,
+        5 => struct {
+            fn g(a: P[0].?, b: P[1].?, c: P[2].?, d: P[3].?, e: P[4].?) R {
+                return expectAround(simOf(a), f, .{ a, b, c, d, e });
+            }
+        }.g,
+        6 => struct {
+            fn g(a: P[0].?, b: P[1].?, c: P[2].?, d: P[3].?, e: P[4].?, h: P[5].?) R {
+                return expectAround(simOf(a), f, .{ a, b, c, d, e, h });
+            }
+        }.g,
+        else => @compileError("expecting: arity"),
+    };
+}
+
+inline fn simOf(a: anytype) *Sim {
+    return if (@TypeOf(a) == *Sim) a else fromUserdata(a);
+}
+
+inline fn expectAround(s: *Sim, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+    // Saved and restored: what an operation matched is its own, whatever
+    // runs inside it. Not skipped without expectations: one registered
+    // while the operation waits before its fail point (a rule's delay,
+    // latency) counts it.
+    const saved = s.tasks[s.current].expect_pending;
+    s.tasks[s.current].expect_pending = 0;
+    const r = @call(.auto, f, args);
+    const t = &s.tasks[s.current];
+    const bits = t.expect_pending;
+    t.expect_pending = saved;
+    if (bits != 0) {
+        if (r) |_| s.expectCommit(bits) else |err| {
+            // The end of a file is a read that succeeded with nothing, as
+            // a positional read's 0 and a system call's are.
+            if (comptime fault.hasError(@TypeOf(err), "EndOfStream")) {
+                if (err == error.EndOfStream) s.expectCommit(bits);
+            }
+        }
+    }
+    return r;
+}
+
+/// System-call mode (`sysnet.zig`): the send or receive that follows waits
+/// for the call to say whether the program got it (a connected datagram
+/// socket drops what came from elsewhere). Returns what to give
+/// `expectRelease`.
+pub fn expectHold(s: *Sim) u32 {
+    const t = &s.tasks[s.current];
+    const saved = t.expect_pending;
+    t.expect_pending = 0;
+    t.expect_held = true;
+    return saved;
+}
+
+/// ... and the call's word: `keep`, the operation counts.
+pub fn expectRelease(s: *Sim, saved: u32, keep: bool) void {
+    const t = &s.tasks[s.current];
+    const bits = t.expect_pending;
+    t.expect_pending = saved;
+    t.expect_held = false;
+    if (keep and bits != 0) s.expectCommit(bits);
+}
+
+/// A send or a receive completed: counted against the expectations it
+/// matches if it succeeded.
+fn expectOperation(s: *Sim, operation: Io.Operation, result: Io.Operation.Result) void {
+    if (s.rules.expects == 0) return;
+    const kind: rules_mod.Kind, const peer: Peer = switch (operation) {
+        .net_read => |op| blk: {
+            _ = result.net_read catch return;
+            break :blk .{ .recv, s.streamPeer(op.socket_handle) };
+        },
+        .net_write => |op| blk: {
+            _ = result.net_write catch return;
+            break :blk .{ .send, s.streamPeer(op.socket_handle) };
+        },
+        .net_receive => |op| blk: {
+            if (result.net_receive[0] != null or result.net_receive[1] == 0) return;
+            const port: ?u16 = if (s.dgramSlot(op.socket_handle)) |slot| s.net.sockets[slot].local_port else null;
+            break :blk .{ .recv, .{ .node = null, .port = port } };
+        },
+        .net_send => |op| blk: {
+            // Some messages went out before an error: it sent.
+            if (result.net_send[0] != null and result.net_send[1] == 0) return;
+            break :blk .{ .send, s.datagramPeer(op.socket_handle, op.messages) };
+        },
+        else => return,
+    };
+    var o = s.ruleOp(kind) orelse return;
+    o.peer_node = peer.node;
+    o.port = peer.port;
+    const bits = s.rules.expectBits(o);
+    if (bits == 0) return;
+    const t = &s.tasks[s.current];
+    if (t.expect_held) t.expect_pending |= bits else s.expectCommit(bits);
 }
 
 /// Common prologue for operations that may be canceled.
@@ -3927,7 +4120,8 @@ fn randomSecure(userdata: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
 
 // --- directories -----------------------------------------------------------
 
-fn dirCreateDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions) Dir.CreateDirError!void {
+const dirCreateDir = expecting(dirCreateDirRaw);
+fn dirCreateDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions) Dir.CreateDirError!void {
     _ = permissions;
     const s = fromUserdata(userdata);
     const E = Dir.CreateDirError;
@@ -3940,7 +4134,8 @@ fn dirCreateDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissio
     s.record(.mkdir, 0, 0, 0, sub_path);
 }
 
-fn dirCreateDirPath(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions) Dir.CreateDirPathError!Dir.CreatePathStatus {
+const dirCreateDirPath = expecting(dirCreateDirPathRaw);
+fn dirCreateDirPathRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions) Dir.CreateDirPathError!Dir.CreatePathStatus {
     _ = permissions;
     const s = fromUserdata(userdata);
     const E = Dir.CreateDirPathError;
@@ -3957,7 +4152,8 @@ fn dirCreateDirPath(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permi
     };
 }
 
-fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions, options: Dir.OpenOptions) Dir.CreateDirPathOpenError!Dir {
+const dirCreateDirPathOpen = expecting(dirCreateDirPathOpenRaw);
+fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions, options: Dir.OpenOptions) Dir.CreateDirPathOpenError!Dir {
     _ = permissions;
     _ = options;
     const s = fromUserdata(userdata);
@@ -3974,7 +4170,8 @@ fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, p
     return .{ .handle = toHandle(h) };
 }
 
-fn dirOpenDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
+const dirOpenDir = expecting(dirOpenDirRaw);
+fn dirOpenDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
     _ = options;
     const s = fromUserdata(userdata);
     const E = Dir.OpenError;
@@ -3998,7 +4195,8 @@ fn dirStat(userdata: ?*anyopaque, dir: Dir) Dir.StatError!Dir.Stat {
     return s.makeStat(ino);
 }
 
-fn dirStatFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.StatFileOptions) Dir.StatFileError!File.Stat {
+const dirStatFile = expecting(dirStatFileRaw);
+fn dirStatFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.StatFileOptions) Dir.StatFileError!File.Stat {
     const s = fromUserdata(userdata);
     const E = Dir.StatFileError;
     try s.enter(E);
@@ -4015,7 +4213,8 @@ fn dirStatFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: D
     return s.makeStat(ino);
 }
 
-fn dirAccess(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.AccessOptions) Dir.AccessError!void {
+const dirAccess = expecting(dirAccessRaw);
+fn dirAccessRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.AccessOptions) Dir.AccessError!void {
     _ = options;
     const s = fromUserdata(userdata);
     const E = Dir.AccessError;
@@ -4031,7 +4230,8 @@ fn dirAccess(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir
     };
 }
 
-fn dirCreateFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileOptions) File.OpenError!File {
+const dirCreateFile = expecting(dirCreateFileRaw);
+fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileOptions) File.OpenError!File {
     const s = fromUserdata(userdata);
     const E = File.OpenError;
     try s.enter(E);
@@ -4048,7 +4248,8 @@ fn dirCreateFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options:
     return makeFile(h);
 }
 
-fn dirOpenFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.OpenFileOptions) File.OpenError!File {
+const dirOpenFile = expecting(dirOpenFileRaw);
+fn dirOpenFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.OpenFileOptions) File.OpenError!File {
     const s = fromUserdata(userdata);
     const E = File.OpenError;
     try s.enter(E);
@@ -4077,7 +4278,8 @@ fn dirClose(userdata: ?*anyopaque, dirs: []const Dir) void {
     }
 }
 
-fn dirDeleteFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.DeleteFileError!void {
+const dirDeleteFile = expecting(dirDeleteFileRaw);
+fn dirDeleteFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.DeleteFileError!void {
     const s = fromUserdata(userdata);
     const E = Dir.DeleteFileError;
     try s.enter(E);
@@ -4090,7 +4292,8 @@ fn dirDeleteFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.Dele
     s.record(.delete, 0, 0, 0, sub_path);
 }
 
-fn dirDeleteDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.DeleteDirError!void {
+const dirDeleteDir = expecting(dirDeleteDirRaw);
+fn dirDeleteDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.DeleteDirError!void {
     const s = fromUserdata(userdata);
     const E = Dir.DeleteDirError;
     try s.enter(E);
@@ -4102,7 +4305,8 @@ fn dirDeleteDir(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.Delet
     s.record(.delete, 1, 0, 0, sub_path);
 }
 
-fn dirRename(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_dir: Dir, new_sub_path: []const u8) Dir.RenameError!void {
+const dirRename = expecting(dirRenameRaw);
+fn dirRenameRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_dir: Dir, new_sub_path: []const u8) Dir.RenameError!void {
     const s = fromUserdata(userdata);
     const E = Dir.RenameError;
     try s.enter(E);
@@ -4129,7 +4333,8 @@ fn dirSetPermissions(userdata: ?*anyopaque, dir: Dir, permissions: Dir.Permissio
     s.record(.chmod, ino, 0, 0, "");
 }
 
-fn dirSetFilePermissions(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: File.Permissions, options: Dir.SetFilePermissionsOptions) Dir.SetFilePermissionsError!void {
+const dirSetFilePermissions = expecting(dirSetFilePermissionsRaw);
+fn dirSetFilePermissionsRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: File.Permissions, options: Dir.SetFilePermissionsOptions) Dir.SetFilePermissionsError!void {
     _ = permissions;
     _ = options;
     const s = fromUserdata(userdata);
@@ -4153,7 +4358,8 @@ fn fileSetPermissions(userdata: ?*anyopaque, file: File, permissions: File.Permi
 
 /// Like `dirRename`, but fails with `error.PathAlreadyExists` instead of
 /// replacing an existing destination.
-fn dirRenamePreserve(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_dir: Dir, new_sub_path: []const u8) Dir.RenamePreserveError!void {
+const dirRenamePreserve = expecting(dirRenamePreserveRaw);
+fn dirRenamePreserveRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_dir: Dir, new_sub_path: []const u8) Dir.RenamePreserveError!void {
     const s = fromUserdata(userdata);
     const E = Dir.RenamePreserveError;
     try s.enter(E);
@@ -4177,7 +4383,8 @@ fn dirRenamePreserve(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const 
 /// (a rename) or `File.Atomic.link` (`dirRenamePreserve`). There are no
 /// unnamed files (`O_TMPFILE`) in the simulation, so a crash before the
 /// rename leaves the temporary file behind, as on systems without them.
-fn dirCreateFileAtomic(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileAtomicOptions) Dir.CreateFileAtomicError!File.Atomic {
+const dirCreateFileAtomic = expecting(dirCreateFileAtomicRaw);
+fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileAtomicOptions) Dir.CreateFileAtomicError!File.Atomic {
     const s = fromUserdata(userdata);
     const E = Dir.CreateFileAtomicError;
     try s.enter(E);
@@ -4304,7 +4511,8 @@ fn writeVectors(s: *Sim, comptime E: type, ino: vfs_mod.InodeId, header: []const
     return written;
 }
 
-fn fileWritePositional(userdata: ?*anyopaque, file: File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) File.WritePositionalError!usize {
+const fileWritePositional = expecting(fileWritePositionalRaw);
+fn fileWritePositionalRaw(userdata: ?*anyopaque, file: File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) File.WritePositionalError!usize {
     const s = fromUserdata(userdata);
     const E = File.WritePositionalError;
     try s.enter(E);
@@ -4344,7 +4552,8 @@ fn readVectors(s: *Sim, ino: vfs_mod.InodeId, data: []const []u8, offset: u64) u
     return done;
 }
 
-fn fileReadPositional(userdata: ?*anyopaque, file: File, data: []const []u8, offset: u64) File.ReadPositionalError!usize {
+const fileReadPositional = expecting(fileReadPositionalRaw);
+fn fileReadPositionalRaw(userdata: ?*anyopaque, file: File, data: []const []u8, offset: u64) File.ReadPositionalError!usize {
     const s = fromUserdata(userdata);
     const E = File.ReadPositionalError;
     try s.enter(E);
@@ -4394,7 +4603,8 @@ pub fn fileDataSync(s: *Sim, file: File) File.SyncError!void {
     return s.syncFile(file, true);
 }
 
-fn syncFile(s: *Sim, file: File, data_only: bool) File.SyncError!void {
+const syncFile = expecting(syncFileRaw);
+fn syncFileRaw(s: *Sim, file: File, data_only: bool) File.SyncError!void {
     const E = File.SyncError;
     try s.enter(E);
     s.ioLatency();
@@ -4409,7 +4619,8 @@ fn syncFile(s: *Sim, file: File, data_only: bool) File.SyncError!void {
     s.record(.sync, ino, s.vfs.journalPending(), 0, "");
 }
 
-fn fileSetLength(userdata: ?*anyopaque, file: File, length: u64) File.SetLengthError!void {
+const fileSetLength = expecting(fileSetLengthRaw);
+fn fileSetLengthRaw(userdata: ?*anyopaque, file: File, length: u64) File.SetLengthError!void {
     const s = fromUserdata(userdata);
     const E = File.SetLengthError;
     try s.enter(E);
@@ -4425,7 +4636,8 @@ fn fileSetLength(userdata: ?*anyopaque, file: File, length: u64) File.SetLengthE
     s.record(.set_length, ino, length, 0, "");
 }
 
-fn readStreaming(s: *Sim, op: Io.Operation.FileReadStreaming) Io.Operation.FileReadStreaming.Result {
+const readStreaming = expecting(readStreamingRaw);
+fn readStreamingRaw(s: *Sim, op: Io.Operation.FileReadStreaming) Io.Operation.FileReadStreaming.Result {
     const E = Io.Operation.FileReadStreaming.Error;
     s.maybeYield();
     s.ioLatency();
@@ -4447,7 +4659,8 @@ fn readStreaming(s: *Sim, op: Io.Operation.FileReadStreaming) Io.Operation.FileR
     return n;
 }
 
-fn writeStreaming(s: *Sim, op: Io.Operation.FileWriteStreaming) Io.Operation.FileWriteStreaming.Result {
+const writeStreaming = expecting(writeStreamingRaw);
+fn writeStreamingRaw(s: *Sim, op: Io.Operation.FileWriteStreaming) Io.Operation.FileWriteStreaming.Result {
     const E = Io.Operation.FileWriteStreaming.Error;
     s.maybeYield();
     s.ioLatency();
@@ -4665,13 +4878,14 @@ fn netListenIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: 
     return .{ .handle = toHandle(v), .address = ip4(a.bytes, port) };
 }
 
-fn netAccept(userdata: ?*anyopaque, server: ionet.Socket.Handle, options: ionet.Server.AcceptOptions) ionet.Server.AcceptError!ionet.Socket {
+const netAccept = expecting(netAcceptRaw);
+fn netAcceptRaw(userdata: ?*anyopaque, server: ionet.Socket.Handle, options: ionet.Server.AcceptOptions) ionet.Server.AcceptError!ionet.Socket {
     _ = options;
     const s = fromUserdata(userdata);
     const E = ionet.Server.AcceptError;
     try s.enter(E);
     const listening_port: ?u16 = if (!s.rules.names(.accept)) null else if (s.net.decode(handleValue(server))) |l| s.net.sockets[l].local_port else |_| null;
-    if (s.rulesAtNet(E, .accept, null, listening_port)) |e| return e;
+    if (s.rulesAtNet(E, .accept, null, listening_port, true)) |e| return e;
     if (s.injected(E, .accept)) |e| return e;
     while (true) {
         const l = s.net.decode(handleValue(server)) catch return error.SocketNotListening;
@@ -4857,7 +5071,8 @@ pub fn connectFrom(s: *Sim, handle: ionet.Socket.Handle, address: ionet.IpAddres
 
 /// `from`: a bound socket whose port the connection takes, and whose
 /// reservation it then replaces.
-fn connectStream(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddress.ConnectOptions, from: ?u16) ionet.IpAddress.ConnectError!ionet.Socket {
+const connectStream = expecting(connectStreamRaw);
+fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddress.ConnectOptions, from: ?u16) ionet.IpAddress.ConnectError!ionet.Socket {
     const E = ionet.IpAddress.ConnectError;
     // The bound socket by its handle, generation and all: it may be closed
     // and its slot reused while the SYN is out.
@@ -4873,7 +5088,7 @@ fn connectStream(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddr
     const dst = s.net.nodeOf(src, a.bytes) orelse return error.NetworkUnreachable;
     // A connect a rule or a fault ends here chose no port: none is shown
     // for it (`getsockname` in system-call mode), not an earlier one's.
-    if (s.rulesAtNet(E, .connect, dst, a.port)) |e| {
+    if (s.rulesAtNet(E, .connect, dst, a.port, true)) |e| {
         s.last_connect_port = 0;
         return e;
     }
@@ -4961,7 +5176,8 @@ fn netWriteFile(userdata: ?*anyopaque, handle: ionet.Socket.Handle, header: []co
 }
 
 /// Virtual DNS: `localhost`, `node<N>`, and names added with `addHost`.
-fn netLookup(userdata: ?*anyopaque, host: ionet.HostName, resolved: *Io.Queue(ionet.HostName.LookupResult), options: ionet.HostName.LookupOptions) ionet.HostName.LookupError!void {
+const netLookup = expecting(netLookupRaw);
+fn netLookupRaw(userdata: ?*anyopaque, host: ionet.HostName, resolved: *Io.Queue(ionet.HostName.LookupResult), options: ionet.HostName.LookupOptions) ionet.HostName.LookupError!void {
     const s = fromUserdata(userdata);
     const sio = s.io();
     defer resolved.close(sio);
@@ -5025,27 +5241,27 @@ fn preOperate(s: *Sim, operation: Io.Operation, single: bool) ?Io.Operation.Resu
         .net_read => |op| {
             s.maybeYield();
             const peer = if (s.rules.names(.recv)) s.streamPeer(op.socket_handle) else no_peer;
-            if (s.rulesAtNet(Io.Operation.NetRead.Error, .recv, peer.node, peer.port)) |e| return .{ .net_read = e };
+            if (s.rulesAtNet(Io.Operation.NetRead.Error, .recv, peer.node, peer.port, false)) |e| return .{ .net_read = e };
             if (s.injected(Io.Operation.NetRead.Error, .net_read)) |e| return .{ .net_read = e };
             if (single) s.ruleShortNet(.recv, peer);
         },
         .net_write => |op| {
             s.maybeYield();
             const peer = if (s.rules.names(.send)) s.streamPeer(op.socket_handle) else no_peer;
-            if (s.rulesAtNet(Io.Operation.NetWrite.Error, .send, peer.node, peer.port)) |e| return .{ .net_write = e };
+            if (s.rulesAtNet(Io.Operation.NetWrite.Error, .send, peer.node, peer.port, false)) |e| return .{ .net_write = e };
             if (s.injected(Io.Operation.NetWrite.Error, .net_write)) |e| return .{ .net_write = e };
             if (single) s.ruleShortNet(.send, peer);
         },
         .net_receive => |op| {
             s.maybeYield();
             const port: ?u16 = if (!s.rules.names(.recv)) null else if (s.dgramSlot(op.socket_handle)) |slot| s.net.sockets[slot].local_port else null;
-            if (s.rulesAtNet(Io.Operation.NetReceive.Error, .recv, null, port)) |e| return .{ .net_receive = .{ e, 0 } };
+            if (s.rulesAtNet(Io.Operation.NetReceive.Error, .recv, null, port, false)) |e| return .{ .net_receive = .{ e, 0 } };
             if (s.injected(Io.Operation.NetReceive.Error, .net_read)) |e| return .{ .net_receive = .{ e, 0 } };
         },
         .net_send => |op| {
             s.maybeYield();
             const peer = if (s.rules.names(.send)) s.datagramPeer(op.socket_handle, op.messages) else no_peer;
-            if (s.rulesAtNet(Io.Operation.NetSend.Error, .send, peer.node, peer.port)) |e| return .{ .net_send = .{ e, 0 } };
+            if (s.rulesAtNet(Io.Operation.NetSend.Error, .send, peer.node, peer.port, false)) |e| return .{ .net_send = .{ e, 0 } };
             if (s.injected(Io.Operation.NetSend.Error, .net_write)) |e| return .{ .net_send = .{ e, 0 } };
         },
         // A pipe's scheduling point (a file's is in `readStreaming`).
@@ -5075,7 +5291,10 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
     defer s.tasks[s.current].net_short_op = null;
     if (s.preOperate(operation, true)) |r| return r;
     while (true) {
-        if (s.stepOperate(operation)) |r| return r;
+        if (s.stepOperate(operation)) |r| {
+            s.expectOperation(operation, r);
+            return r;
+        }
         try s.netWait(null);
     }
 }
@@ -5093,6 +5312,7 @@ fn batchRun(s: *Sim, b: *Io.Batch, deadline: ?u64) (Io.Cancelable || Io.Timeout.
             const op = b.storage[i].submission.operation;
             const pre = if (first) s.preOperate(op, false) else null;
             if (pre orelse s.stepOperate(op)) |result| {
+                if (pre == null) s.expectOperation(op, result);
                 // Unlink from `submitted`, append to `completed`.
                 if (prev == .none) b.submitted.head = next else b.storage[prev.toIndex()].submission.node.next = next;
                 if (b.submitted.tail == idx) b.submitted.tail = prev;
@@ -5733,7 +5953,8 @@ fn fileKind(k: vfs_mod.Kind) File.Kind {
     };
 }
 
-fn dirHardLink(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_dir: Dir, new_sub_path: []const u8, options: Dir.HardLinkOptions) Dir.HardLinkError!void {
+const dirHardLink = expecting(dirHardLinkRaw);
+fn dirHardLinkRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, new_dir: Dir, new_sub_path: []const u8, options: Dir.HardLinkOptions) Dir.HardLinkError!void {
     const s = fromUserdata(userdata);
     const E = Dir.HardLinkError;
     try s.enter(E);
@@ -5747,7 +5968,8 @@ fn dirHardLink(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, ne
     s.record(.fs_link, ino, 0, 0, new_sub_path);
 }
 
-fn fileHardLink(userdata: ?*anyopaque, file: File, new_dir: Dir, new_sub_path: []const u8, options: File.HardLinkOptions) File.HardLinkError!void {
+const fileHardLink = expecting(fileHardLinkRaw);
+fn fileHardLinkRaw(userdata: ?*anyopaque, file: File, new_dir: Dir, new_sub_path: []const u8, options: File.HardLinkOptions) File.HardLinkError!void {
     _ = options;
     const s = fromUserdata(userdata);
     const E = File.HardLinkError;
@@ -5762,7 +5984,8 @@ fn fileHardLink(userdata: ?*anyopaque, file: File, new_dir: Dir, new_sub_path: [
     s.record(.fs_link, ino, 1, 0, new_sub_path);
 }
 
-fn dirSymLink(userdata: ?*anyopaque, dir: Dir, target_path: []const u8, sym_link_path: []const u8, flags: Dir.SymLinkFlags) Dir.SymLinkError!void {
+const dirSymLink = expecting(dirSymLinkRaw);
+fn dirSymLinkRaw(userdata: ?*anyopaque, dir: Dir, target_path: []const u8, sym_link_path: []const u8, flags: Dir.SymLinkFlags) Dir.SymLinkError!void {
     _ = flags;
     const s = fromUserdata(userdata);
     const E = Dir.SymLinkError;

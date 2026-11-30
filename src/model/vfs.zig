@@ -232,7 +232,7 @@ pub const Handle = struct {
     path_only: bool = false,
     /// The rules (`rules.zig`) of handle kinds whose path matched the one
     /// this handle was opened by, one bit per rule (revision 177).
-    rules: u16 = 0,
+    rules: u32 = 0,
     /// System-call mode: where a `getdents64` listing has got to (entries
     /// passed, first slot, stride).
     list: [3]u32 = @splat(0),

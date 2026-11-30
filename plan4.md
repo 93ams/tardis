@@ -121,7 +121,7 @@ Not in scope: a constraint solver for input bytes; branches that depend on input
 
 ## R. Call rules and expectations
 
-**Done so far** (revision 177): R0's kinds for file operations and R1's `fail` and `delay` with path, node, `skip`, `times` and `until_reboot`, in both modes, with every review point of R0 and R1 above that concerns them. The call API is `env.calls().fail(kind, match, err, count)` and `.delay(kind, match, ns, count)`, not a chained builder: a chain's last value cannot be dropped silently in Zig. Revision 178 added `chance_ppm` and `short`; revision 179 network kinds (`connect`, `accept`, `send`, `recv`, `lookup`). Not yet: `seedOnce`, R2 to R5.
+**Done so far** (revision 177): R0's kinds for file operations and R1's `fail` and `delay` with path, node, `skip`, `times` and `until_reboot`, in both modes, with every review point of R0 and R1 above that concerns them. The call API is `env.calls().fail(kind, match, err, count)` and `.delay(kind, match, ns, count)`, not a chained builder: a chain's last value cannot be dropped silently in Zig. Revision 178 added `chance_ppm` and `short`; revision 179 network kinds (`connect`, `accept`, `send`, `recv`, `lookup`); revision 182 R2's expectations, with `CallExpect` fields in place of a chained builder. Not yet: `seedOnce`, R3 to R5.
 
 ### R0. The operation vocabulary (public; designed first)
 

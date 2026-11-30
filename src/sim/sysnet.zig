@@ -1010,19 +1010,28 @@ fn receiveUntil(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_p
                 }
             }
             var message = [_]ionet.IncomingMessage{.init};
+            // Counted against expectations only if the program gets it
+            // (revision 182).
+            const held = s.expectHold();
             const r = io.operate(.{ .net_receive = .{
                 .socket_handle = slot.handle,
                 .message_buffer = &message,
                 .data_buffer = buf,
                 .flags = .{ .peek = peek },
-            } }) catch return fail(.INTR);
+            } }) catch {
+                s.expectRelease(held, false);
+                return fail(.INTR);
+            };
             const err, const count = r.net_receive;
-            if (err) |e| return fail(errnoOf(e));
-            if (count == 0) return fail(.AGAIN);
             // A connected datagram socket receives only from its peer,
             // once the datagrams that arrived before `connect` are read.
             // A look leaves the datagram, so one from elsewhere is dropped
             // here as a read would have skipped it.
+            const dropped = err == null and count != 0 and slot.unfiltered == 0 and
+                if (slot.peer) |p| !icmpMatches(p, message[0].from) else false;
+            s.expectRelease(held, !dropped);
+            if (err) |e| return fail(errnoOf(e));
+            if (count == 0) return fail(.AGAIN);
             if (slot.unfiltered > 0) {
                 if (!peek) slot.unfiltered -= 1;
             } else if (slot.peer) |p| if (!icmpMatches(p, message[0].from)) {

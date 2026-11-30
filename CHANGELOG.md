@@ -5,6 +5,70 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 182 (core: expectations on the operations the code under test makes; plan4.md R2)
+
+Revisions 177 to 179 let a test change what operations do. A test can now also say what the code under test must do: "every rename of `data/current` comes after a sync of `data/current.tmp` of its own", "nothing under `/home` is ever opened", "the server accepts exactly one connection". An operation that breaks one fails the run with `error.ExpectationFailed`, in every run of the campaign, under faults and crashes, and the failure shrinks and replays as any other.
+
+```zig
+env.calls().expect(.rename, .{ .path = "data/current" }, .{
+    .at_least = 1,
+    .after = .{ .kind = .sync, .match = .{ .path = "data/current.tmp" }, .each = true },
+});
+env.calls().expectNone(.open, .{ .path = "home/**" });
+```
+
+**What it is** (`src/sim/rules.zig`, `Sim.zig`, `src/root.zig`). Experimental (docs/stability.md).
+- **What counts:** an operation the expectation matches that succeeds, that is, returns without an error. A sync that failed, by a rule or by the simulator's own fault, does not count, so a program that renames after a failed sync breaks the order above.
+- **Matching** is the rules': the same kinds, paths, nodes, peers and ports, at the same points. Reads, writes, syncs and set-lengths match by the path their file was opened by. Only the code under test's tasks count, and in system-call mode only the program's own calls, not the emulator's operations inside them.
+- **When it is checked:**
+  - `after` and `at_most` as each operation succeeds. One broken fails the run whatever the body returns after it, since it came first.
+  - `at_least` at the end, and only when the body passed.
+- **Order.** `after` asks for an operation it matches to have succeeded before; with `each`, one since the previous operation the expectation matched. An operation that matches both does not come before itself.
+- **`per_boot`:** counts and order start again at a crash that reboots the expectation's node (any node's, for one on no node), its `after` with it. A process's own crash is not a reboot. `at_least` is then checked for the run's last boot.
+- **Where they are counted.** Each operation's entry point is wrapped (`expecting`): what its fail point matched is counted if it returns without an error. Sends and receives are counted when they complete, in a batch or not.
+- **Capacity.** The table now holds 32 rules and expectations, not 16; an expectation with `after` takes two.
+- **Cost.** Without expectations an operation's entry point saves and restores one word of its task, and runs are unchanged, trace hash included.
+- **Report.** The first broken expectation is printed with what it matched, the count or the missing predecessor, and the task, node and virtual time of the operation; the trace has a note for each.
+- **Also.** The loop form (`tardis.sim`) fails an iteration that breaks one. A failure shrinks to the same expectation broken the same way.
+
+**Review.** A fresh reviewer read the change and found:
+- the loop form (`tardis.sim`, `Simulation.step` and `finish`) ignored expectations, so an iteration that broke one passed;
+- shrinking could move from one broken expectation to another, since all fail as `error.ExpectationFailed` (the run's finding key now names the expectation and how it broke);
+- a read at the end of a file counted when positional and not when streaming;
+- a datagram send that sent some messages before an error did not count;
+- in system-call mode, a connected datagram socket counted the datagrams from elsewhere that the call drops;
+- per boot, any node's crash started again an expectation on another node;
+- an operation already waiting when an expectation was registered was never counted.
+
+A second reviewer, on the fixes, found:
+- an expectation and its `after` on different nodes started again apart, giving a false order failure or a missed one (they now start again together, by the expectation's node);
+- a count left short hid a failed daemon task or a security finding (those now come first);
+- the end-of-file test read positionally and never reached the streaming case;
+- a receive that took no message counted.
+
+All are fixed, with tests where a test can show it. Documented, not changed:
+- as for rules, a path on reads, writes, syncs and set-lengths reaches only files opened after the expectation;
+- in system-call mode the sync after an `O_SYNC` write is the emulator's and is not a `.sync`;
+- a call counted that the emulator then fails for a reason of its own (a socket closed by another thread meanwhile, a bad address buffer) stays counted;
+- the loop form's shrinker compares the error only, as it already does for security findings.
+
+**Tested** (`src/tests/rules_test.zig`, and the table's own tests in `rules.zig`):
+- each rename after a sync of its own passes; a rename with no sync since the previous one fails the run;
+- a sync that failed does not count;
+- `at_least` fails a run that passed, and leaves a failing body's error as it is;
+- `expectNone` fails the run when the open succeeds, whatever the body returns; a create and a failed open do not count;
+- writes count by the path their file was opened by, and `at_most` fails the third;
+- per boot, the counts start again at a crash;
+- connects, accepts, stream sends and receives, and a datagram send count when they succeed, with an order between connect and send;
+- a read at the end of a file counts, positional or streaming;
+- an order between two tasks, without `each`;
+- the loop form fails an iteration that breaks one;
+- per boot, an expectation on a node keeps its count at another node's crash, and starts again with its `after` at its own;
+- a connect a rule refuses does not count;
+- in system-call mode, a program's own write and `fsync` count, and `O_TRUNC`'s truncation is not a set-length.
+
+**Verified** on top of revision 179: Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`: every one passes, apart from termancy's lock race under the trap, which fails without this change too (revision 181 fixes it); the same with `-Dsec`; Windows: 86 of 86 steps, 554 tests passed and 131 skipped.
+
 ## Revision 180 (termancy suite: sys.files.Lock, and a lock a power loss left naming another process)
 
 termancy's lock file (`sys.files.Lock`, also its daemon PID file) had no test under TARDIS. It holds the owner's PID; a taker that finds a PID whose process runs is refused.
