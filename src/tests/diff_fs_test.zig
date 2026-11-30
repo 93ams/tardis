@@ -45,7 +45,17 @@ const Kind = enum {
     /// Windows.
     sym_link,
     read_link,
+    /// Open a file and keep it open over the operations that follow (one
+    /// of two slots), so that deleting, renaming and renaming over a file
+    /// someone holds open is compared too: the model once refused those on
+    /// NTFS, where Windows 11 does them.
+    hold,
+    /// Read through a held handle, then close it.
+    release,
 };
+
+/// Each side's held handles.
+const Held = [2]?Io.File;
 
 const Op = struct {
     kind: Kind,
@@ -71,9 +81,29 @@ const Result = struct {
     }
 };
 
-fn apply(io: Io, dir: Io.Dir, op: Op) Result {
+fn apply(io: Io, dir: Io.Dir, held: *Held, op: Op) Result {
     const name = names[op.name];
     switch (op.kind) {
+        .hold => {
+            const slot = &held[op.other % 2];
+            if (slot.*) |f| f.close(io);
+            slot.* = null;
+            slot.* = dir.openFile(io, name, .{}) catch |e| return .{ .err = @errorName(e) };
+            return .{};
+        },
+        .release => {
+            const slot = &held[op.other % 2];
+            const f = slot.* orelse return .{ .err = "NothingHeld" };
+            defer {
+                f.close(io);
+                slot.* = null;
+            }
+            var buf: [64]u8 = undefined;
+            const n = f.readPositionalAll(io, &buf, 0) catch |e| return .{ .err = @errorName(e) };
+            var sum: u64 = 0;
+            for (buf[0..n]) |b| sum += b;
+            return .{ .len = n, .sum = sum };
+        },
         .write => {
             var data: [64]u8 = undefined;
             @memset(data[0..op.len], op.fill);
@@ -204,6 +234,12 @@ fn body(env: *Env) !void {
     var trace: ?Io.File = null;
     var trace_len: u64 = 0;
     defer if (trace) |file| file.close(real_io);
+    var sim_held: Held = .{ null, null };
+    var real_held: Held = .{ null, null };
+    defer for (&sim_held, &real_held) |s, r| {
+        if (s) |f| f.close(env.io);
+        if (r) |f| f.close(real_io);
+    };
     if (trace_path) |path| trace = Io.Dir.cwd().createFile(real_io, path, .{}) catch null;
 
     for (0..ops_per_sequence) |step| {
@@ -246,8 +282,8 @@ fn body(env: *Env) !void {
             file.writePositionalAll(real_io, text, trace_len) catch {};
             trace_len += text.len;
         }
-        const sim_result = apply(env.io, env.dir, op);
-        const real_result = apply(real_io, real, op);
+        const sim_result = apply(env.io, env.dir, &sim_held, op);
+        const real_result = apply(real_io, real, &real_held, op);
         operations += 1;
         if (sim_result.eql(real_result) or accepted(op.kind, sim_result, real_result)) continue;
         mismatches += 1;

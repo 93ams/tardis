@@ -3338,7 +3338,7 @@ fn expectCommit(s: *Sim, bits: u32) void {
 /// shrunk: which, and how (0: none).
 pub fn expectFindingKey(s: *Sim) u64 {
     const b = s.expect_broken orelse return 0;
-    return decide.mix(@as(u64, b.index) + 1, @intFromEnum(b.why)) | 1;
+    return decide.mix(@as(u64, b.index) + 1, @backingInt(b.why)) | 1;
 }
 
 /// The body returned: expectations counted too few times.
@@ -3349,7 +3349,7 @@ pub fn expectEnd(s: *Sim) void {
 
 fn expectBroke(s: *Sim, b: rules_mod.Table.Broken) void {
     const r = &s.rules.rules[b.index];
-    s.record(.note, @backingInt(r.kind), b.index, @intFromEnum(b.why), "expectation failed");
+    s.record(.note, @backingInt(r.kind), b.index, @backingInt(b.why), "expectation failed");
     if (s.expect_broken != null) return;
     s.expect_broken = b;
     if (!s.config.report) return;
@@ -4820,7 +4820,7 @@ fn fileDowngradeLock(userdata: ?*anyopaque, file: File) File.DowngradeLockError!
 /// Windows locks are mandatory: I/O through another handle fails while a
 /// handle holds an exclusive lock.
 fn lockViolation(s: *Sim, file: File) bool {
-    return s.persona.sharingViolations() and s.vfs.lockedByOther(handleValue(file.handle));
+    return s.persona.mandatoryLocks() and s.vfs.lockedByOther(handleValue(file.handle));
 }
 
 // --- network ---------------------------------------------------------------

@@ -499,6 +499,7 @@ fn tools(
         .{ .name = "term", .module = termancy.module("term") },
         .{ .name = "sys", .module = termancy.module("sys") },
         .{ .name = "field", .module = termancy.module("field") },
+        .{ .name = "cfg", .module = termancy.module("cfg") },
     };
 
     // `tardis`: explain and replay tokens, list personas, scan test

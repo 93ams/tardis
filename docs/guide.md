@@ -566,7 +566,7 @@ alone.
 |---|---|
 | `linux_ext4` | a rename over an existing file flushes the new file's data first; an `fsync` of a file that has not changed commits no other metadata |
 | `linux_xfs` | no flush on rename: a rename can be durable before the data it names; an `fsync` of a file or directory that has not changed commits no other metadata |
-| `windows_ntfs` | names ignore case, `\` separates, Win32 name rules, an open file cannot be deleted |
+| `windows_ntfs` | names ignore case, `\` separates, Win32 name rules; byte-range locks are mandatory; an open file can be deleted and renamed (std shares delete, Windows 10 1809 and later), but a directory with something open below it is not renamed |
 | `macos_apfs` | names ignore case and Unicode normalization; `fsync` is taken to be durable |
 | `freebsd_zfs` | copy-on-write: no torn sectors, and a rename is ordered after the data written before it |
 | `posix_strict` | the least POSIX allows: an `fsync` of a file does not commit other metadata, and any subset of unsynced metadata operations may be lost |

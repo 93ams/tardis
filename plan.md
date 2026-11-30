@@ -75,7 +75,7 @@ test "WAL survives power loss" {
    - (a) a lost acknowledged write under power loss;
    - (b) a torn "atomic" rename on `linux_xfs` that `linux_ext4` hides;
    - (c) a lost directory entry under `posix_strict`;
-   - (d) an NTFS sharing violation;
+   - (d) an NTFS sharing violation (later dropped from the model: Windows 10 1809 and later delete and rename files Zig's std holds open, revision 181);
    - (e) a lost-update race between tasks;
    - (f) a deadlock and an `async`-vs-`concurrent` misuse, both reported as errors rather than hangs;
    - (g) a swallowed I/O error exposed by fault injection;
@@ -366,7 +366,7 @@ In both modes, every task other than the test body and the root is abandoned (it
 |---------|------|------|------|------|
 | `linux_ext4` | Yes (journal commit) | `auto_da_alloc`: the renamed inode's data is made durable when the rename commits | case-sensitive, `/` | allowed (orphan inode stays readable through open handles) |
 | `linux_xfs` | Yes | No implicit flush: an unsynced file renamed over a target can come back empty or torn | case-sensitive | allowed |
-| `windows_ntfs` | Yes | No implicit flush | case-insensitive (ASCII and Latin-1 fold), case-preserving; `\` and `/` separators; reserved names (`CON`, `NUL`, `COM1`…) and `<>:"\|?*` are rejected with `error.BadPathName`; Win32 names: a component's trailing dots and spaces and a `::$DATA` suffix are dropped (`secret.key.` is `secret.key`), and a long name answers to its 8.3 short name (`PRIVAT~1.PEM`, ordinals `~1`–`~4` in creation order; given again after a crash) | **`error.FileBusy`** (sharing violation) |
+| `windows_ntfs` | Yes | No implicit flush | case-insensitive (ASCII and Latin-1 fold), case-preserving; `\` and `/` separators; reserved names (`CON`, `NUL`, `COM1`…) and `<>:"\|?*` are rejected with `error.BadPathName`; Win32 names: a component's trailing dots and spaces and a `::$DATA` suffix are dropped (`secret.key.` is `secret.key`), and a long name answers to its 8.3 short name (`PRIVAT~1.PEM`, ordinals `~1`–`~4` in creation order; given again after a crash) | allowed, as on POSIX: std shares delete and uses POSIX semantics (Windows 10 1809 and later). But a directory with something open below it is not renamed (`error.AccessDenied`), nothing is made in a directory deleted while open (`error.FileBusy`), and byte-range locks are mandatory (`error.LockViolation` on I/O through another handle) |
 | `posix_strict` | **No.** Only `fsync` of the *directory* commits that directory's entries (and every op before them) | No implicit flush | case-sensitive | allowed |
 | `macos_apfs` | Yes (assumes a durable `fsync`; see below) | No implicit flush | case-insensitive (ASCII and Latin-1), case-preserving, normalization-insensitive for the Latin-1 letters (`é` as U+00E9 or `e` U+0301); other Unicode is compared as written | allowed |
 | `freebsd_zfs` | Yes | Ordered: a rename commits after the data written before it (transaction groups) | case-sensitive | allowed; **unsynced data never tears** (copy-on-write: all-or-nothing per file) |
@@ -855,6 +855,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 **Revision 179: rules on network operations.** `connect`, `accept`, `send`, `recv` and `lookup` rules matched by peer node, port and host name pattern, with `fail`, `delay`, `chance_ppm` and stream `short`; a program's system call is matched once however many operations it takes; nothing is computed without rules (plan4.md R1).
 
 **Revision 180: termancy's lock.** `sys.files.Lock` under TARDIS: one holder at a time, and a lock a power loss left half made is taken again; found that a torn PID named another process (fixed in termancy, pin to move).
+
+**Revision 181: NTFS and termancy's watch loop.** The NTFS persona no longer refuses deleting and renaming open files (Windows 10 1809 and later allow it for std's files), and refuses what NTFS does (renaming a directory with something open below it, making anything in a directory deleted while open); the differential test holds handles. `cfg.Config`'s watch loop under TARDIS: found that two same-size writes in one tick went unseen (fixed in termancy, pin to move).
 
 **Revision 182: expectations.** `env.calls().expect(kind, match, .{ .at_least, .at_most, .after, .per_boot })` and `expectNone`: operations that succeed are counted; order and `at_most` fail the run with `error.ExpectationFailed` as they happen, `at_least` at the end of a passing run (plan4.md R2).
 

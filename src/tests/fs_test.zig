@@ -144,21 +144,22 @@ test "targeted fault injection: the Nth write fails" {
     try s.finish();
 }
 
-test "ntfs refuses to delete an open file; ext4 allows it" {
+// NTFS once refused this in the model (a sharing violation); Windows 11
+// does not, for files Zig's std opens (they share delete, and std deletes
+// with POSIX semantics), and neither does the model now.
+test "an open file can be deleted, its data still read and its name made again" {
     try tardis.check(testing.allocator, struct {
         fn run(env: *tardis.Env) !void {
             const io = env.io;
-            var f = try env.dir.createFile(io, "locked", .{ .read = true });
+            var f = try env.dir.createFile(io, "open", .{ .read = true });
             defer f.close(io);
             try f.writePositionalAll(io, "still here", 0);
-            if (env.persona == .windows_ntfs) {
-                try testing.expectError(error.FileBusy, env.dir.deleteFile(io, "locked"));
-            } else {
-                try env.dir.deleteFile(io, "locked");
-                var buf: [16]u8 = undefined;
-                const n = try f.readPositionalAll(io, &buf, 0); // a single readPositional may be short
-                try testing.expectEqualStrings("still here", buf[0..n]);
-            }
+            try env.dir.deleteFile(io, "open");
+            var buf: [16]u8 = undefined;
+            const n = try f.readPositionalAll(io, &buf, 0); // a single readPositional may be short
+            try testing.expectEqualStrings("still here", buf[0..n]);
+            var again = try env.dir.createFile(io, "open", .{ .exclusive = true });
+            again.close(io);
         }
     }.run, .{ .iterations = 5, .personas = &.{ .windows_ntfs, .linux_ext4 } });
 }

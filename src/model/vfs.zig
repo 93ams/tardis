@@ -59,7 +59,20 @@ pub const Persona = enum {
     pub fn backslashSeparator(p: Persona) bool {
         return p == .windows_ntfs;
     }
-    pub fn sharingViolations(p: Persona) bool {
+    /// Byte-range locks are mandatory (`LockFileEx`): I/O through another
+    /// handle fails while one holds an exclusive lock. An open handle by
+    /// itself refuses little: Zig's std opens every file and directory
+    /// sharing read, write and delete, and deletes and renames with POSIX
+    /// semantics where NTFS has them (Windows 10 1809 and later; std asks
+    /// for a flag that needs 1809 and falls back to the old calls before
+    /// it, and on FAT), so a file or directory that is open can be deleted,
+    /// renamed and renamed over, as on POSIX. What NTFS still refuses: a
+    /// directory with something open below it is not renamed
+    /// (`renameRefusedOpenBelow`), and nothing is made in a directory
+    /// deleted while open (`FileBusy`, where POSIX says `FileNotFound`).
+    /// Checked on Windows 11, and by the differential test, which holds
+    /// handles.
+    pub fn mandatoryLocks(p: Persona) bool {
         return p == .windows_ntfs;
     }
     /// `fsync` of a file can commit the whole metadata journal: always, or
@@ -148,6 +161,7 @@ pub const Error = error{
     NameTooLong,
     BadPathName,
     FileBusy,
+    AccessDenied,
     SystemResources,
     ProcessFdQuotaExceeded,
     InvalidHandle,
@@ -1001,6 +1015,13 @@ pub const Vfs = struct {
         const prefix = path[0 .. @intFromPtr(last_name.ptr) - @intFromPtr(path.ptr)];
         const parent = try v.lookupEx(dir, prefix, true);
         if (v.inodes[parent].kind != .dir) return v.throughNonDir();
+        // A directory deleted while a handle held it: nothing is made in
+        // it. Windows answers DELETE_PENDING, which std retries and then
+        // calls busy; POSIX answers ENOENT. Without this a file made in it
+        // would outlive it and turn up under the next directory given its
+        // inode.
+        if (parent != root_inode and v.inodes[parent].cur_links == 0)
+            return if (v.persona.mandatoryLocks()) error.FileBusy else error.FileNotFound;
         return .{ .parent = parent, .name = name };
     }
 
@@ -1301,7 +1322,6 @@ pub const Vfs = struct {
         const idx = v.findCur(pn.parent, pn.name) orelse return error.FileNotFound;
         const ino = v.cur_dentries[idx].inode;
         if (v.inodes[ino].kind == .dir) return error.IsDir;
-        if (v.persona.sharingViolations() and v.inodes[ino].open_count > 0) return error.FileBusy;
         v.unlinkAt(pn.parent, idx);
     }
 
@@ -1311,8 +1331,20 @@ pub const Vfs = struct {
         const ino = v.cur_dentries[idx].inode;
         if (v.inodes[ino].kind != .dir) return error.NotDir;
         if (v.hasChildren(ino)) return error.DirNotEmpty;
-        if (v.persona.sharingViolations() and v.inodes[ino].open_count > 0) return error.FileBusy;
         v.unlinkAt(pn.parent, idx);
+    }
+
+    /// Whether a handle is open on something under directory `dir` that
+    /// still has a name: NTFS will not rename such a directory (Windows 11:
+    /// `AccessDenied`, an open file or directory below it, at any depth;
+    /// once that is deleted, the rename goes through).
+    fn openBelow(v: *Vfs, dir: InodeId) bool {
+        for (v.handles) |h| {
+            if (!h.used or h.inode == dir) continue;
+            if (v.inodes[h.inode].cur_links == 0) continue;
+            if (v.isAncestor(dir, h.inode)) return true;
+        }
+        return false;
     }
 
     fn isAncestor(v: *Vfs, ancestor: InodeId, of: InodeId) bool {
@@ -1332,8 +1364,8 @@ pub const Vfs = struct {
         const src_idx = v.findCur(src.parent, src.name) orelse return error.FileNotFound;
         const ino = v.cur_dentries[src_idx].inode;
         const kind = v.inodes[ino].kind;
-        if (v.persona.sharingViolations() and v.inodes[ino].open_count > 0) return error.FileBusy;
         if (kind == .dir and v.isAncestor(ino, dst.parent)) return error.BadPathName;
+        if (kind == .dir and v.persona.mandatoryLocks() and v.openBelow(ino)) return error.AccessDenied;
 
         var replaced = false;
         if (v.findCur(dst.parent, dst.name)) |dst_idx| {
@@ -1354,7 +1386,6 @@ pub const Vfs = struct {
             // POSIX not a symbolic link either (differential test).
             if (kind == .dir and (vkind == .file or (vkind == .symlink and !v.persona.win32Names()))) return error.NotDir;
             if (vkind == .dir and v.hasChildren(victim)) return error.DirNotEmpty;
-            if (v.persona.sharingViolations() and v.inodes[victim].open_count > 0) return error.FileBusy;
             v.cur_dentries[dst_idx].used = false;
             v.inodes[victim].cur_links -= 1;
             // A full journal is committed now and not by the append below,
@@ -2281,16 +2312,11 @@ test "fsync of a file commits a waiting unlink only if the file changed since th
                     .replaced_by_a_rename => {
                         // Another file renamed over it changes its link
                         // count; a handle keeps it to be synced.
-                        if (persona.sharingViolations()) {
-                            try v.deleteFile(root_inode, "a");
-                            v.sync(root_inode);
-                        } else {
-                            const h = try v.openHandle(other, true, false);
-                            defer v.closeHandle(h);
-                            try v.rename(root_inode, "carrier", root_inode, "other");
-                            try v.deleteFile(root_inode, "a");
-                            v.sync(other);
-                        }
+                        const h = try v.openHandle(other, true, false);
+                        defer v.closeHandle(h);
+                        try v.rename(root_inode, "carrier", root_inode, "other");
+                        try v.deleteFile(root_inode, "a");
+                        v.sync(other);
                     },
                     .none => try v.deleteFile(root_inode, "a"),
                 }
@@ -2535,20 +2561,58 @@ test "a snapshot given up at once leaves the pages as they were" {
     try v.checkPageConservation();
 }
 
-test "ntfs: sharing violation, case-insensitive, reserved names" {
+test "ntfs: an open file can be renamed and deleted, case-insensitive, reserved names" {
     var v = try testVfs(.windows_ntfs);
     defer v.deinit();
     const f = try v.createFile(root_inode, "Data.Log", .{});
     const h = try v.openHandle(f, true, true);
-    try testing.expectError(error.FileBusy, v.deleteFile(root_inode, "data.log"));
-    try testing.expectError(error.FileBusy, v.rename(root_inode, "DATA.LOG", root_inode, "x"));
+    try v.rename(root_inode, "DATA.LOG", root_inode, "x");
+    try v.deleteFile(root_inode, "X");
     v.closeHandle(h);
+    _ = try v.createFile(root_inode, "Data.Log", .{});
     try v.deleteFile(root_inode, "DATA.log");
     try testing.expectError(error.BadPathName, v.createFile(root_inode, "nul.txt", .{}));
     try testing.expectError(error.BadPathName, v.createFile(root_inode, "a:b", .{}));
     _ = try v.makeDir(root_inode, "dir");
     _ = try v.createFile(root_inode, "dir\\inner", .{});
     _ = try v.lookup(root_inode, "DIR/INNER");
+}
+
+test "ntfs: a directory with something open below it is not renamed" {
+    // Windows 11: AccessDenied, at any depth, for a file or a directory
+    // open below; once that is deleted, the rename goes through.
+    for ([_]Persona{ .windows_ntfs, .linux_ext4 }) |persona| {
+        var v = try testVfs(persona);
+        defer v.deinit();
+        _ = try v.makeDir(root_inode, "P");
+        _ = try v.makeDir(root_inode, "P/C");
+        const k = try v.createFile(root_inode, "P/C/k", .{});
+        const h = try v.openHandle(k, true, false);
+        if (persona == .windows_ntfs) {
+            try testing.expectError(error.AccessDenied, v.rename(root_inode, "P", root_inode, "Q"));
+            try v.deleteFile(root_inode, "P/C/k");
+        }
+        try v.rename(root_inode, "P", root_inode, "Q");
+        v.closeHandle(h);
+    }
+}
+
+test "nothing is made in a directory deleted while open" {
+    // Without the check a file made in it outlived it and turned up under
+    // the next directory given its inode.
+    for ([_]Persona{ .windows_ntfs, .linux_ext4 }) |persona| {
+        var v = try testVfs(persona);
+        defer v.deinit();
+        const d = try v.makeDir(root_inode, "D");
+        const h = try v.openHandle(d, true, false);
+        try v.deleteDir(root_inode, "D");
+        const expected: Error = if (persona == .windows_ntfs) error.FileBusy else error.FileNotFound;
+        try testing.expectError(expected, v.createFile(d, "child", .{}));
+        try testing.expectError(expected, v.makeDir(d, "sub"));
+        v.closeHandle(h);
+        _ = try v.makeDir(root_inode, "E");
+        try testing.expectError(error.FileNotFound, v.lookup(root_inode, "E/child"));
+    }
 }
 
 test "ntfs: trailing dots and spaces, the default stream and 8.3 short names name the same file" {

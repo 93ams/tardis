@@ -41,7 +41,7 @@ fn describe(p: Persona) []const u8 {
     return switch (p) {
         .linux_ext4 => "ext4, data=ordered, auto_da_alloc",
         .linux_xfs => "XFS: metadata journaled, data not ordered",
-        .windows_ntfs => "NTFS: case-insensitive, Win32 names (trailing dots, ::$DATA, 8.3), sharing violations, mandatory locks",
+        .windows_ntfs => "NTFS: case-insensitive, Win32 names (trailing dots, ::$DATA, 8.3), mandatory locks",
         .posix_strict => "only what POSIX promises: sync the file and its directory",
         .macos_apfs => "APFS: case- and normalization-insensitive (Latin-1), assuming fsync is durable (no F_FULLFSYNC)",
         .freebsd_zfs => "ZFS: copy-on-write, rename ordered after earlier data",

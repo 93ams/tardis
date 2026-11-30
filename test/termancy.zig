@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tardis = @import("tardis");
 const sys = @import("sys");
+const cfg = @import("cfg");
 const Io = std.Io;
 const Env = tardis.Env;
 const testing = std.testing;
@@ -159,6 +160,12 @@ fn lockRace(env: *Env) !void {
 }
 
 test "termancy Lock: one holder at a time among racing takers" {
+    // The pinned termancy reads a PID still being written (`93` of `932`)
+    // as another process's, and asks the host whether it runs (`kill(pid,
+    // 0)`, a stray call under the trap, and the host's answer without it):
+    // only the fixed one, which reads it as no PID, keeps the race inside
+    // the simulation.
+    if (!try termancyIgnoresTornPid()) return error.SkipZigTest;
     try tardis.check(gpa, lockRace, .{ .iterations = 100 });
 }
 
@@ -216,10 +223,98 @@ test "termancy Lock: a lock a power loss left half made is taken again" {
     const options: tardis.Options = .{ .iterations = 150, .personas = all_personas };
     if (try termancyIgnoresTornPid()) return tardis.check(gpa, lockAfterPowerLoss, options);
     // The pinned termancy predates the fix: the campaign must still find
-    // the torn PID, until the pin moves past it.
+    // the torn PID, until the pin moves past it. With NTFS no longer
+    // refusing to delete an open file (revision 181) the same campaign
+    // seed reaches it later than its first 150 runs.
     var o = options;
+    o.iterations = 1500;
     o.report = false;
     try testing.expectError(error.AssertionFailed, tardis.check(gpa, lockAfterPowerLoss, o));
+}
+
+// ---------------------------------------------------------------------------
+// cfg.Config: a watch loop (`changed`, then `reload`) against a writer
+//
+// The writer replaces the file with `sys.files.writeAtomic`, as `termancy
+// cfg set` does; the watcher polls `changed` (size, modification time and
+// inode, one stat) and reloads when it says so. Once the writer is done, the
+// watcher must hold the last value: a change it never noticed is a setting
+// that never takes effect.
+
+const ConfigRace = struct {
+    writes: u8 = 0,
+    done: bool = false,
+    failed: ?anyerror = null,
+
+    fn write(env: *Env, race: *ConfigRace) void {
+        // Always say so when done: a watcher waiting on a writer that gave up
+        // would sleep forever in simulated time, which no deadlock check sees.
+        defer race.done = true;
+        const io = env.io;
+        var text: [16]u8 = undefined;
+        for (1..6) |n| {
+            const line = std.fmt.bufPrint(&text, "level = {d}\n", .{n}) catch unreachable;
+            sys.files.writeAtomic(io, env.dir, "app.toml", line, .{}) catch |err| {
+                race.failed = err;
+                return;
+            };
+            race.writes = @intCast(n);
+            const pause = env.fuzz(u8) catch 0;
+            if (pause % 2 == 0) io.sleep(.fromMicroseconds(pause), .awake) catch {};
+            // Now and then a pause past termancy's racy window, so the
+            // watcher's stamp settles and it goes back to one stat a look.
+            if (pause % 16 == 1) io.sleep(.fromSeconds(3), .awake) catch {};
+        }
+    }
+};
+
+fn configWatch(env: *Env) !void {
+    const io = env.io;
+    try sys.files.writeAtomic(io, env.dir, "app.toml", "level = 0\n", .{});
+    var config = cfg.Config.init(env.allocator);
+    defer config.deinit();
+    try config.loadFile(io, env.dir, "app.toml", null, null);
+    var arena: std.heap.ArenaAllocator = .init(env.allocator);
+    defer arena.deinit();
+    var race: ConfigRace = .{};
+    var writer = try io.concurrent(ConfigRace.write, .{ env, &race });
+    // On an error out of the loop: the writer stopped, not left running.
+    var awaited = false;
+    defer if (!awaited) writer.cancel(io);
+    var reloads_while_writing: u32 = 0;
+    while (!race.done) {
+        if (config.changed(io)) {
+            _ = try config.reload(io, arena.allocator(), null);
+            reloads_while_writing += 1;
+        }
+        const wait = try env.fuzz(u8);
+        io.sleep(if (wait % 16 == 0) .fromSeconds(1) else .fromMicroseconds(1 + wait / 4), .awake) catch {};
+    }
+    writer.await(io);
+    awaited = true;
+    if (race.failed) |err| {
+        std.debug.print("writeAtomic failed after {d} writes: {t}\n", .{ race.writes, err });
+        return err;
+    }
+    try testing.expectEqual(@as(u8, 5), race.writes);
+    // The last look: whatever the watcher missed, it sees now.
+    if (config.changed(io)) _ = try config.reload(io, arena.allocator(), null);
+    env.sometimes("Config: reloaded while the writer wrote", reloads_while_writing > 0);
+    const level = try config.getInt(u8, "level");
+    try env.always("Config: a watch loop ends with the last value written", level != null and level.? == 5);
+}
+
+test "termancy Config: a watch loop never misses the last write" {
+    const options: tardis.Options = .{ .iterations = 200, .personas = all_personas };
+    // Found here: two writes of one size in one clock tick, the second onto
+    // the inode number the first freed, left `changed`'s stamp as it was and
+    // the watcher on the old value. termancy's fix compares the bytes of a
+    // file read within `racy_window_ns` of its modification; until the pin
+    // takes it, the campaign must still find the miss.
+    if (@hasDecl(cfg.Config, "racy_window_ns")) return tardis.check(gpa, configWatch, options);
+    var o = options;
+    o.report = false;
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, configWatch, o));
 }
 
 // ---------------------------------------------------------------------------
