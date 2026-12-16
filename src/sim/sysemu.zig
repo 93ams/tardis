@@ -1165,19 +1165,45 @@ pub fn procIndex(path: []const u8) ?u8 {
     return null;
 }
 
+/// A text descriptor's file is one a rule of the test's gives
+/// (`Calls.strayFile`, revision 183), not one of `proc_files`: its
+/// number among the run's stray answers, with this bit.
+pub const stray_file_bit: u8 = 0x80;
+
+/// Entry point for `syscalls.zig`: a rule's answer for a call `emulate`
+/// left unanswered.
+pub fn strayRule(number: u64, a: *const [6]u64) ?u64 {
+    _ = a;
+    const s = Sim.activeOrNull() orelse return null;
+    return s.strayAnswer(number);
+}
+
+/// The file of the host's trees a rule gives for `path`, as `procIndex`.
+fn strayFile(s: *Sim, path: []const u8) ?u8 {
+    if (s.strays.len == 0 or s.tasks[s.current].harness) return null;
+    s.touchGlobal();
+    return stray_file_bit | (s.strays.file(path) orelse return null);
+}
+
 pub fn procName(which: u8) []const u8 {
+    if (which & stray_file_bit != 0) {
+        const s = Sim.activeOrNull() orelse return "";
+        return s.strays.entries[which & ~stray_file_bit].path();
+    }
     return proc_files[which];
 }
 
 /// A `/proc/sys` file: made anew at every read, and sought from a size
 /// of 0.
 pub fn procSysctl(which: u8) bool {
+    if (which & stray_file_bit != 0) return false;
     return std.mem.startsWith(u8, proc_files[which], "/proc/sys/");
 }
 
 /// Its mode, as procfs gives it: the host name may be written (by one
 /// allowed to); the rest are read-only.
 pub fn procMode(which: u8) u32 {
+    if (which & stray_file_bit != 0) return 0o100444;
     return if (std.mem.eql(u8, proc_files[which], "/proc/sys/kernel/hostname")) 0o100644 else 0o100444;
 }
 
@@ -1191,6 +1217,14 @@ threadlocal var boot_ids: [@import("../model/net.zig").nodes_limit]?[16]u8 = @sp
 /// and release, the processors `Options.processors` says, randomness from
 /// the run's seed.
 pub fn procText(s: *Sim, which: u8, buf: []u8) []const u8 {
+    if (which & stray_file_bit != 0) {
+        const i = which & ~stray_file_bit;
+        // The rule may be gone (a descriptor kept past the run's end).
+        if (i >= s.strays.len or !s.strays.entries[i].is_file) return buf[0..0];
+        const text = s.strays.contents(i);
+        @memcpy(buf[0..text.len], text);
+        return buf[0..text.len];
+    }
     var w: std.Io.Writer = .fixed(buf);
     const path = proc_files[which];
     if (std.mem.eql(u8, path, "/proc/meminfo")) {
@@ -1288,13 +1322,23 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
     const flags = if (flags_in & o_path != 0) flags_in & (o_path | o_directory | o_nofollow) else flags_in;
     // A path descriptor of a `/proc` file or the random device, which the
     // file system does not hold: not done.
-    if (flags & o_path != 0 and (procIndex(path) != null or isRandomDevice(path) or libcProbe(path))) return null;
-    if (flags & (o_accmode | o_creat) == 0 and libcProbe(path)) return fail(.NOENT);
+    // A file of the host's trees a rule of the test's gives (revision
+    // 183): before the answers below, which it may replace.
+    const given = if (hostPath(path)) strayFile(s, path) else null;
+    if (flags & o_path != 0 and (given != null or procIndex(path) != null or isRandomDevice(path) or libcProbe(path))) return null;
+    if (flags & (o_accmode | o_creat) == 0 and given == null and libcProbe(path)) return fail(.NOENT);
     // A `/proc` file the simulation answers, opened for reading.
-    if (procIndex(path)) |which| {
+    if (given orelse procIndex(path)) |which| {
         if (flags & (o_accmode | o_creat) != 0) return null; // written to: not the simulation's
         if (flags & o_directory != 0) return fail(.NOTDIR);
-        return sysfd.openText(s, which);
+        const opened = sysfd.openText(s, which);
+        if (which & stray_file_bit != 0 and @as(i64, @bitCast(opened)) >= 0) {
+            const e = &s.strays.entries[which & ~stray_file_bit];
+            e.hits +|= 1;
+            // a: which of the run's stray answers; b: its bytes.
+            s.trace.record(s.now_ns, s.current, .note, which & ~stray_file_bit, e.text_len, 0, "stray file opened");
+        }
+        return opened;
     }
     const dir = switch (dirOf(s, dirfd, path)) {
         .dir => |d| d,

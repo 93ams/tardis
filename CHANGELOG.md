@@ -5,6 +5,46 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 183 (core: answers for calls the simulation does not answer; plan4.md R3)
+
+In system-call mode a program's call that the simulation does not answer fails the run with `error.StraySyscall`: the run left the simulation. Some such calls are harmless and have one sensible answer for the test at hand, and a runtime makes them whether the test cares or not. A test can now give that answer.
+
+```zig
+env.calls().strayReturns(139, 0); // sysfs
+env.calls().strayFile("/proc/self/cgroup", "0::/app\n");
+```
+
+**What it is** (`src/sim/rules.zig` `Strays`, `syscalls.zig`, `sysemu.zig`, `src/root.zig`). Experimental (docs/stability.md). Linux system-call mode only; a panic in any other mode.
+- **`strayReturns(number, value)`:** a system call nothing answers, by its number, returns `value`: a result, or an error `E` as `-E`. It answers every such call of the run from then on, whatever its arguments, and writes nothing to the program's memory.
+- **`strayFile(path, contents)`:** an open for reading of a file under `/proc`, `/sys` or `/dev` gives a read-only file with those contents. It replaces what the simulation itself says of that path. A `stat` or an `access` of the path, an open that writes, and one with `O_PATH` are still strays.
+- **Never the real kernel.** A call a rule answers is not made.
+- **Never the harness.** The rule is asked only where the call would otherwise have become a stray, so the harness's own calls do not reach it, and a harness task gets no answer. The numbers of `open`, `openat`, `openat2`, `creat`, `mmap` and `futex` are refused: their answer is a descriptor or memory, and a crash report's own open of `/proc/self/exe` would be caught.
+- **Lifetime.** A later answer for a number or a path replaces the earlier one. All are forgotten at the end of the run; they survive a crash. At most 16 answers, and 8192 bytes of file contents together.
+- **Search.** Registering and asking are global steps for the exhaustive search, state merging is off while answers exist, and so is a warm start.
+- **Cost.** Without answers, nothing: the hook is asked only when a call is about to become a stray.
+
+**Review.** A fresh reviewer read the change and found:
+- the example answered `getuid`, which the simulation answers itself, so the rule could never be used (the example is now `sysfs`, and the docs say which rules are never used);
+- the exhaustive search did not know the answers exist;
+- a replaced file's bytes stayed counted against the 8192;
+- a call made through the vDSO was not offered to the rules;
+- an open was counted before it succeeded;
+- a rule on `openat` or `mmap` could answer the harness's own calls (those numbers are now refused).
+
+A second reviewer, on the fixes, found no defect in them. Its points are taken: `creat` is refused too, the trace note names the answer and not an internal descriptor, and the docs name the calls that still go to the kernel and the `O_PATH` open.
+
+Not done: no report says that a rule was never used.
+
+**Tested** (`src/tests/rules_test.zig`, and the table's own test in `rules.zig`):
+- in system-call mode, `sysfs` returns the value a rule gives, the later rule's, and an error given as one;
+- a file the simulation reports missing, one it knows nothing of, and one of its own are read with a rule's contents, to their end;
+- such a file is not a directory, reads its new contents from the start when replaced under an open descriptor, and has a read-only regular file's mode;
+- a call or a host file no rule names still fails the run, and so does an open that writes;
+- a rule registered in one run is gone in the next;
+- a replaced file's bytes are given back, and the other files keep theirs.
+
+**Verified** on top of revision 181: Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing; the same with `-Dsec`; Windows: 86 of 86 steps, 557 tests passed and 134 skipped (the system-call tests among them: Linux only); `zig fmt --check src build.zig test`.
+
 ## Revision 182 (core: expectations on the operations the code under test makes; plan4.md R2)
 
 Revisions 177 to 179 let a test change what operations do. A test can now also say what the code under test must do: "every rename of `data/current` comes after a sync of `data/current.tmp` of its own", "nothing under `/home` is ever opened", "the server accepts exactly one connection". An operation that breaks one fails the run with `error.ExpectationFailed`, in every run of the campaign, under faults and crashes, and the failure shrinks and replays as any other.

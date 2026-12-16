@@ -339,6 +339,9 @@ plan: fault.Plan,
 /// Rules on operations (`Env.calls`, revision 177): cleared at the start
 /// and end of every run.
 rules: rules_mod.Table = .{},
+/// Answers for calls the simulation does not answer (`Env.calls`,
+/// revision 183): cleared with the rules.
+strays: rules_mod.Strays = .{},
 /// The file read or write the short rules may act on next
 /// (`rulesFailHandle`, `shortLen`; revision 178).
 rule_short: ?rules_mod.Table.Op = null,
@@ -548,6 +551,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
 
     s.plan = .init(config.faults);
     s.rules = .{};
+    s.strays = .{};
     s.rule_short = null;
     s.expect_broken = null;
     assert(config.nodes >= 1 and config.nodes <= net_mod.nodes_limit);
@@ -771,6 +775,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.plan = .init(s.config.faults);
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
     s.rules.clear();
+    s.strays.clear();
     s.rule_short = null;
     s.expect_broken = null;
     s.trace.reset();
@@ -950,6 +955,7 @@ pub fn endRun(s: *Sim) void {
     s.abandonAllExcept(0, 0);
     s.plan.clearTargeted();
     s.rules.clear();
+    s.strays.clear();
 }
 
 fn resetTask(s: *Sim, id: TaskId) void {
@@ -1216,7 +1222,7 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     if (s.crash_at != null or s.limits_hit != 0) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
     // Nor are rules registered by setup (`Env.calls`).
-    if (s.rules.len != 0) return false;
+    if (s.rules.len != 0 or s.strays.len != 0) return false;
     // Programs registered by setup, processes and pipes are not in a snapshot.
     if (s.programs_len != 0 or !s.pipes.pristine()) return false;
     if (s.catalog.len != s.warm.catalog_len or s.catalogReached() != s.warm.catalog_reached) return false;
@@ -1488,7 +1494,7 @@ fn historyPoint(s: *Sim) void {
     // A security layer keeps state across nodes, and a pending targeted
     // fault counts operations on every node: the histories miss both.
     // So do rules' counts (revision 178).
-    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0) h.blind = true;
+    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0 or s.strays.len != 0) h.blind = true;
     if (h.blind or h.len == h.points.len) {
         h.blind = true;
         return;
@@ -3302,6 +3308,25 @@ fn takeNetShort(s: *Sim) bool {
         return true;
     }
     return false;
+}
+
+/// A system call the simulation left unanswered, made by the running
+/// task: what a rule answers it (revision 183). The harness's tasks get
+/// no answer.
+pub fn strayAnswer(s: *Sim, number: u64) ?u64 {
+    if (s.strays.len == 0 or s.tasks[s.current].harness) return null;
+    // The answers are state another task may change: no step that asks
+    // commutes with one that registers.
+    s.touchGlobal();
+    const value = s.strays.answer(number) orelse return null;
+    s.record(.note, number, value, 0, "stray call answered");
+    return value;
+}
+
+/// Registers an answer for a stray call or a stray file (`Env.calls`).
+pub fn addStray(s: *Sim, number: ?u64, value: u64, path: []const u8, contents: []const u8) void {
+    s.touchGlobal();
+    if (number) |n| s.strays.addNumber(n, value) else s.strays.addFile(path, contents);
 }
 
 /// Registers a rule (`Env.calls`).

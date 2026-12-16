@@ -432,6 +432,123 @@ pub const Table = struct {
     }
 };
 
+/// Answers for what the simulation does not answer in system-call mode
+/// (plan4.md R3, revision 183): a system call by its number, and a file
+/// of the host's own trees (`/proc`, `/sys`, `/dev`) by its path.
+pub const Strays = struct {
+    pub const max = 16;
+    /// All the files' contents together.
+    pub const text_bytes_max = 8192;
+
+    pub const Entry = struct {
+        /// A system call's number and what it returns (the value of
+        /// `rax`); or, with `is_file`, a file.
+        number: u64 = 0,
+        value: u64 = 0,
+        is_file: bool = false,
+        path_buf: [path_max]u8 = undefined,
+        path_len: u8 = 0,
+        text_at: u32 = 0,
+        text_len: u32 = 0,
+        /// Calls it answered, or opens.
+        hits: u32 = 0,
+
+        pub fn path(e: *const Entry) []const u8 {
+            return e.path_buf[0..e.path_len];
+        }
+    };
+
+    entries: [max]Entry = undefined,
+    len: u8 = 0,
+    text: [text_bytes_max]u8 = undefined,
+    text_len: u32 = 0,
+
+    pub fn clear(t: *Strays) void {
+        t.len = 0;
+        t.text_len = 0;
+    }
+
+    fn next(t: *Strays) *Entry {
+        if (t.len == max) @panic("tardis: more than 16 answers for stray calls in one run (env.calls())");
+        t.len += 1;
+        return &t.entries[t.len - 1];
+    }
+
+    /// A later answer for the same number replaces the earlier one.
+    pub fn addNumber(t: *Strays, number: u64, value: u64) void {
+        for (t.entries[0..t.len]) |*e| if (!e.is_file and e.number == number) {
+            e.value = value;
+            return;
+        };
+        t.next().* = .{ .number = number, .value = value };
+    }
+
+    /// A later file of the same path replaces the earlier one, whose
+    /// bytes are given back.
+    pub fn addFile(t: *Strays, p: []const u8, bytes: []const u8) void {
+        if (p.len > path_max) @panic("tardis: a stray file's path is longer than 255 bytes");
+        const old: ?*Entry = for (t.entries[0..t.len]) |*e| {
+            if (e.is_file and std.mem.eql(u8, e.path(), p)) break e;
+        } else null;
+        if (old) |o| {
+            const end = o.text_at + o.text_len;
+            std.mem.copyForwards(u8, t.text[o.text_at..], t.text[end..t.text_len]);
+            for (t.entries[0..t.len]) |*x| {
+                if (x.is_file and x.text_at >= end) x.text_at -= o.text_len;
+            }
+            t.text_len -= o.text_len;
+            o.text_len = 0;
+        }
+        if (bytes.len > text_bytes_max - t.text_len) @panic("tardis: the stray files of one run hold more than 8192 bytes together");
+        const e = old orelse t.next();
+        e.* = .{ .is_file = true, .path_len = @intCast(p.len), .text_at = t.text_len, .text_len = @intCast(bytes.len) };
+        @memcpy(e.path_buf[0..p.len], p);
+        @memcpy(t.text[t.text_len..][0..bytes.len], bytes);
+        t.text_len += @intCast(bytes.len);
+    }
+
+    pub fn answer(t: *Strays, number: u64) ?u64 {
+        for (t.entries[0..t.len]) |*e| if (!e.is_file and e.number == number) {
+            e.hits +|= 1;
+            return e.value;
+        };
+        return null;
+    }
+
+    pub fn file(t: *const Strays, p: []const u8) ?u8 {
+        for (t.entries[0..t.len], 0..) |*e, i| {
+            if (e.is_file and std.mem.eql(u8, e.path(), p)) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn contents(t: *const Strays, i: u8) []const u8 {
+        const e = &t.entries[i];
+        return t.text[e.text_at..][0..e.text_len];
+    }
+};
+
+test "stray answers: a number, a file, and a later one replacing an earlier (revision 183)" {
+    var t: Strays = .{};
+    t.addNumber(102, 1000);
+    t.addNumber(102, 1001);
+    t.addFile("/proc/self/cgroup", "0::/\n");
+    t.addFile("/proc/self/cgroup", "0::/app\n");
+    try std.testing.expectEqual(@as(u8, 2), t.len);
+    try std.testing.expectEqual(@as(?u64, 1001), t.answer(102));
+    try std.testing.expect(t.answer(104) == null);
+    try std.testing.expectEqualStrings("0::/app\n", t.contents(t.file("/proc/self/cgroup").?));
+    try std.testing.expect(t.file("/proc/self/cgroupx") == null);
+    // A replaced file's bytes are given back, and the others keep theirs.
+    t.addFile("/sys/a", "aaaa");
+    const big: [Strays.text_bytes_max - 16]u8 = @splat('x');
+    for (0..4) |_| t.addFile("/proc/self/cgroup", &big);
+    t.addFile("/proc/self/cgroup", "b");
+    try std.testing.expectEqualStrings("aaaa", t.contents(t.file("/sys/a").?));
+    try std.testing.expectEqualStrings("b", t.contents(t.file("/proc/self/cgroup").?));
+    try std.testing.expectEqual(@as(u32, 5), t.text_len);
+}
+
 /// Whether `path` (components separated by `/`, a leading `/` optional)
 /// matches `pattern`.
 pub fn globMatch(pattern: []const u8, path: []const u8, fold: bool) bool {

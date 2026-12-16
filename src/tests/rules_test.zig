@@ -707,3 +707,86 @@ test "expectations: an order between tasks, without each" {
         }
     }.run, opts);
 }
+
+// ---------------------------------------------------------------------------
+// Answers for calls the simulation does not answer (revision 183)
+
+fn rawStray(env: *tardis.Env) !void {
+    const at_fdcwd: i32 = -100;
+    // sysfs(2), number 139: nothing answers it.
+    env.calls().strayReturns(139, 7);
+    env.calls().strayReturns(139, 42);
+    try testing.expectEqual(@as(usize, 42), linux.syscall3(.sysfs, 3, 0, 0));
+    // An error, as the kernel returns one.
+    env.calls().strayReturns(139, -@as(i64, @backingInt(linux.E.PERM)));
+    try testing.expectEqual(linux.E.PERM, errnoOf(linux.syscall3(.sysfs, 3, 0, 0)));
+    // A file of the host's trees: one the simulation reports missing, one
+    // it knows nothing of, and one of its own, replaced.
+    env.calls().strayFile("/proc/self/cgroup", "0::/app\n");
+    env.calls().strayFile("/sys/fs/cgroup/cpu.max", "max 100000\n");
+    env.calls().strayFile("/proc/loadavg", "9.00 9.00 9.00 1/1 1\n");
+    inline for (.{ .{ "/proc/self/cgroup", "0::/app\n" }, .{ "/sys/fs/cgroup/cpu.max", "max 100000\n" }, .{ "/proc/loadavg", "9.00 9.00 9.00 1/1 1\n" } }) |pair| {
+        const fd = linux.openat(at_fdcwd, pair[0], .{ .ACCMODE = .RDONLY }, 0);
+        try testing.expectEqual(linux.E.SUCCESS, errnoOf(fd));
+        defer _ = linux.close(@intCast(fd));
+        var buf: [64]u8 = undefined;
+        const n = linux.read(@intCast(fd), &buf, buf.len);
+        try testing.expectEqualStrings(pair[1], buf[0..n]);
+        try testing.expectEqual(@as(usize, 0), linux.read(@intCast(fd), &buf, buf.len));
+    }
+    // The simulation's own answers are as they were.
+    const fd = linux.openat(at_fdcwd, "/proc/uptime", .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(fd));
+    _ = linux.close(@intCast(fd));
+    // It is a file: not a directory, and replaced under an open descriptor
+    // it reads anew from the start.
+    try testing.expectEqual(linux.E.NOTDIR, errnoOf(linux.openat(at_fdcwd, "/proc/self/cgroup", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0)));
+    const kept = linux.openat(at_fdcwd, "/proc/self/cgroup", .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(kept));
+    defer _ = linux.close(@intCast(kept));
+    env.calls().strayFile("/proc/self/cgroup", "0::/other\n");
+    var buf: [64]u8 = undefined;
+    const n = linux.pread(@intCast(kept), &buf, buf.len, 0);
+    try testing.expectEqualStrings("0::/other\n", buf[0..n]);
+    // `struct stat`: `st_mode` is at byte 24.
+    var st: [144]u8 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(linux.syscall2(.fstat, kept, @intFromPtr(&st))));
+    try testing.expectEqual(@as(u32, 0o100444), std.mem.readInt(u32, st[24..28], .little));
+}
+
+test "stray answers: in system-call mode, a call and a host file nothing answers are answered by a rule" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, rawStray, .{ .iterations = 3, .mode = .syscalls, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}
+
+fn rawStrayUnanswered(env: *tardis.Env) !void {
+    // A rule for another number, and for another path: these stay strays.
+    env.calls().strayReturns(140, 0);
+    env.calls().strayFile("/proc/self/cgroup", "0::/\n");
+    _ = linux.syscall3(.sysfs, 3, 0, 0);
+}
+
+fn rawStrayOtherPath(env: *tardis.Env) !void {
+    env.calls().strayFile("/proc/self/cgroup", "0::/\n");
+    _ = linux.openat(-100, "/proc/self/mountinfo", .{ .ACCMODE = .RDONLY }, 0);
+}
+
+fn rawStrayWrite(env: *tardis.Env) !void {
+    env.calls().strayFile("/sys/fs/cgroup/cpu.max", "max\n");
+    _ = linux.openat(-100, "/sys/fs/cgroup/cpu.max", .{ .ACCMODE = .WRONLY }, 0);
+}
+
+fn rawStrayNextRun(env: *tardis.Env) !void {
+    // Only the first iteration registers the rule: it is forgotten after.
+    if (env.iteration == 0) env.calls().strayReturns(139, 1);
+    _ = linux.syscall3(.sysfs, 3, 0, 0);
+}
+
+test "stray answers: what no rule answers still fails the run, and a rule ends with its run" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    const o: tardis.Options = .{ .iterations = 2, .mode = .syscalls, .report = false, .shrink = false, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } };
+    try testing.expectError(error.StraySyscall, tardis.check(testing.allocator, rawStrayUnanswered, o));
+    try testing.expectError(error.StraySyscall, tardis.check(testing.allocator, rawStrayOtherPath, o));
+    try testing.expectError(error.StraySyscall, tardis.check(testing.allocator, rawStrayWrite, o));
+    try testing.expectError(error.StraySyscall, tardis.check(testing.allocator, rawStrayNextRun, o));
+}

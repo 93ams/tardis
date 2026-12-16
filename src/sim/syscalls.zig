@@ -110,6 +110,11 @@ threadlocal var fs_home: usize = 0;
 /// put another in place of).
 pub const Emulator = *const fn (number: u64, args: *const [6]u64) ?u64;
 
+/// System-call mode: asked about a call the emulator left unanswered,
+/// before it counts as a stray (`Calls.strayReturns`, revision 183).
+/// Never asked about the harness's own calls.
+pub threadlocal var stray_answerer: ?Emulator = null;
+
 /// Not a value any system call returns (below the errors' -4095).
 pub const refused: u64 = 0x8000_0000_0000_0000;
 var handler_installed: std.atomic.Value(bool) = .init(false);
@@ -246,6 +251,12 @@ fn onSigsys(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
             // One of the harness's own, which the emulator left alone (a
             // futex operation it does not know is a stray).
             if (answer == null and first and number != 202 and !maps_simulated and expected(number, a, gregs[@backingInt(Reg.rsi)])) break :stray;
+            // A call nothing answers, which a rule of the test's does.
+            if (answer == null) if (stray_answerer) |ask| if (ask(number, &args)) |value| {
+                gregs[@backingInt(Reg.rax)] = value;
+                @atomicStore(u8, &selector, block, .seq_cst);
+                return;
+            };
         }
         if (stray_count == 0) {
             stray_first = number;
@@ -723,6 +734,7 @@ pub fn end() ?Stray {
     @atomicStore(u8, &selector, allow, .seq_cst);
     active = false;
     emulator = null;
+    stray_answerer = null;
     if (stray_count == 0) return null;
     return .{ .number = stray_first, .count = stray_count, .refused = stray_refused, .path = stray_path[0..stray_path_len], .args = stray_args, .trace = stray_trace[0..stray_trace_len], .trace_cut = stray_trace_cut };
 }
@@ -741,7 +753,9 @@ pub fn answerFromVdso(number: u64, args: *const [6]u64) u64 {
             if (args[1] != 0) @as(*align(1) u32, @ptrFromInt(args[1])).* = 0;
             return 0;
         }
-        if (emulate(number, args)) |answer| if (answer != refused) return answer;
+        const answer = emulate(number, args);
+        if (answer) |value| if (value != refused) return value;
+        if (answer == null) if (stray_answerer) |ask| if (ask(number, args)) |value| return value;
         // Declined: stray, refused as one by system call would be.
         if (stray_count == 0) stray_first = number;
         stray_count +|= 1;

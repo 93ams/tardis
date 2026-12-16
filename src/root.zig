@@ -261,6 +261,68 @@ pub const Calls = struct {
         }, if (e.after) |a| .{ a.kind, a.match } else null);
     }
 
+    /// System-call mode: a system call the simulation does not answer,
+    /// by its number on the target (x86_64: `sysfs` is 139), returns
+    /// `value` instead of failing the run with `error.StraySyscall`
+    /// (plan4.md R3, revision 183). `value` is what the kernel would
+    /// return: a result, or an error `E` as `-E` (above -4096). The rule
+    /// answers every such call of the run from now on, whatever its
+    /// arguments, and writes nothing to the program's memory, so it suits
+    /// calls whose whole answer is the number returned. A call the
+    /// simulation answers itself never reaches the rule (`getuid`,
+    /// `getpid` and the like), nor does one a run makes without leaving
+    /// the simulation, which still goes to the kernel (memory: `brk`,
+    /// `mprotect`, `munmap`, `madvise`, an anonymous `mmap`; signals:
+    /// `rt_sigaction`; `exit_group`, `prctl`): the rule is then never
+    /// used, and nothing says so. Nor do the harness's own calls. For a
+    /// call a rule answers, the real kernel is never asked. A later answer
+    /// for a number replaces the earlier one. Not portable: a panic
+    /// outside system-call mode. Refused: the numbers of `open`, `openat`,
+    /// `openat2`, `creat`, `mmap` and `futex`, whose answer is a
+    /// descriptor or memory a number cannot stand for, and some of which
+    /// the harness makes itself (a crash report opening
+    /// `/proc/self/exe`): for a file, `strayFile`.
+    ///
+    /// ```zig
+    /// env.calls().strayReturns(139, 0); // sysfs
+    /// ```
+    pub fn strayReturns(c: Calls, number: u32, value: i64) void {
+        if (!c.sim.config.emulate_syscalls) @panic("tardis: an answer for a stray call needs system-call mode (Options.mode = .syscalls)");
+        if (value <= -4096) @panic("tardis: a stray call's answer is a result or an error -1 to -4095");
+        switch (number) {
+            2, 257, 437, 85, 9, 202 => @panic("tardis: open, openat, openat2, creat, mmap and futex are not answered by a number (Calls.strayFile gives a file)"),
+            else => {},
+        }
+        c.sim.addStray(number, @bitCast(value), "", "");
+    }
+
+    /// System-call mode: an open for reading of `path`, a file of the
+    /// host's own trees (under `/proc`, `/sys` or `/dev`, which the
+    /// simulated file system does not hold), gives a read-only file with
+    /// `contents` (copied) instead of failing the run with
+    /// `error.StraySyscall` (revision 183). The path is compared as
+    /// written. It replaces what the simulation itself says of that path
+    /// (the `/proc` files it answers, the ones it reports missing). Only
+    /// an open: a `stat` or an `access` of the path is still a stray, and
+    /// so is an open that writes, or one with `O_PATH`. A file anywhere else is the simulated
+    /// file system's: make it with `env.dir`. All such files of a run
+    /// hold at most 8192 bytes together. A later file for a path replaces
+    /// the earlier one; a descriptor already open on it reads the new
+    /// contents at its next read from the start.
+    ///
+    /// ```zig
+    /// env.calls().strayFile("/proc/self/cgroup", "0::/\n");
+    /// ```
+    pub fn strayFile(c: Calls, path: []const u8, contents: []const u8) void {
+        if (!c.sim.config.emulate_syscalls) @panic("tardis: an answer for a stray call needs system-call mode (Options.mode = .syscalls)");
+        const host = for ([_][]const u8{ "/proc/", "/sys/", "/dev/" }) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) break true;
+        } else false;
+        if (!host) @panic("tardis: a stray file is one under /proc, /sys or /dev; any other is the simulated file system's (env.dir)");
+        if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) @panic("tardis: the random devices are the simulation's own");
+        c.sim.addStray(null, 0, path, contents);
+    }
+
     /// Expects no operation of `kind` that `m` matches to succeed.
     pub fn expectNone(c: Calls, comptime kind: CallKind, m: CallMatch) void {
         c.expect(kind, m, .{ .at_most = 0 });
@@ -1811,6 +1873,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     const vdso_open = emulator != null and !vdso_trapped and vdso.present();
     if (emulator != null) sysemu.resetRun();
     const trapping = s.config.trap_syscalls and syscalls.begin(emulator);
+    if (syscalls.supported and trapping and emulator != null) syscalls.stray_answerer = &sysemu.strayRule;
     if (s.config.emulate_syscalls and !trapping) {
         // No trap, no system-call mode: the body's calls would reach the
         // real kernel and the real disk, so it is not run.

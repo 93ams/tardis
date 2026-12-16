@@ -154,4 +154,5 @@ Free to change in any release, and marked "Experimental
 - state merging in the exhaustive search (`ExhaustiveOptions.merge`).
 - rules and expectations on operations (`Env.calls`, `tardis.rules`,
   `CallKind`, `CallMatch`, `CallCount`, `CallExpect`, `CallAfter`,
-  `Error.ExpectationFailed`).
+  `Error.ExpectationFailed`), and answers for stray calls
+  (`Calls.strayReturns`, `Calls.strayFile`).
