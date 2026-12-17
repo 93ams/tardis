@@ -512,6 +512,33 @@ pub const Options = struct {
     /// failure that is reported (`report`) leaves files: a test that
     /// expects its failure leaves none. Null and no variable: no file.
     trace_dir: ?[]const u8 = null,
+    /// A file to write the operations this check's runs made (plan4.md
+    /// R4, revision 184), as commented-out `env.calls().expect(...)`
+    /// lines to start a test's expectations from. A line is for one kind
+    /// of operation on one node and one path (a handle's: the path it was
+    /// opened by; a rename counts in the line of each of its two paths),
+    /// one host name, or one peer (a connect: and its port; an accept: its
+    /// port), with one more line for all the network operations of a
+    /// kind; it gives the fewest and the most that succeeded in one run,
+    /// counted as an expectation with that match counts them. In tests
+    /// `TARDIS_RECORD_CALLS=<file>` sets it for every check that left this
+    /// null. The first check of a process that records to a file replaces
+    /// it, and later ones add to it (past 32 files in one process, a
+    /// check adds to what is there). Runs are counted until one fails;
+    /// that run and the shrinking after it are not, and a check with no
+    /// run to count writes nothing. Recording runs the check on one
+    /// worker, in this process, with no warm start; it draws nothing and
+    /// adds no event to a run's trace. Paths are as they were written, not
+    /// made into patterns (one with `*` or `?` is marked: pasted, it is a
+    /// pattern); 256 lines at most, and the file says how many counts that
+    /// left out: a name of the run's own choosing (the temporary file of
+    /// `createFileAtomic`) makes a line in every run and fills them, and
+    /// an operation on a handle whose open was not recorded (one the
+    /// simulation's own code made) is left out. Not grouped by where in
+    /// the code a call was made. Written with
+    /// `corpus_io` (tests: `std.testing.io`). `check` only: not the loop
+    /// form (`Simulation`). Experimental (docs/stability.md).
+    record_calls: ?[]const u8 = null,
     /// Threads for the campaign (M5), each with its own simulator. Results
     /// (which failure is reported, `sometimes` outcomes) do not depend on
     /// thread timing. Guided exploration with several workers runs in
@@ -803,6 +830,78 @@ fn traceDirFromEnv() ?[]const u8 {
             } else |_| {}
             trace_dir_state.store(2, .release);
         },
+    };
+}
+
+var record_calls_state: std.atomic.Value(u8) = .init(0); // as `trace_dir_state`
+var record_calls_buf: [512]u8 = undefined;
+var record_calls_len: usize = 0;
+/// The files this process's checks have written recordings to (hashes of
+/// their paths), under a lock that also keeps two checks' writes apart.
+var record_calls_lock: std.atomic.Value(bool) = .init(false);
+var record_calls_files: [32]u64 = @splat(0);
+var record_calls_files_len: usize = 0;
+
+/// `TARDIS_RECORD_CALLS`, read once, in test builds; null when it is
+/// unset, empty or too long.
+fn recordCallsFromEnv() ?[]const u8 {
+    if (!builtin.is_test) return null;
+    while (true) switch (record_calls_state.load(.acquire)) {
+        2 => return if (record_calls_len == 0) null else record_calls_buf[0..record_calls_len],
+        1 => std.atomic.spinLoopHint(),
+        else => if (record_calls_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            const a = std.heap.page_allocator;
+            if (std.testing.environ.getAlloc(a, "TARDIS_RECORD_CALLS")) |text| {
+                defer a.free(text);
+                const trimmed = std.mem.trim(u8, text, " \t\r\n");
+                if (trimmed.len <= record_calls_buf.len) {
+                    @memcpy(record_calls_buf[0..trimmed.len], trimmed);
+                    record_calls_len = trimmed.len;
+                }
+            } else |_| {}
+            record_calls_state.store(2, .release);
+        },
+    };
+}
+
+/// Writes what `r` recorded of a check to `path` (`Options.record_calls`).
+fn writeRecordedCalls(gpa: Allocator, s: *Sim, r: *const rules.Recorder, path: []const u8) void {
+    // Nothing to say: no run was counted (a check that was skipped, or
+    // whose first run failed).
+    if (r.runs == 0) return;
+    const io = s.config.trace_io orelse {
+        std.debug.print("tardis: cannot write the recorded calls to {s}: no Io (Options.corpus_io)\n", .{path});
+        return;
+    };
+    while (record_calls_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer record_calls_lock.store(false, .release);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const cwd = std.Io.Dir.cwd();
+    // The first recording of the process to a file replaces it. (More
+    // files than the list holds: the later ones are added to.)
+    const id = std.hash.Wyhash.hash(0, path) | 1;
+    const written = record_calls_files_len == record_calls_files.len or std.mem.indexOfScalar(u64, record_calls_files[0..record_calls_files_len], id) != null;
+    if (written) {
+        if (cwd.readFileAlloc(io, path, gpa, .limited(64 << 20))) |old| {
+            defer gpa.free(old);
+            out.writer.writeAll(old) catch return;
+            out.writer.writeByte('\n') catch return;
+        } else |err| if (err != error.FileNotFound) {
+            std.debug.print("tardis: cannot add the recorded calls to {s} ({s})\n", .{ path, @errorName(err) });
+            return;
+        }
+    } else {
+        record_calls_files[record_calls_files_len] = id;
+        record_calls_files_len += 1;
+    }
+    var who_buf: [256]u8 = undefined;
+    r.print(&out.writer, callerName(s.config.trace_caller, &who_buf) orelse "a check") catch {
+        std.debug.print("tardis: cannot write the recorded calls to {s} (out of memory)\n", .{path});
+        return;
+    };
+    cwd.writeFile(io, .{ .sub_path = path, .data = out.written() }) catch |err| {
+        std.debug.print("tardis: cannot write the recorded calls to {s} ({s})\n", .{ path, @errorName(err) });
     };
 }
 
@@ -1857,6 +1956,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     const iteration = campaign_iteration orelse 0;
     if (s.config.prime) primeRun(s, body, persona);
     if (s.config.emulate_syscalls) startOneThread();
+    if (s.call_recorder) |rec| rec.live = !rec.stopped;
     s.beginRun(s.setup_seed orelse seed, persona);
     s.iteration = iteration;
     var env = Env.init(s, iteration);
@@ -1881,6 +1981,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
         if (virtual_counter) _ = tsc.end();
         s.endRunChecks();
         s.endRun();
+        if (s.call_recorder) |rec| rec.live = false;
         return .{ .result = error.SyscallModeUnsupported, .trace_hash = 0, .finding = 0 };
     }
     // A forked child's crash is reported by its parent.
@@ -1930,6 +2031,14 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     const finding: u64 = if (result) |_| 0 else |err| if (err == error.SecurityViolation) s.secFindingKey() else if (err == error.ExpectationFailed) s.expectFindingKey() else 0;
     if (!s.rerun) s.countConcurrency();
     s.endRun();
+    if (s.call_recorder) |rec| if (rec.live) {
+        // A run made again (to compare, or to warm up) is not counted
+        // twice; a run that failed is not counted, and ends the recording.
+        const passed = if (result) |_| true else |_| false;
+        rec.endRun(passed and !s.rerun);
+        if (!passed and !s.rerun) rec.stopped = true;
+        rec.live = false;
+    };
     return .{ .result = result, .trace_hash = decide.mix(hash, outcome_word), .finding = finding };
 }
 
@@ -2815,15 +2924,27 @@ pub fn check(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Op
         // A forked child is not trapped.
         o.fork = false;
     }
+    // Recorded on one simulator, every run from its start.
+    const record_path = o.record_calls orelse recordCallsFromEnv();
+    const recorder: ?*rules.Recorder = if (record_path != null) try gpa.create(rules.Recorder) else null;
+    defer if (recorder) |r| gpa.destroy(r);
+    if (recorder) |r| {
+        r.* = .{};
+        o.workers = 1;
+        o.fork = false;
+        o.warm_restore = false;
+    }
     var config = simConfig(o);
     config.trace_caller = caller;
     const s = try Sim.create(gpa, config);
     defer s.destroy();
+    s.call_recorder = recorder;
     applySetup(s, o);
     // The shrunk token, for a security layer's emitter (seam 4).
     var shrunk: ShrinkReport = .{};
     if (o.shrink_report == null) o.shrink_report = &shrunk;
     const result = checkOn(gpa, s, body, o, caller);
+    if (recorder) |r| writeRecordedCalls(gpa, s, r, record_path.?);
     if (options.interleave_report) |r| r.* = .{ .several = s.runs_several, .interleaved = s.runs_interleaved };
     if (options.warm_report) |r| r.* = .{
         .restores = s.warm.restores,

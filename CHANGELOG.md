@@ -5,6 +5,48 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 184 (core: a check's operations recorded as expectations; plan4.md R4)
+
+Writing expectations for a test starts with knowing what the code does. A check can now write that down: with `Options.record_calls` set to a file (in tests, `TARDIS_RECORD_CALLS=<file>` for every check), it counts the operations its runs make and writes them as commented-out lines to copy into the test and edit.
+
+```zig
+// env.calls().expect(.create, .{ .path = "/always" }, .{ .at_least = 1, .at_most = 1 }); // tried 4 times in all
+// env.calls().expect(.open, .{ .path = "/missing" }, .{ .at_least = 0, .at_most = 0 }); // tried 4 times in all
+```
+
+**What it is** (`src/sim/rules.zig` `Recorder`, `Sim.zig`, `src/root.zig`). Experimental (docs/stability.md).
+- **A line is a match.** One kind of operation on one node and one path, host name or peer, with the fewest and the most that succeeded in one run. It counts exactly what an expectation with that match counts:
+  - a rename or a link counts in the line of each of its two paths;
+  - a handle's operations count under the path it was opened by;
+  - names a case-insensitive persona takes for the same are one line;
+  - a network kind has one line for all its operations and narrower ones by peer (a connect: peer and port; an accept: port).
+- **Which runs.** Every run of the check until one fails. The failing run, the shrinking after it, and a run made again to compare are not counted. A check with no run to count writes nothing.
+- **The file.** The first check of a process that records to a file replaces it; later ones add to it, each under a header naming the test.
+- **It changes no run.** It draws nothing, adds no trace event, and marks no step for the search. Recording runs the check on one worker, in this process, with no warm start.
+- **Without it,** an operation costs one more null check.
+
+**Not what plan4.md said.** Lines are not grouped by call site. Paths are written as seen, not as patterns: a path with `*` or `?` is marked, and a name the run chooses (the temporary file of `createFileAtomic`) makes a new line in every run. There are 256 lines at most, and the file says how many counts that left out. The loop form (`Simulation`) does not record.
+
+**Review.** A fresh reviewer found:
+- recording changed a run: a short-transfer rule registered while a stream transfer waited reached it (fixed);
+- a rename's line was false when pasted, since an expectation matches either path (now a line for each path);
+- a datagram receive's line matched every receive (now a line for all and one per peer);
+- names differing in case made two lines that each counted both;
+- the file of one check was added to another's stale file (now by file).
+
+A second reviewer, on the fixes, found one more way a recording touched the search (a send or receive completing with a rule on its kind and no expectation marked its step; fixed), and that a check whose first run failed wrote an empty file (it writes nothing now).
+
+Not done: no test registers a rule while recording, so the two fixes above are held by reading only; no test records network operations or system-call mode end to end. An operation on a handle the simulation's own code opened is left out.
+
+**Tested** (`src/tests/rules_test.zig`, and the recorder's own test in `rules.zig`):
+- a check's file has a line for each operation with the fewest and the most of one run, a failed open among them at 0;
+- those lines, as expectations in the same body, hold;
+- a run that fails is not counted, nor is the shrinking after it;
+- with faults on, the same run fails first with the same token, recorded or not;
+- a rename counts in the line of each path, the lines hold as expectations, and a second check adds to the file.
+
+**Verified** on top of revision 183: Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing; the same with `-Dsec`; Windows: 86 of 86 steps, 563 tests passed and 134 skipped; `zig fmt --check src build.zig test`.
+
 ## Revision 183 (core: answers for calls the simulation does not answer; plan4.md R3)
 
 In system-call mode a program's call that the simulation does not answer fails the run with `error.StraySyscall`: the run left the simulation. Some such calls are harmless and have one sensible answer for the test at hand, and a runtime makes them whether the test cares or not. A test can now give that answer.

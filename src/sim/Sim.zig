@@ -248,6 +248,9 @@ const Task = struct {
     /// The expectations this task's operation under way matched, counted
     /// if it succeeds (`expecting`; revision 182).
     expect_pending: u32 = 0,
+    /// While operations are recorded: the groups of the operation under
+    /// way, counted if it succeeds (as `expect_pending`).
+    rec_pending: rules_mod.Recorder.Pair = rules_mod.Recorder.nothing,
     /// A send or receive's expectations wait in `expect_pending` for the
     /// system call to decide (`expectHold`).
     expect_held: bool = false,
@@ -342,6 +345,9 @@ rules: rules_mod.Table = .{},
 /// Answers for calls the simulation does not answer (`Env.calls`,
 /// revision 183): cleared with the rules.
 strays: rules_mod.Strays = .{},
+/// Counts the operations of a check's runs (`Options.record_calls`,
+/// revision 184); the caller's.
+call_recorder: ?*rules_mod.Recorder = null,
 /// The file read or write the short rules may act on next
 /// (`rulesFailHandle`, `shortLen`; revision 178).
 rule_short: ?rules_mod.Table.Op = null,
@@ -552,6 +558,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.plan = .init(config.faults);
     s.rules = .{};
     s.strays = .{};
+    s.call_recorder = null;
     s.rule_short = null;
     s.expect_broken = null;
     assert(config.nodes >= 1 and config.nodes <= net_mod.nodes_limit);
@@ -969,6 +976,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.rule_draws = @splat(0);
     t.net_short_op = null;
     t.expect_pending = 0;
+    t.rec_pending = rules_mod.Recorder.nothing;
     t.expect_held = false;
     t.block = .none;
     t.cancelable_block = false;
@@ -3118,15 +3126,30 @@ fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
 // ---------------------------------------------------------------------------
 // Rules on operations (`rules.zig`, `Env.calls`; revision 177)
 
+/// The recorder, while it records a run.
+inline fn recording(s: *Sim) ?*rules_mod.Recorder {
+    const r = s.call_recorder orelse return null;
+    return if (r.live) r else null;
+}
+
 /// The matching context of an operation of `kind` by the running task, or
-/// null when no rule names the kind (the common case: no rule at all).
+/// null when no rule names the kind (the common case: no rule at all)
+/// and nothing records.
 fn ruleOp(s: *Sim, kind: rules_mod.Kind) ?rules_mod.Table.Op {
-    if (!s.rules.names(kind)) return null;
+    return s.ruleOpFor(kind, true);
+}
+
+/// `counts`: a rule's counts may change by this operation (false: it is
+/// made for the recording alone, which is no state of the run).
+fn ruleOpFor(s: *Sim, kind: rules_mod.Kind, counts: bool) ?rules_mod.Table.Op {
+    const named = s.rules.names(kind);
+    if (!named and s.recording() == null) return null;
     const t = &s.tasks[s.current];
     if (t.rules_quiet != 0 or t.harness) return null;
     // A rule's counts are state that later steps depend on: no step that
     // reaches one commutes with another, and no two such states merge.
-    s.touchGlobal();
+    // (A recording is no such state: it only counts.)
+    if (named and counts) s.touchGlobal();
     return .{ .kind = kind, .node = s.tasks[s.current].node, .fold = s.vfs.persona.caseInsensitive() };
 }
 
@@ -3209,12 +3232,14 @@ fn rulesDelayHandle(s: *Sim, kind: rules_mod.Kind, file: File) void {
 fn rulesFailHandle(s: *Sim, comptime E: type, kind: rules_mod.Kind, h: *const vfs_mod.Handle) ?E {
     var op = s.ruleOp(kind) orelse return null;
     op.handle_bits = h.rules;
+    op.rec = h.rec;
     if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
     s.expectPend(op);
     // A short transfer: kept for the read or write that follows with no
     // step between, which counts it against the short rules when it asks
     // for more than one byte (`shortLen`).
-    if (kind == .read or kind == .write) s.rule_short = op;
+    // (Only with a rule of the kind: a recording alone gives an `op` too.)
+    if ((kind == .read or kind == .write) and s.rules.names(kind)) s.rule_short = op;
     return null;
 }
 
@@ -3225,12 +3250,15 @@ fn ruleDraw(s: *Sim) rules_mod.Table.Draw {
 /// A file opened by `sub` from `dir`: which rules of handle kinds its path
 /// matches, kept on the handle.
 fn ruleMarkHandle(s: *Sim, value: u32, dir: Dir, sub: []const u8) void {
-    if (!s.rules.anyHandlePath()) return;
-    s.touchGlobal();
+    const marked = s.rules.anyHandlePath();
+    const rec = s.recording();
+    if (!marked and rec == null) return;
+    if (marked) s.touchGlobal();
     const h = s.vfs.handle(value) catch return;
     var buf: [512]u8 = undefined;
     const p = s.rulePathInto(&buf, dir, sub) orelse return;
-    h.rules = s.rules.handleBits(p, s.vfs.persona.caseInsensitive());
+    if (marked) h.rules = s.rules.handleBits(p, s.vfs.persona.caseInsensitive());
+    if (rec) |r| h.rec = r.pathGroup(s.tasks[s.current].node, p, s.vfs.persona.caseInsensitive());
 }
 
 /// The running task's count of the emulator's own operations under way
@@ -3288,6 +3316,9 @@ fn rulesAtLookup(s: *Sim, comptime E: type, name: []const u8) ?E {
 /// A stream send or receive about to begin, alone: a short rule that acts
 /// makes its first transfer that moves bytes move half.
 fn ruleShortNet(s: *Sim, kind: rules_mod.Kind, peer: anytype) void {
+    // Not for a recording alone: a short rule registered while this
+    // transfer waits does not reach it, recorded or not.
+    if (!s.rules.names(kind)) return;
     var op = s.ruleOp(kind) orelse return;
     op.peer_node = peer.node;
     op.port = peer.port;
@@ -3347,6 +3378,7 @@ pub fn addExpect(s: *Sim, kind: rules_mod.Kind, m: rules_mod.Match, e: rules_mod
 /// The running task's operation passed its fail point: the expectations
 /// it matches wait for it to succeed.
 fn expectPend(s: *Sim, op: rules_mod.Table.Op) void {
+    if (s.recording()) |r| s.tasks[s.current].rec_pending = r.note(op);
     if (s.rules.expects == 0) return;
     s.tasks[s.current].expect_pending |= s.rules.expectBits(op);
 }
@@ -3437,18 +3469,28 @@ inline fn expectAround(s: *Sim, comptime f: anytype, args: anytype) @typeInfo(@T
     // while the operation waits before its fail point (a rule's delay,
     // latency) counts it.
     const saved = s.tasks[s.current].expect_pending;
+    const saved_rec = s.tasks[s.current].rec_pending;
     s.tasks[s.current].expect_pending = 0;
+    s.tasks[s.current].rec_pending = rules_mod.Recorder.nothing;
     const r = @call(.auto, f, args);
     const t = &s.tasks[s.current];
     const bits = t.expect_pending;
+    const group = t.rec_pending;
     t.expect_pending = saved;
-    if (bits != 0) {
-        if (r) |_| s.expectCommit(bits) else |err| {
+    t.rec_pending = saved_rec;
+    if (bits != 0 or group[0] != rules_mod.Recorder.none or group[1] != rules_mod.Recorder.none) {
+        var succeeded = true;
+        if (r) |_| {} else |err| {
             // The end of a file is a read that succeeded with nothing, as
             // a positional read's 0 and a system call's are.
+            succeeded = false;
             if (comptime fault.hasError(@TypeOf(err), "EndOfStream")) {
-                if (err == error.EndOfStream) s.expectCommit(bits);
+                if (err == error.EndOfStream) succeeded = true;
             }
+        }
+        if (succeeded) {
+            if (bits != 0) s.expectCommit(bits);
+            if (s.recording()) |rec| rec.succeeded(group);
         }
     }
     return r;
@@ -3458,27 +3500,33 @@ inline fn expectAround(s: *Sim, comptime f: anytype, args: anytype) @typeInfo(@T
 /// for the call to say whether the program got it (a connected datagram
 /// socket drops what came from elsewhere). Returns what to give
 /// `expectRelease`.
-pub fn expectHold(s: *Sim) u32 {
+pub fn expectHold(s: *Sim) Held {
     const t = &s.tasks[s.current];
-    const saved = t.expect_pending;
+    const saved: Held = .{ .bits = t.expect_pending, .group = t.rec_pending };
     t.expect_pending = 0;
+    t.rec_pending = rules_mod.Recorder.nothing;
     t.expect_held = true;
     return saved;
 }
 
+pub const Held = struct { bits: u32, group: rules_mod.Recorder.Pair };
+
 /// ... and the call's word: `keep`, the operation counts.
-pub fn expectRelease(s: *Sim, saved: u32, keep: bool) void {
+pub fn expectRelease(s: *Sim, saved: Held, keep: bool) void {
     const t = &s.tasks[s.current];
     const bits = t.expect_pending;
-    t.expect_pending = saved;
+    const group = t.rec_pending;
+    t.expect_pending = saved.bits;
+    t.rec_pending = saved.group;
     t.expect_held = false;
     if (keep and bits != 0) s.expectCommit(bits);
+    if (keep) if (s.recording()) |rec| rec.succeeded(group);
 }
 
 /// A send or a receive completed: counted against the expectations it
 /// matches if it succeeded.
 fn expectOperation(s: *Sim, operation: Io.Operation, result: Io.Operation.Result) void {
-    if (s.rules.expects == 0) return;
+    if (s.rules.expects == 0 and s.recording() == null) return;
     const kind: rules_mod.Kind, const peer: Peer = switch (operation) {
         .net_read => |op| blk: {
             _ = result.net_read catch return;
@@ -3500,12 +3548,18 @@ fn expectOperation(s: *Sim, operation: Io.Operation, result: Io.Operation.Result
         },
         else => return,
     };
-    var o = s.ruleOp(kind) orelse return;
+    // Without expectations nothing of the run's is counted here, as when
+    // nothing records.
+    var o = s.ruleOpFor(kind, s.rules.expects != 0) orelse return;
     o.peer_node = peer.node;
     o.port = peer.port;
-    const bits = s.rules.expectBits(o);
-    if (bits == 0) return;
     const t = &s.tasks[s.current];
+    if (s.recording()) |rec| {
+        const group = rec.note(o);
+        if (t.expect_held) t.rec_pending = group else rec.succeeded(group);
+    }
+    const bits = if (s.rules.expects == 0) 0 else s.rules.expectBits(o);
+    if (bits == 0) return;
     if (t.expect_held) t.expect_pending |= bits else s.expectCommit(bits);
 }
 

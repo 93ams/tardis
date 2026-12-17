@@ -155,4 +155,5 @@ Free to change in any release, and marked "Experimental
 - rules and expectations on operations (`Env.calls`, `tardis.rules`,
   `CallKind`, `CallMatch`, `CallCount`, `CallExpect`, `CallAfter`,
   `Error.ExpectationFailed`), and answers for stray calls
-  (`Calls.strayReturns`, `Calls.strayFile`).
+  (`Calls.strayReturns`, `Calls.strayFile`), and recording a check's
+  operations (`Options.record_calls`).

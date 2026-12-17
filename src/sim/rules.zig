@@ -323,6 +323,8 @@ pub const Table = struct {
         peer_node: ?u8 = null,
         port: ?u16 = null,
         fold: bool = false,
+        /// For handle kinds, while operations are recorded: `Handle.rec`.
+        rec: u16 = Recorder.none,
     };
 
     /// Where a rule's chance is drawn: the decider, and the running task's
@@ -431,6 +433,288 @@ pub const Table = struct {
         return buf[0..w.end];
     }
 };
+
+/// The operations a check's runs made, in groups, to write as
+/// expectations a test can start from (`Options.record_calls`; plan4.md
+/// R4, revision 184). It only counts: no draw, no trace event, no step
+/// of the search depends on it.
+pub const Recorder = struct {
+    pub const max = 256;
+    pub const none: u16 = 0xffff;
+    /// The groups one operation counts in.
+    pub const Pair = [2]u16;
+    pub const nothing: Pair = .{ none, none };
+
+    /// What one written line matches, exactly as an expectation with that
+    /// match would: operations of one kind on one node, and of them
+    /// - file kinds: those that name this path (a rename or a link names
+    ///   two, and counts in the group of each; a handle's is the one it
+    ///   was opened by), compared as the persona compares names;
+    /// - `.lookup`: those of this host name;
+    /// - network kinds: all of them (no peer, no port), or those with
+    ///   this peer (a connect: and this port), or an accept on this port.
+    pub const Group = struct {
+        kind: Kind,
+        node: u8,
+        peer_node: ?u8 = null,
+        port: ?u16 = null,
+        has_path: bool = false,
+        path_len: u8 = 0,
+        path_buf: [path_max]u8 = undefined,
+        /// This run's: those that passed their fail point (a send or a
+        /// receive: those that completed), and those of them that
+        /// succeeded.
+        tried: u32 = 0,
+        ok: u32 = 0,
+        /// The runs kept: all tried, and the fewest and the most that
+        /// succeeded in one.
+        tried_all: u64 = 0,
+        least: u32 = 0,
+        most: u32 = 0,
+
+        pub fn path(g: *const Group) ?[]const u8 {
+            return if (g.has_path) g.path_buf[0..g.path_len] else null;
+        }
+    };
+
+    groups: [max]Group = undefined,
+    len: u16 = 0,
+    /// Runs kept (`endRun`).
+    runs: u32 = 0,
+    /// Counts left out: the table was full, or the path was unknown or
+    /// longer than 255 bytes.
+    dropped: u64 = 0,
+    /// Those of the run under way.
+    dropped_run: u64 = 0,
+    /// A run to record is under way.
+    live: bool = false,
+    /// A run failed: nothing more is recorded.
+    stopped: bool = false,
+
+    fn isNet(k: Kind) bool {
+        return switch (k) {
+            .connect, .accept, .send, .recv => true,
+            else => false,
+        };
+    }
+
+    fn same(a: ?[]const u8, b: ?[]const u8, fold: bool) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return if (fold) std.ascii.eqlIgnoreCase(a.?, b.?) else std.mem.eql(u8, a.?, b.?);
+    }
+
+    /// The group with this match, made if need be, counted as tried;
+    /// `none` when it cannot be held.
+    fn group(r: *Recorder, kind: Kind, node: u8, peer: ?u8, port: ?u16, p: ?[]const u8, fold: bool) u16 {
+        for (r.groups[0..r.len], 0..) |*g, i| {
+            if (g.kind == kind and g.node == node and g.peer_node == peer and g.port == port and same(g.path(), p, fold)) {
+                g.tried += 1;
+                return @intCast(i);
+            }
+        }
+        if (r.len == max or (if (p) |x| x.len else 0) > path_max) {
+            r.dropped_run += 1;
+            return none;
+        }
+        const g = &r.groups[r.len];
+        // A group first seen after a run without it: that run had none.
+        g.* = .{ .kind = kind, .node = node, .peer_node = peer, .port = port, .tried = 1, .least = if (r.runs == 0) std.math.maxInt(u32) else 0 };
+        if (p) |x| {
+            // `x` may be another group's own bytes (a handle's path).
+            std.mem.copyForwards(u8, g.path_buf[0..x.len], x);
+            g.path_len = @intCast(x.len);
+            g.has_path = true;
+        }
+        r.len += 1;
+        return r.len - 1;
+    }
+
+    /// The groups of `op`, which passed its fail point.
+    pub fn note(r: *Recorder, op: Table.Op) Pair {
+        if (isNet(op.kind)) {
+            const all = r.group(op.kind, op.node, null, null, null, false);
+            const narrow = switch (op.kind) {
+                .accept => if (op.port) |p| r.group(op.kind, op.node, null, p, null, false) else none,
+                .connect => if (op.peer_node != null and op.port != null) r.group(op.kind, op.node, op.peer_node, op.port, null, false) else none,
+                else => if (op.peer_node) |n| r.group(op.kind, op.node, n, null, null, false) else none,
+            };
+            return .{ all, narrow };
+        }
+        if (op.kind.onHandle()) {
+            if (op.rec >= r.len) {
+                r.dropped_run += 1;
+                return nothing;
+            }
+            return .{ r.group(op.kind, op.node, null, null, r.groups[op.rec].path(), op.fold), none };
+        }
+        const p = op.path orelse {
+            r.dropped_run += 1;
+            return nothing;
+        };
+        const first = r.group(op.kind, op.node, null, null, p, op.fold);
+        var second: u16 = none;
+        if (op.path2) |p2| {
+            if (!same(p, p2, op.fold)) second = r.group(op.kind, op.node, null, null, p2, op.fold);
+        }
+        return .{ first, second };
+    }
+
+    /// An operation `note` gave `pair` for succeeded.
+    pub fn succeeded(r: *Recorder, pair: Pair) void {
+        for (pair) |g| {
+            if (g < r.len) r.groups[g].ok += 1;
+        }
+    }
+
+    /// A group of a file kind with this path on this node (the open that
+    /// has just been noted), for the handle it gave.
+    pub fn pathGroup(r: *const Recorder, node: u8, p: []const u8, fold: bool) u16 {
+        for (r.groups[0..r.len], 0..) |*g, i| {
+            if (g.node == node and g.kind != .lookup and g.has_path and same(g.path(), p, fold)) return @intCast(i);
+        }
+        return none;
+    }
+
+    /// The run ended. `keep`: its counts join the recording (a run that
+    /// failed, or one made again to compare, does not).
+    pub fn endRun(r: *Recorder, keep: bool) void {
+        for (r.groups[0..r.len]) |*g| {
+            if (keep) {
+                g.tried_all += g.tried;
+                g.least = @min(g.least, g.ok);
+                g.most = @max(g.most, g.ok);
+            }
+            g.tried = 0;
+            g.ok = 0;
+        }
+        if (keep) {
+            r.runs += 1;
+            r.dropped += r.dropped_run;
+        }
+        r.dropped_run = 0;
+    }
+
+    fn quoted(w: *std.Io.Writer, text: []const u8) !void {
+        try w.writeByte('"');
+        for (text) |c| switch (c) {
+            '"', '\\' => try w.print("\\{c}", .{c}),
+            0x20, 0x21, 0x23...0x5b, 0x5d...0x7e => try w.writeByte(c),
+            else => try w.print("\\x{x:0>2}", .{c}),
+        };
+        try w.writeByte('"');
+    }
+
+    /// The recording, as source text: a comment that says what it is,
+    /// then one commented-out `expect` line for each group.
+    pub fn print(r: *const Recorder, w: *std.Io.Writer, who: []const u8) !void {
+        try w.print(
+            \\// Operations recorded by TARDIS for {s}: {d} run{s} that passed.
+            \\// A line expects what was seen: `at_least` and `at_most` are the fewest and
+            \\// the most operations that succeeded in one run. Copy the lines a test should
+            \\// hold to into its body, before the code under test, and edit them (one run
+            \\// holds 32 rules and expectations). The same kind and match make a failure:
+            \\//   env.calls().fail(.sync, .{{ .path = "/data/wal" }}, error.InputOutput, .{{}});
+            \\
+        , .{ who, r.runs, if (r.runs == 1) "" else "s" });
+        if (r.stopped) try w.writeAll("// A run failed: it and the runs after it are not counted.\n");
+        if (r.dropped != 0) try w.print("// {d} count(s) are left out: more than {d} lines, or a path unknown or over {d} bytes.\n", .{ r.dropped, max, path_max });
+        var several = false;
+        for (r.groups[0..r.len]) |*g| {
+            if (g.node != r.groups[0].node) several = true;
+        }
+        for (r.groups[0..r.len]) |*g| {
+            if (g.tried_all == 0) continue;
+            try w.print("// env.calls().expect(.{s}, .{{", .{@tagName(g.kind)});
+            var first = true;
+            var pattern = false;
+            if (g.path()) |p| {
+                try w.print(" .{s} = ", .{if (g.kind == .lookup) "host" else "path"});
+                try quoted(w, p);
+                pattern = std.mem.indexOfAny(u8, p, "*?") != null;
+                first = false;
+            }
+            if (several) {
+                try w.print("{s} .node = {d}", .{ if (first) "" else ",", g.node });
+                first = false;
+            }
+            if (g.peer_node) |n| {
+                try w.print("{s} .peer_node = {d}", .{ if (first) "" else ",", n });
+                first = false;
+            }
+            if (g.port) |n| {
+                try w.print("{s} .port = {d}", .{ if (first) "" else ",", n });
+                first = false;
+            }
+            try w.print("{s}}}, .{{ .at_least = {d}, .at_most = {d} }});", .{ if (first) "" else " ", g.least, g.most });
+            // A send or a receive is only seen when it completes.
+            if (g.kind != .send and g.kind != .recv) try w.print(" // tried {d} time{s} in all", .{ g.tried_all, if (g.tried_all == 1) "" else "s" });
+            if (pattern) try w.writeAll(" // its * or ? is a pattern's here: it may match more");
+            try w.writeByte('\n');
+        }
+    }
+};
+
+test "recorder: groups, the fewest and the most in one run, and the text (revision 184)" {
+    const r = try std.testing.allocator.create(Recorder);
+    defer std.testing.allocator.destroy(r);
+    r.* = .{};
+    // Run 1: a file created, written twice (once failing), and renamed.
+    const c = r.note(.{ .kind = .create, .node = 0, .path = "/a" });
+    r.succeeded(c);
+    const h = r.pathGroup(0, "/a", false);
+    try std.testing.expectEqual(c[0], h);
+    r.succeeded(r.note(.{ .kind = .write, .node = 0, .rec = h }));
+    _ = r.note(.{ .kind = .write, .node = 0, .rec = h });
+    r.succeeded(r.note(.{ .kind = .rename, .node = 0, .path = "/a", .path2 = "/b \"x\"" }));
+    // A handle whose path is unknown is left out.
+    try std.testing.expectEqual(Recorder.nothing, r.note(.{ .kind = .read, .node = 0 }));
+    r.endRun(true);
+    // Run 2: the file created only, and a connection, first seen now.
+    r.succeeded(r.note(.{ .kind = .create, .node = 0, .path = "/a" }));
+    r.succeeded(r.note(.{ .kind = .connect, .node = 0, .peer_node = 1, .port = 80 }));
+    r.succeeded(r.note(.{ .kind = .send, .node = 0, .peer_node = 1, .port = 4000 }));
+    r.succeeded(r.note(.{ .kind = .send, .node = 0, .peer_node = 1, .port = 4001 }));
+    // A datagram receive knows no peer: in the line for all of them only.
+    r.succeeded(r.note(.{ .kind = .recv, .node = 0, .port = 53 }));
+    r.succeeded(r.note(.{ .kind = .recv, .node = 0, .peer_node = 1, .port = 4000 }));
+    // Names a persona takes for the same are one group; a rename onto
+    // itself counts once.
+    const upper = r.note(.{ .kind = .stat, .node = 0, .path = "/X?", .fold = true });
+    try std.testing.expectEqual(upper, r.note(.{ .kind = .stat, .node = 0, .path = "/x?", .fold = true }));
+    try std.testing.expectEqual(Recorder.none, r.note(.{ .kind = .rename, .node = 0, .path = "/q", .path2 = "/q" })[1]);
+    r.endRun(true);
+    // A run that is not kept changes nothing.
+    r.succeeded(r.note(.{ .kind = .create, .node = 0, .path = "/a" }));
+    r.succeeded(r.note(.{ .kind = .create, .node = 0, .path = "/a" }));
+    r.succeeded(r.note(.{ .kind = .lookup, .node = 0, .path = "db" }));
+    r.endRun(false);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try r.print(&out.writer, "a test");
+    const text = out.written();
+    const lines = [_][]const u8{
+        "for a test: 2 runs that passed.",
+        "// 1 count(s) are left out",
+        "// env.calls().expect(.create, .{ .path = \"/a\" }, .{ .at_least = 1, .at_most = 1 }); // tried 2 times in all\n",
+        "// env.calls().expect(.write, .{ .path = \"/a\" }, .{ .at_least = 0, .at_most = 1 }); // tried 2 times in all\n",
+        "// env.calls().expect(.rename, .{ .path = \"/a\" }, .{ .at_least = 0, .at_most = 1 }); // tried 1 time in all\n",
+        "// env.calls().expect(.rename, .{ .path = \"/b \\\"x\\\"\" }, .{ .at_least = 0, .at_most = 1 }); // tried 1 time in all\n",
+        "// env.calls().expect(.connect, .{}, .{ .at_least = 0, .at_most = 1 }); // tried 1 time in all\n",
+        "// env.calls().expect(.connect, .{ .peer_node = 1, .port = 80 }, .{ .at_least = 0, .at_most = 1 }); // tried 1 time in all\n",
+        "// env.calls().expect(.send, .{}, .{ .at_least = 0, .at_most = 2 });\n",
+        "// env.calls().expect(.send, .{ .peer_node = 1 }, .{ .at_least = 0, .at_most = 2 });\n",
+        "// env.calls().expect(.recv, .{}, .{ .at_least = 0, .at_most = 2 });\n",
+        "// env.calls().expect(.recv, .{ .peer_node = 1 }, .{ .at_least = 0, .at_most = 1 });\n",
+        "// env.calls().expect(.stat, .{ .path = \"/X?\" }, .{ .at_least = 0, .at_most = 0 }); // tried 2 times in all // its * or ? is a pattern's here: it may match more\n",
+    };
+    for (lines) |line| {
+        if (std.mem.indexOf(u8, text, line) == null) {
+            std.debug.print("missing: {s}\nin:\n{s}\n", .{ line, text });
+            return error.TestExpectedEqual;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, text, ".lookup") == null);
+}
 
 /// Answers for what the simulation does not answer in system-call mode
 /// (plan4.md R3, revision 183): a system call by its number, and a file

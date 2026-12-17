@@ -144,6 +144,7 @@ events, and prints two ways to run it again:
 | `TARDIS_EXPLORE=guided` | nothing: every `check` explores guided by coverage |
 | `TARDIS_PRESET=quick\|thorough\|nightly` | nothing: it sizes every `check` whose `iterations` is the default 100, written out or not (20, 1,000 or 10,000; `nightly` is also guided) |
 | `TARDIS_TRACE_DIR=<dir>` | nothing: a failing check that is reported writes a Chrome trace of the failing run and of the shrunk run there ([`docs/trace.md`](docs/trace.md)) |
+| `TARDIS_RECORD_CALLS=<file>` | nothing: every `check` writes the operations its runs made there, as `env.calls().expect(...)` lines to copy (`Options.record_calls`) |
 | `TARDIS_REPLAY_COMMAND=<command>` | nothing: replay lines end in it, not in `zig build test`; a build script sets it on a run step ([`docs/reproducing.md`](docs/reproducing.md)) |
 | `TARDIS_REPLAY_FUZZY=2` | with `TARDIS_REPLAY`: if the token no longer fails because the code now draws a little differently, try it with its decisions moved by up to 2 draws |
 

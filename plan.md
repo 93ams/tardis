@@ -862,6 +862,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 183: answers for stray calls.** In system-call mode, `env.calls().strayReturns(number, value)` answers a system call the simulation does not, and `strayFile(path, contents)` an open for reading under `/proc`, `/sys` or `/dev`; the kernel is never asked and the harness's own calls never match (plan4.md R3).
 
+**Revision 184: a check's operations, recorded.** `Options.record_calls` (`TARDIS_RECORD_CALLS=<file>` in tests) writes the operations a check's runs made as commented-out `env.calls().expect(...)` lines, each with the fewest and the most that succeeded in one run; recording changes no run (plan4.md R4).
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.

@@ -790,3 +790,154 @@ test "stray answers: what no rule answers still fails the run, and a rule ends w
     try testing.expectError(error.StraySyscall, tardis.check(testing.allocator, rawStrayWrite, o));
     try testing.expectError(error.StraySyscall, tardis.check(testing.allocator, rawStrayNextRun, o));
 }
+
+// ---------------------------------------------------------------------------
+// Recording the operations a check makes (revision 184)
+
+fn recordedBody(env: *tardis.Env) !void {
+    try env.dir.writeFile(env.io, .{ .sub_path = "always", .data = "x" });
+    // Every other run: a second file, read back.
+    if (env.iteration % 2 == 1) {
+        try env.dir.writeFile(env.io, .{ .sub_path = "sometimes", .data = "yy" });
+        var buf: [8]u8 = undefined;
+        _ = try env.dir.readFile(env.io, "sometimes", &buf);
+    }
+    // An open that fails is tried, and does not succeed.
+    if (env.dir.openFile(env.io, "missing", .{})) |f| f.close(env.io) else |_| {}
+}
+
+fn recordedText(gpa: std.mem.Allocator, tmp: *const testing.TmpDir, buf: []u8) ![]u8 {
+    const path = try std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/calls.zig", .{&tmp.sub_path});
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(1 << 20));
+}
+
+test "recorder: a check's operations are written as expectations, the fewest and the most of one run" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/calls.zig", .{&tmp.sub_path});
+    const no_faults: tardis.FaultOptions = .{ .io_error_ppm = 0, .short_io_ppm = 0 };
+    try tardis.check(testing.allocator, recordedBody, .{ .iterations = 4, .faults = no_faults, .record_calls = path });
+    var buf2: [128]u8 = undefined;
+    const text = try recordedText(testing.allocator, &tmp, &buf2);
+    defer testing.allocator.free(text);
+    const lines = [_][]const u8{
+        ": 4 runs that passed.",
+        "// env.calls().expect(.create, .{ .path = \"/always\" }, .{ .at_least = 1, .at_most = 1 }); // tried 4 times in all\n",
+        "// env.calls().expect(.write, .{ .path = \"/always\" }, .{ .at_least = 1, .at_most = 1 }); // tried 4 times in all\n",
+        "// env.calls().expect(.create, .{ .path = \"/sometimes\" }, .{ .at_least = 0, .at_most = 1 }); // tried 2 times in all\n",
+        "// env.calls().expect(.open, .{ .path = \"/sometimes\" }, .{ .at_least = 0, .at_most = 1 }); // tried 2 times in all\n",
+        "// env.calls().expect(.open, .{ .path = \"/missing\" }, .{ .at_least = 0, .at_most = 0 }); // tried 4 times in all\n",
+    };
+    for (lines) |line| {
+        if (std.mem.indexOf(u8, text, line) == null) {
+            std.debug.print("missing: {s}\nin:\n{s}\n", .{ line, text });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+fn recordedExpecting(env: *tardis.Env) !void {
+    // What the recording said of `recordedBody`, as a test would paste it.
+    env.calls().expect(.create, .{ .path = "/always" }, .{ .at_least = 1, .at_most = 1 });
+    env.calls().expect(.write, .{ .path = "/always" }, .{ .at_least = 1, .at_most = 1 });
+    env.calls().expect(.create, .{ .path = "/sometimes" }, .{ .at_least = 0, .at_most = 1 });
+    env.calls().expect(.open, .{ .path = "/sometimes" }, .{ .at_least = 0, .at_most = 1 });
+    env.calls().expect(.open, .{ .path = "/missing" }, .{ .at_least = 0, .at_most = 0 });
+    try recordedBody(env);
+}
+
+test "recorder: the lines it writes hold for the check they were recorded from" {
+    const no_faults: tardis.FaultOptions = .{ .io_error_ppm = 0, .short_io_ppm = 0 };
+    try tardis.check(testing.allocator, recordedExpecting, .{ .iterations = 4, .faults = no_faults });
+}
+
+fn recordedFailing(env: *tardis.Env) !void {
+    try env.dir.writeFile(env.io, .{ .sub_path = "f", .data = "x" });
+    if (env.iteration == 2) {
+        try env.dir.writeFile(env.io, .{ .sub_path = "late", .data = "x" });
+        return error.Boom;
+    }
+}
+
+test "recorder: a run that fails is not counted, nor is the shrinking after it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/calls.zig", .{&tmp.sub_path});
+    const no_faults: tardis.FaultOptions = .{ .io_error_ppm = 0, .short_io_ppm = 0 };
+    try testing.expectError(error.Boom, tardis.check(testing.allocator, recordedFailing, .{ .iterations = 5, .faults = no_faults, .report = false, .record_calls = path }));
+    var buf2: [128]u8 = undefined;
+    const text = try recordedText(testing.allocator, &tmp, &buf2);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, ": 2 runs that passed.") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "// A run failed") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"/f\" }, .{ .at_least = 1, .at_most = 1 }); // tried 2 times in all") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "/late") == null);
+}
+
+fn recordedFaulty(env: *tardis.Env) !void {
+    try env.dir.writeFile(env.io, .{ .sub_path = "n", .data = "abc" });
+    var buf: [8]u8 = undefined;
+    _ = try env.dir.readFile(env.io, "n", &buf);
+    _ = try env.fuzz(u32);
+}
+
+test "recorder: the same run fails first, with the same token, recorded or not" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/calls.zig", .{&tmp.sub_path});
+    // With faults on: the same runs fail or pass, at the same seed.
+    var plain: tardis.ShrinkReport = .{};
+    var recorded: tardis.ShrinkReport = .{};
+    const a = tardis.check(testing.allocator, recordedFaulty, .{ .iterations = 200, .report = false, .shrink_report = &plain });
+    const b = tardis.check(testing.allocator, recordedFaulty, .{ .iterations = 200, .report = false, .shrink_report = &recorded, .record_calls = path });
+    const ea: ?anyerror = if (a) |_| null else |e| e;
+    const eb: ?anyerror = if (b) |_| null else |e| e;
+    try testing.expectEqual(ea, eb);
+    try testing.expectEqualStrings(plain.token(), recorded.token());
+}
+
+fn recordedRenames(env: *tardis.Env) !void {
+    // A log rotated: "log" is a rename's source, then another's destination.
+    try env.dir.writeFile(env.io, .{ .sub_path = "log", .data = "1" });
+    try env.dir.rename("log", env.dir, "log.1", env.io);
+    try env.dir.writeFile(env.io, .{ .sub_path = "log.tmp", .data = "2" });
+    try env.dir.rename("log.tmp", env.dir, "log", env.io);
+}
+
+fn recordedRenamesExpecting(env: *tardis.Env) !void {
+    env.calls().expect(.rename, .{ .path = "/log" }, .{ .at_least = 2, .at_most = 2 });
+    env.calls().expect(.rename, .{ .path = "/log.1" }, .{ .at_least = 1, .at_most = 1 });
+    env.calls().expect(.rename, .{ .path = "/log.tmp" }, .{ .at_least = 1, .at_most = 1 });
+    try recordedRenames(env);
+}
+
+test "recorder: a rename counts in the line of each of its paths, as an expectation counts it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/calls.zig", .{&tmp.sub_path});
+    const no_faults: tardis.FaultOptions = .{ .io_error_ppm = 0, .short_io_ppm = 0 };
+    try tardis.check(testing.allocator, recordedRenames, .{ .iterations = 2, .faults = no_faults, .record_calls = path });
+    // A second check to the same file adds to it.
+    try tardis.check(testing.allocator, recordedRenames, .{ .iterations = 3, .faults = no_faults, .record_calls = path });
+    var buf2: [128]u8 = undefined;
+    const text = try recordedText(testing.allocator, &tmp, &buf2);
+    defer testing.allocator.free(text);
+    const lines = [_][]const u8{
+        ": 2 runs that passed.",
+        ": 3 runs that passed.",
+        "// env.calls().expect(.rename, .{ .path = \"/log\" }, .{ .at_least = 2, .at_most = 2 }); // tried 4 times in all\n",
+        "// env.calls().expect(.rename, .{ .path = \"/log.1\" }, .{ .at_least = 1, .at_most = 1 }); // tried 2 times in all\n",
+        "// env.calls().expect(.rename, .{ .path = \"/log.tmp\" }, .{ .at_least = 1, .at_most = 1 }); // tried 3 times in all\n",
+    };
+    for (lines) |line| {
+        if (std.mem.indexOf(u8, text, line) == null) {
+            std.debug.print("missing: {s}\nin:\n{s}\n", .{ line, text });
+            return error.TestExpectedEqual;
+        }
+    }
+    try tardis.check(testing.allocator, recordedRenamesExpecting, .{ .iterations = 2, .faults = no_faults });
+}

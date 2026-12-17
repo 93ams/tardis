@@ -247,6 +247,10 @@ pub const Handle = struct {
     /// The rules (`rules.zig`) of handle kinds whose path matched the one
     /// this handle was opened by, one bit per rule (revision 177).
     rules: u32 = 0,
+    /// While a check's operations are recorded (`rules.Recorder`,
+    /// revision 184): the recorded group that holds the path this handle
+    /// was opened by.
+    rec: u16 = 0xffff,
     /// System-call mode: where a `getdents64` listing has got to (entries
     /// passed, first slot, stride).
     list: [3]u32 = @splat(0),
