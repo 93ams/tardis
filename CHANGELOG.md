@@ -5,6 +5,16 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 185 (tests: a rule registered while a check is recorded)
+
+Revision 184 fixed a case where recording changed a run, and no test held the fix: a short-transfer rule registered while a stream receive waited reached that receive only when the check was recorded.
+
+**Tested** (`src/tests/rules_test.zig`). A task waits in a receive; the body then registers `short(.recv)` and sends one line. The rule matches nothing, with and without `record_calls`. With the fix taken out (`ruleShortNet` without its check of the rules), the recorded check fails on its second run with a match counted. The same test reads the recorded file's network lines, which no test did: one line for all accepts, connects and sends, and one by peer for sends and receives.
+
+Not done: the other fix of revision 184's second review (a send or receive completing under a rule of its kind, with no expectation, marked its step for the search) has no test. It shows only in the exhaustive search, which does not record. No test records in system-call mode.
+
+**Verified** on top of revision 184: Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing; the same with `-Dsec`; Windows: 86 of 86 steps, 564 tests passed and 134 skipped, in Debug and in `-Doptimize=ReleaseSafe`; `zig fmt --check src build.zig test`.
+
 ## Revision 184 (core: a check's operations recorded as expectations; plan4.md R4)
 
 Writing expectations for a test starts with knowing what the code does. A check can now write that down: with `Options.record_calls` set to a file (in tests, `TARDIS_RECORD_CALLS=<file>` for every check), it counts the operations its runs make and writes them as commented-out lines to copy into the test and edit.

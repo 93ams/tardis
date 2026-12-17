@@ -941,3 +941,61 @@ test "recorder: a rename counts in the line of each of its paths, as an expectat
     }
     try tardis.check(testing.allocator, recordedRenamesExpecting, .{ .iterations = 2, .faults = no_faults });
 }
+
+fn readLine(io: Io, server: *Io.net.Server) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var r = stream.reader(io, &buf);
+    _ = r.interface.takeDelimiterInclusive('\n') catch return r.err orelse error.EndOfStream;
+}
+
+/// A receive that waits, then a rule registered, then the bytes: the rule
+/// does not reach the receive that began before it, so it matches nothing.
+fn recordedLateRule(env: *tardis.Env) !void {
+    const io = env.io;
+    var server = try (IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer server.deinit(io);
+    var f = try io.concurrent(readLine, .{ io, &server });
+    const stream = try (IpAddress{ .ip4 = .loopback(server.socket.address.ip4.port) }).connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    // The reader accepts and waits in its receive.
+    try io.sleep(.fromSeconds(1), .awake);
+    env.calls().short(.recv, .{}, .{});
+    var wbuf: [64]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    w.interface.writeAll("one line in one send\n") catch return w.err.?;
+    w.interface.flush() catch return w.err.?;
+    try f.await(io);
+    try testing.expectEqual(@as(u32, 0), env.sim.rules.rules[0].matched);
+}
+
+test "recorder: a rule registered while a receive waits does not reach it, recorded or not" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/calls.zig", .{&tmp.sub_path});
+    const o: tardis.Options = .{ .iterations = 20, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .preempt_ppm = 0 };
+    try tardis.check(testing.allocator, recordedLateRule, o);
+    var recorded = o;
+    recorded.record_calls = path;
+    try tardis.check(testing.allocator, recordedLateRule, recorded);
+    // The network operations are in the file: a line for all of a kind,
+    // and one by peer.
+    var buf2: [128]u8 = undefined;
+    const text = try recordedText(testing.allocator, &tmp, &buf2);
+    defer testing.allocator.free(text);
+    const lines = [_][]const u8{
+        "// env.calls().expect(.accept, .{}, .{ .at_least = 1, .at_most = 1 }); // tried 20 times in all\n",
+        "// env.calls().expect(.connect, .{}, .{ .at_least = 1, .at_most = 1 }); // tried 20 times in all\n",
+        "// env.calls().expect(.send, .{}, .{ .at_least = 1, .at_most = 1 });\n",
+        "// env.calls().expect(.send, .{ .peer_node = 0 }, .{ .at_least = 1, .at_most = 1 });\n",
+        "// env.calls().expect(.recv, .{ .peer_node = 0 }, .{ .at_least = 1, .at_most = 1 });\n",
+    };
+    for (lines) |line| {
+        if (std.mem.indexOf(u8, text, line) == null) {
+            std.debug.print("missing: {s}\nin:\n{s}\n", .{ line, text });
+            return error.TestExpectedEqual;
+        }
+    }
+}
