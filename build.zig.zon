@@ -39,8 +39,8 @@
         // on both at once, `zig build --fork=../termancy` uses a local
         // checkout in its place.
         .termancy = .{
-            .url = "git+https://github.com/93ams/termancy#1146f528dfe855e684109475a5b136220f91f950",
-            .hash = "termancy-0.1.0-8Kvz5jbBTwDFdS31nCAEezbBmZ5RVsjHRGeAxu_R6jwZ",
+            .url = "git+https://github.com/93ams/termancy#ebe609ea47927cae199510ed696fc90912541d3d",
+            .hash = "termancy-0.1.0-8Kvz5iVrUABIZF8SKDpkqlQI5OgRPVPdqKaLsPctDQU8",
             .lazy = true,
         },
         // SQLite 3.46.0's amalgamation, for `zig build test-sqlite -Dsqlite`
