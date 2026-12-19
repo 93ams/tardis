@@ -354,6 +354,7 @@ var saw_no_space: bool = false;
 var saw_written: bool = false;
 var saw_quota: bool = false;
 var saw_opened: bool = false;
+var saw_no_room_to_create: bool = false;
 
 fn drawn(env: *Env) !void {
     const io = env.io;
@@ -369,6 +370,7 @@ fn drawn(env: *Env) !void {
             }
         } else |err| switch (err) {
             error.ProcessFdQuotaExceeded => saw_quota = true,
+            error.NoSpaceLeft => saw_no_room_to_create = true,
             else => return err,
         }
     }
@@ -379,23 +381,63 @@ test "faults: no_space_ppm fails writes with NoSpaceLeft and fd_quota_ppm fails 
     saw_written = false;
     saw_quota = false;
     saw_opened = false;
+    saw_no_room_to_create = false;
     try tardis.check(gpa, drawn, .{ .iterations = 60, .faults = .{ .io_error_ppm = 0, .no_space_ppm = 300_000, .fd_quota_ppm = 300_000 } });
-    try testing.expect(saw_no_space and saw_written and saw_quota and saw_opened);
+    try testing.expect(saw_no_space and saw_written and saw_quota and saw_opened and saw_no_room_to_create);
 
     // Every time, with the class in every run.
     try tardis.check(gpa, struct {
         fn body(env: *Env) !void {
             try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.createFile(env.io, "f", .{}));
             try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.openDir(env.io, ".", .{}));
+            // The directories are made, and the open of the last refused.
+            try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.createDirPathOpen(env.io, "made/here", .{}));
+            try testing.expectEqual(Io.File.Kind.directory, (try env.dir.statFile(env.io, "made/here", .{})).kind);
         }
     }.body, .{ .iterations = 4, .swarm = false, .faults = .{ .fd_quota_ppm = 1_000_000 } });
     try tardis.check(gpa, struct {
         fn body(env: *Env) !void {
-            var f = try env.dir.createFile(env.io, "f", .{});
-            defer f.close(env.io);
-            try testing.expectError(error.NoSpaceLeft, f.writePositionalAll(env.io, "data", 0));
+            const io = env.io;
+            try env.seedFile("f", "");
+            try env.seedFile("d/kept", "");
+            var f = try env.dir.openFile(io, "f", .{ .mode = .read_write });
+            defer f.close(io);
+            try testing.expectError(error.NoSpaceLeft, f.writePositionalAll(io, "data", 0));
             // Nothing was written.
-            try testing.expectEqual(@as(u64, 0), (try f.stat(env.io)).size);
+            try testing.expectEqual(@as(u64, 0), (try f.stat(io)).size);
+            // Nor is a name made: a file, a directory, a link.
+            try testing.expectError(error.NoSpaceLeft, env.dir.createFile(io, "g", .{}));
+            try testing.expectError(error.NoSpaceLeft, env.dir.createFileAtomic(io, "h", .{}));
+            try testing.expectError(error.NoSpaceLeft, env.dir.createDir(io, "e", .default_dir));
+            try testing.expectError(error.NoSpaceLeft, env.dir.createDirPath(io, "e/e"));
+            try testing.expectError(error.NoSpaceLeft, env.dir.createDirPathOpen(io, "e/e", .{}));
+            try testing.expectError(error.NoSpaceLeft, env.dir.symLink(io, "f", "l", .{}));
+            try testing.expectError(error.NoSpaceLeft, env.dir.hardLink("f", env.dir, "f2", io, .{}));
+            // Nothing was made, an atomic create's temporary file
+            // neither: the root holds what was seeded.
+            {
+                var root = try env.dir.openDir(io, ".", .{ .iterate = true });
+                defer root.close(io);
+                var it = root.iterate();
+                var names: usize = 0;
+                while (try it.next(io)) |entry| {
+                    names += 1;
+                    try testing.expect(std.mem.eql(u8, entry.name, "f") or std.mem.eql(u8, entry.name, "d"));
+                }
+                try testing.expectEqual(@as(usize, 2), names);
+            }
+            // A name that is there takes no room: the create that opens
+            // it, the `mkdir -p` that finds it.
+            var again = try env.dir.createFile(io, "f", .{ .truncate = false });
+            again.close(io);
+            try env.dir.createDirPath(io, "d");
+            // Nor does opening, reading, renaming or deleting.
+            var buf: [4]u8 = undefined;
+            try testing.expectEqual(@as(usize, 0), (try env.dir.readFile(io, "d/kept", &buf)).len);
+            try env.dir.rename("f", env.dir, "d/f", io);
+            try env.dir.deleteFile(io, "d/kept");
+            var d = try env.dir.openDir(io, "d", .{});
+            d.close(io);
         }
     }.body, .{ .iterations = 4, .swarm = false, .faults = .{ .io_error_ppm = 0, .no_space_ppm = 1_000_000 } });
 }
@@ -432,4 +474,187 @@ fn byRule(env: *Env) !void {
 
 test "rules: ENOSPC, EMFILE, ENFILE and ELOOP injected at one operation of one path" {
     try tardis.check(gpa, byRule, .{ .iterations = 6, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}
+
+// ---------------------------------------------------------------------------
+// Sockets and pipes are descriptors too (revision 190)
+
+const IpAddress = Io.net.IpAddress;
+
+fn at(bytes: [4]u8, port: u16) IpAddress {
+    return .{ .ip4 = .{ .bytes = bytes, .port = port } };
+}
+
+fn socketsCount(env: *Env) !void {
+    const io = env.io;
+    const here = at(.{ 127, 0, 0, 1 }, 7000);
+    try fill(env, "f", 1);
+    env.setResourceLimits(.{ .open_files = 4 });
+    var server = try at(.{ 0, 0, 0, 0 }, 7000).listen(io, .{});
+    defer server.deinit(io);
+    var f = try env.dir.openFile(io, "f", .{});
+    const client = try here.connect(io, .{ .mode = .stream });
+    const served = try server.accept(io);
+    // A listener, a file and both ends of a connection: four. Nothing
+    // more of any kind.
+    try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.openFile(io, "f", .{}));
+    try testing.expectError(error.ProcessFdQuotaExceeded, here.connect(io, .{ .mode = .stream }));
+    try testing.expectError(error.ProcessFdQuotaExceeded, at(.{ 0, 0, 0, 0 }, 7001).listen(io, .{}));
+    try testing.expectError(error.ProcessFdQuotaExceeded, at(.{ 0, 0, 0, 0 }, 7002).bind(io, .{ .mode = .dgram }));
+    try testing.expectError(error.ProcessFdQuotaExceeded, server.accept(io));
+    // A refused listen took no port.
+    served.close(io);
+    const again = try at(.{ 0, 0, 0, 0 }, 7001).listen(io, .{});
+    again.socket.close(io);
+    // A connection that waits to be accepted is nobody's descriptor: the
+    // second client's is the fourth, the accept is refused, and the
+    // connection is still there once a file is closed.
+    const second = try here.connect(io, .{ .mode = .stream });
+    try testing.expectError(error.ProcessFdQuotaExceeded, server.accept(io));
+    f.close(io);
+    const served_second = try server.accept(io);
+    try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.openFile(io, "f", .{}));
+    served_second.close(io);
+    second.close(io);
+    client.close(io);
+    // A datagram socket counts as well.
+    const udp = try at(.{ 0, 0, 0, 0 }, 7002).bind(io, .{ .mode = .dgram });
+    f = try env.dir.openFile(io, "f", .{});
+    var g = try env.dir.openFile(io, "f", .{});
+    try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.openFile(io, "f", .{}));
+    udp.close(io);
+    var h = try env.dir.openFile(io, "f", .{});
+    h.close(io);
+    g.close(io);
+    f.close(io);
+    try testing.expectEqual(@as(u32, 0), env.sim.limits_hit);
+}
+
+test "resources: sockets count against the limit of open files, and a refused accept leaves the connection queued" {
+    try tardis.check(gpa, socketsCount, .{ .iterations = 12, .faults = no_faults });
+}
+
+fn acceptOne(io: Io, server: *Io.net.Server) !void {
+    const stream = try server.accept(io);
+    stream.close(io);
+}
+
+fn acceptInto(io: Io, server: *Io.net.Server, out: *?anyerror) void {
+    out.* = if (acceptOne(io, server)) |_| null else |err| err;
+}
+
+/// A task waits in `accept` below the limit; the node reaches the limit
+/// while it waits. The connection that then arrives is not accepted
+/// past the limit, and is still queued when there is room.
+fn acceptWhileOthersOpen(env: *Env) !void {
+    const io = env.io;
+    const here = at(.{ 127, 0, 0, 1 }, 7000);
+    try fill(env, "f", 1);
+    env.setResourceLimits(.{ .open_files = 3 });
+    var server = try at(.{ 0, 0, 0, 0 }, 7000).listen(io, .{});
+    defer server.deinit(io);
+    var got: ?anyerror = null;
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, acceptInto, .{ io, &server, &got });
+    var f = try env.dir.openFile(io, "f", .{});
+    const client = try here.connect(io, .{ .mode = .stream });
+    // The listener, the file and the client's end: three.
+    try group.await(io);
+    try testing.expectEqual(@as(?anyerror, error.ProcessFdQuotaExceeded), got);
+    f.close(io);
+    try acceptOne(io, &server);
+    client.close(io);
+}
+
+test "resources: an accept that waited is refused when the node reached its limit meanwhile, and the connection stays queued" {
+    try tardis.check(gpa, acceptWhileOthersOpen, .{ .iterations = 40, .faults = no_faults });
+}
+
+/// Reads its input to the end.
+fn drain(p: *tardis.Process) anyerror!u8 {
+    var rbuf: [16]u8 = undefined;
+    var r = p.stdin.readerStreaming(p.io, &rbuf);
+    _ = try r.interface.discardRemaining();
+    return 0;
+}
+
+fn pipesCount(env: *Env) !void {
+    const io = env.io;
+    try env.registerProgram("drain", drain);
+    try fill(env, "f", 1);
+    // Two pipes are four ends, the child's on this node too.
+    env.setResourceLimits(.{ .open_files = 3 });
+    try testing.expectError(error.ProcessFdQuotaExceeded, std.process.spawn(io, .{ .argv = &.{"drain"}, .stdin = .pipe, .stdout = .pipe }));
+    env.setResourceLimits(.{ .open_files = 4 });
+    var child = try std.process.spawn(io, .{ .argv = &.{"drain"}, .stdin = .pipe, .stdout = .pipe });
+    defer child.kill(io);
+    try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.openFile(io, "f", .{}));
+    // The child ends at the end of its input and takes its ends with it.
+    child.stdin.?.close(io);
+    child.stdin = null;
+    _ = try child.wait(io);
+    if (child.stdout) |out| {
+        out.close(io);
+        child.stdout = null;
+    }
+    // All four are gone: at a limit of one, one file opens.
+    env.setResourceLimits(.{ .open_files = 1 });
+    var f = try env.dir.openFile(io, "f", .{});
+    try testing.expectError(error.ProcessFdQuotaExceeded, env.dir.openFile(io, "f", .{}));
+    f.close(io);
+}
+
+test "resources: the ends of a child's pipes count against the limit of open files" {
+    try tardis.check(gpa, pipesCount, .{ .iterations = 12, .faults = no_faults });
+}
+
+// ---------------------------------------------------------------------------
+// A device with a size of its own (revision 190)
+
+fn deviceSize(env: *Env) !void {
+    const io = env.io;
+    try env.mountDevice("mnt/small", .{ .disk_pages = 2 });
+    try env.mountDevice("mnt/plain", .{});
+    env.setResourceLimits(.{ .disk_pages = 6 });
+    // The small device fills by itself.
+    try fill(env, "mnt/small/a", 2);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/small/b", 1));
+    try testing.expectError(error.NoSpaceLeft, env.dir.symLink(io, "a", "mnt/small/l", .{}));
+    // Its pages are not the node's: the root and a device with no size
+    // share the node's six.
+    try fill(env, "r", 4);
+    try fill(env, "mnt/plain/p", 2);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "r2", 1));
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/plain/q", 1));
+    // A delete makes room on the device it is on, and on no other.
+    try env.dir.deleteFile(io, "mnt/small/a");
+    try fill(env, "mnt/small/b", 2);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "r2", 1));
+    try env.dir.deleteFile(io, "mnt/plain/p");
+    try fill(env, "r2", 2);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/small/c", 1));
+    // Writing over a file's own pages takes no room on a full device.
+    {
+        var f = try env.dir.openFile(io, "mnt/small/b", .{ .mode = .read_write });
+        defer f.close(io);
+        const block: [page]u8 = @splat('y');
+        for (0..2) |i| try f.writePositionalAll(io, &block, i * page);
+        try testing.expectError(error.NoSpaceLeft, f.writePositionalAll(io, &block, 2 * page));
+    }
+    // With no limit on the node the device keeps its own, through a
+    // power loss too.
+    env.setResourceLimits(.{});
+    try fill(env, "r3", 8);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/small/c", 1));
+    try env.crashAndReboot(.power_loss);
+    // Whatever of the device's files the power loss left, it holds two
+    // pages and no more.
+    fill(env, "mnt/small/z", 2) catch |err| try testing.expectEqual(error.NoSpaceLeft, err);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/small/y", 1));
+    try testing.expectEqual(@as(u32, 0), env.sim.limits_hit);
+}
+
+test "resources: a mounted device with a size fills by itself, apart from the node's disk" {
+    try tardis.check(gpa, deviceSize, .{ .iterations = 12, .faults = no_faults });
 }

@@ -61,15 +61,18 @@ pub const FaultOptions = struct {
     /// messages). Datagrams only; a stream's bytes are the transport's to
     /// keep whole.
     datagram_corrupt_ppm: Ppm = 0,
-    /// Probability that a write to a file, or a clone into one, fails with
-    /// `NoSpaceLeft` (`ENOSPC`), nothing written, as on a disk that is full (swarm class
-    /// `resource`; revision 189). For a disk that fills as the code
+    /// Probability that a write to a file, a clone into one, or making a
+    /// name that is not there (a file, a directory, a symbolic or hard
+    /// link; an atomic create always) fails with
+    /// `NoSpaceLeft` (`ENOSPC`), nothing written or made, as on a disk
+    /// that is full (swarm class `resource`; revision 189, names since
+    /// 190). Not a rename or a delete. For a disk that fills as the code
     /// writes, and has room again when it deletes, see
     /// `Env.setResourceLimits`.
     no_space_ppm: Ppm = 0,
     /// Probability that opening or creating a file, opening a directory
-    /// (`openDir`; not `createDirPathOpen`), accepting a connection or
-    /// connecting fails with
+    /// (`openDir`, and `createDirPathOpen` once its directories are
+    /// made), accepting a connection or connecting fails with
     /// `ProcessFdQuotaExceeded` (`EMFILE`), as in a process at its limit
     /// of open files (swarm class `resource`).
     fd_quota_ppm: Ppm = 0,

@@ -5,6 +5,42 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 190 (core: what revision 189 left: sockets and pipes among open files, a device's own size, the rates at creates, a regressions file two programs can add to)
+
+Revision 189 listed what it did not do. Four of those are done here.
+
+- **Sockets and pipes are descriptors** (`vfs.ResourceHook.others`, `Vfs.openFilesFree`, `Sim.descriptorsFree`). `ResourceLimits.open_files` now counts the node's sockets and its ends of pipes with its files: a listener, a bound socket, each end of a connection once it is connected or accepted, both ends of each pipe to a child. A connection that waits to be accepted is nobody's. `listen`, `bind`, `connect` and `accept` at the limit fail with `ProcessFdQuotaExceeded`, a spawn that needs pipes too. An `accept` at the limit leaves the connection queued, as Linux does.
+- **A device's own size** (`DeviceOptions.disk_pages`). `env.mountDevice("mnt/usb", .{ .disk_pages = 4 })`: the device's files are counted against its size and not against the node's `disk_pages`; a device with no size is counted with the root's, as before. Experimental.
+- **`faults.no_space_ppm` at creates.** Making a file, a directory, a symbolic or a hard link now fails at the rate too, when the name is not there yet (an atomic create always: it makes a file of its own). A create that opens a file that exists, or a `createDirPath` of a directory that does, is not out of space: Linux looks the name up first.
+- **`faults.fd_quota_ppm` at `createDirPathOpen`**, once its directories are made: they stay, and the open is refused.
+- **The regressions file under a lock** (`Regressions.lock`, `merge`). A check that adds to the file first makes `<file>.lock` (an exclusive create, tried every 5 ms), then reads, adds, writes beside and renames, then removes the lock. Two test programs that fail at once lose no line. The holder writes a number of its own into the lock; one whose number has not changed for five seconds was left by a killed check and is removed.
+
+**Changed behaviour.** A check that sets `no_space_ppm` draws at creates now, so its runs are not the runs of revision 189 (the rate was added there, experimental). A check that sets neither rate and no limit draws and traces what it did. A test that set `open_files` and opened sockets or spawned with pipes now has them counted.
+
+**Not done.**
+- In system-call mode a socket counts from when it is bound or connected, so `EMFILE` comes from `bind`, `listen` or `connect` and not from `socket`; pipes, event and timer descriptors do not count.
+- `open_files` is still the node's, over all its tasks and programs.
+- A device with a size still shares the node's `files`. A refusal on a device and one on the node's disk share the one `resource limit reached` note a run gets for the disk.
+- No rate for a rename or a delete out of space; no rate for `ELOOP`.
+- A regression token is still run as written, not shrunk again; `Options.regressions` has no environment variable.
+
+**Review** (a fresh reviewer, on the diff). Fixed:
+- the limit of open files could be passed: `accept` and `connect` asked before they waited and held nothing, so a task that waited in `accept` below the limit took a connection after another task of the node had opened the last descriptor. Both ask again at the moment they take the socket; a refused `accept` leaves the connection queued;
+- a spawn counted one descriptor for a pipe handed to the child, which the count it was compared with never has (an end counts once, however many hold it): one too strict. Not counted now;
+- a waiter that gave a lock up removed whatever lock was there, a live holder's too, and wrote without one. A lock is given up only when the same holder's number stayed for five seconds, once, and the wait goes on;
+- `AccessDenied` making the lock was waited on for five seconds in a directory that cannot be written. It is tried for 200 ms (Windows answers so while a delete is pending) and then the check goes on without a lock;
+- `no_space_ppm` failed creates of names that were there (a `createDirPath` of a directory that exists, a create that opens a file), which no disk refuses;
+- `createDirPathOpen` refused by the rate left no `mkdir` in the trace for the directories it made; the rate's record named a create as a metadata operation;
+- tests that proved less than they said: the pipes test passed with three ends leaked (now at a limit of one); the device's overwrite truncated first (now written in place, with the next page refused); an atomic create's temporary file was looked for under the wrong name (the directory is listed now); nothing was read where the comment said so.
+
+Left as they are, and said in the comments and above: the system-call mode's errno at `bind` and `connect`; the lock's remaining race (two waiters that give the same dead holder up in the same instant); a spawn refused for its working directory's handle answers `SystemResources`, for its pipes `ProcessFdQuotaExceeded`.
+
+**Tests.**
+- `src/tests/resource_test.zig`: sockets of every kind at the limit, a refused listen taking no port, a queued connection kept through a refused `accept`; a task waiting in `accept` while the node reaches its limit; a child's pipes, and all four ends gone after it; a device that fills by itself, frees by itself, takes an overwrite when full, and keeps its size through a power loss; `no_space_ppm` at every kind of create, with nothing made and names that exist let through; `fd_quota_ppm` at `createDirPathOpen`.
+- `src/root.zig`: four threads adding twelve lines each to one file lose none; a writer waits for a lock that is held.
+
+**Verified** on the final sources. Windows: `zig build test` and `zig build test -Dsec` pass. Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries of `test`, `test-sec`, `test-cpp` and `test-edges`, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: 774 passed and 4 skipped plain, 759 passed and 19 skipped with `-Dsec`, none failed. `zig fmt --check` is clean. Not run: release builds, and the SQLite, CPython and Rust steps.
+
 ## Revision 189 (core: the system's resource limits, `ENOSPC`, `EMFILE` and `ELOOP`; a regressions file for `check`)
 
 Four things were asked for. Two were revision 187's and are not done again: `ioctl(FICLONE)` and the hard-link faults (`Env.mountDevice`, `tardis.cloneFile`, the `.hard_link` and `.clone` rule kinds), and schedule coverage for `Io.Group` and `Io.RwLock` (`tardis.sync`, `src/tests/sync_test.zig`). The other two had most of their parts already, and this revision adds what was missing.

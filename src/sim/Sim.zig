@@ -626,7 +626,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
         nodes_ready += 1;
     }
     for (s.nodes) |*n| n.vfs.limit_hook = .{ .ctx = s, .f = vfsLimitThunk };
-    for (s.nodes) |*n| n.vfs.resource_hook = .{ .ctx = s, .f = vfsResourceThunk };
+    for (s.nodes) |*n| n.vfs.resource_hook = .{ .ctx = s, .f = vfsResourceThunk, .others = vfsOthersThunk };
     s.vfs = &s.nodes[0].vfs;
     s.net = try .init(gpa, limits.net, config.nodes);
     errdefer s.net.deinit();
@@ -3150,7 +3150,7 @@ fn vfsLimitThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.LimitKind
 /// An operation was refused by a limit the test set: noted in the trace
 /// the first time in a run, for whoever reads it, and nothing more (it is
 /// the system's limit, not the simulation's).
-fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.ResourceKind) void {
+fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.ResourceKind, max: u64) void {
     const s: *Sim = @ptrCast(@alignCast(ctx));
     const bit = @as(u8, 1) << @backingInt(kind);
     if (s.resources_noted & bit != 0) return;
@@ -3158,13 +3158,60 @@ fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.Resour
     const node: NodeId = for (s.nodes, 0..) |*n, i| {
         if (&n.vfs == v) break @intCast(i);
     } else 0;
-    const max: u64 = switch (kind) {
-        .disk_pages => v.resources.disk_pages.?,
-        .files => v.resources.files.?,
-        .open_files => v.resources.open_files.?,
-        .symlink_hops => v.resources.symlink_hops.?,
-    };
     s.trace.record(s.now_ns, s.current, .note, node, @backingInt(kind), max, "resource limit reached");
+}
+
+/// What a node has open besides files and directories: its sockets (one
+/// not yet accepted is nobody's descriptor) and its ends of pipes. They
+/// count against `ResourceLimits.open_files` (revision 190).
+fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) u32 {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    const node: NodeId = for (s.nodes, 0..) |*n, i| {
+        if (&n.vfs == v) break @intCast(i);
+    } else return 0;
+    return s.net.openCountOn(node) + s.pipes.openEndsOn(node);
+}
+
+/// Whether the test's limit of open files lets the running task's node
+/// have `count` more descriptors that are not files: asked before a
+/// socket or a pipe is made. The error is the operation's own for a
+/// process at its limit, or `SystemResources` where it has none.
+fn descriptorsFree(s: *Sim, comptime E: type, count: u32) ?E {
+    s.vfs.openFilesFree(count) catch {
+        if (comptime fault.hasError(E, "ProcessFdQuotaExceeded")) return @field(E, "ProcessFdQuotaExceeded");
+        return @field(E, "SystemResources");
+    };
+    return null;
+}
+
+/// One draw of a rate of the resource class, where the operation has the
+/// error and the rate is set (so that a check that sets none draws what
+/// it drew before).
+fn resourceFault(s: *Sim, comptime E: type, comptime name: []const u8, ppm: decide.Ppm, op: fault.OpKind) ?E {
+    if (comptime fault.hasError(E, name)) {
+        if (ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chance(.fault, ppm)) {
+            s.record(.fault, @backingInt(op), 0, 0, name);
+            return @field(E, name);
+        }
+    }
+    return null;
+}
+
+/// `faults.no_space_ppm` at an operation that makes a name (a file, a
+/// directory, a link): the disk has no room for it. Asked after
+/// `injected`, with the operation's own kind. Not drawn when `sub_path`
+/// names something that is there (null: the operation makes a name of
+/// its own, an atomic create's temporary file): Linux looks the name
+/// up before it takes any room, so a create of a file that exists, or a
+/// `mkdir -p` of a directory that does, is never out of space.
+fn noSpace(s: *Sim, comptime E: type, dir: Dir, sub_path: ?[]const u8, op: fault.OpKind) ?E {
+    if (s.config.faults.no_space_ppm == 0) return null;
+    if (sub_path) |path| {
+        if (s.dirInode(dir)) |parent| {
+            if (s.vfs.lookupEx(parent, path, false)) |_| return null else |_| {}
+        } else |_| {}
+    }
+    return s.resourceFault(E, "NoSpaceLeft", s.config.faults.no_space_ppm, op);
 }
 
 fn netLimitThunk(ctx: *anyopaque, node: NodeId) void {
@@ -3202,18 +3249,8 @@ fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
     // 189): only where the operation has the error, and drawn only when
     // the rate is set.
     const f = &s.config.faults;
-    if (comptime fault.hasError(E, "NoSpaceLeft")) {
-        if (op == .write and f.no_space_ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chance(.fault, f.no_space_ppm)) {
-            s.record(.fault, @backingInt(op), 0, 0, "NoSpaceLeft");
-            return @field(E, "NoSpaceLeft");
-        }
-    }
-    if (comptime fault.hasError(E, "ProcessFdQuotaExceeded")) {
-        if ((op == .open or op == .accept or op == .connect) and f.fd_quota_ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chance(.fault, f.fd_quota_ppm)) {
-            s.record(.fault, @backingInt(op), 0, 0, "ProcessFdQuotaExceeded");
-            return @field(E, "ProcessFdQuotaExceeded");
-        }
-    }
+    if (op == .write) if (s.resourceFault(E, "NoSpaceLeft", f.no_space_ppm, op)) |e| return e;
+    if (op == .open or op == .accept or op == .connect) if (s.resourceFault(E, "ProcessFdQuotaExceeded", f.fd_quota_ppm, op)) |e| return e;
     s.rule_short = short;
     return null;
 }
@@ -4380,6 +4417,7 @@ fn dirCreateDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permis
     s.syncClock();
     if (s.rulesAtPath(E, .mkdir, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.noSpace(E, dir, sub_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     _ = s.vfs.makeDir(parent, sub_path) catch |err| return vfsError(E, err);
     s.record(.mkdir, 0, 0, 0, sub_path);
@@ -4394,6 +4432,7 @@ fn dirCreateDirPathRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, pe
     s.syncClock();
     if (s.rulesAtPath(E, .mkdir, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.noSpace(E, dir, sub_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const r = s.vfs.makePath(parent, sub_path) catch |err| return vfsError(E, err);
     s.record(.mkdir, 1, 0, 0, sub_path);
@@ -4413,8 +4452,15 @@ fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8
     s.syncClock();
     if (s.rulesAtPath(E, .mkdir, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.noSpace(E, dir, sub_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const r = s.vfs.makePath(parent, sub_path) catch |err| return vfsError(E, err);
+    // The directories are made and the open is refused, as `mkdir` and
+    // then `open` at the limit.
+    if (s.resourceFault(E, "ProcessFdQuotaExceeded", s.config.faults.fd_quota_ppm, .open)) |e| {
+        s.record(.mkdir, 1, 0, 0, sub_path);
+        return e;
+    }
     const h = s.vfs.openHandle(r.inode, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.mkdir, 2, h, 0, sub_path);
@@ -4492,6 +4538,7 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     s.syncClock();
     if (s.rulesAtPath(E, .create, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
+    if (s.noSpace(E, dir, sub_path, .open)) |e| return e;
     // An exclusive create of a file that exists fails as that.
     if (!options.exclusive) if (s.heldByAnother(E, dir, sub_path, true, true, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
@@ -4660,6 +4707,7 @@ fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8,
     s.syncClock();
     if (s.rulesAtPath(E, .create, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
+    if (s.noSpace(E, dir, null, .open)) |e| return e;
     const base = std.fs.path.basename(sub_path);
     const parent_path = sub_path[0 .. sub_path.len - base.len];
     var parent = s.dirInode(dir) catch |err| return vfsError(E, err);
@@ -5149,6 +5197,7 @@ fn netListenIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: 
     const node = s.currentNode();
     if (!net_mod.Net.isLocal(node, a.bytes)) return error.AddressUnavailable;
     const port = if (a.port == 0) s.net.ephemeralPort(node, false) orelse return error.AddressInUse else a.port;
+    if (s.descriptorsFree(E, 1)) |e| return e;
     const slot = try s.net.listen(node, port, options.kernel_backlog);
     const v = s.net.encode(slot);
     s.record(.net_listen, node, port, v, "");
@@ -5164,10 +5213,17 @@ fn netAcceptRaw(userdata: ?*anyopaque, server: ionet.Socket.Handle, options: ion
     const listening_port: ?u16 = if (!s.rules.names(.accept)) null else if (s.net.decode(handleValue(server))) |l| s.net.sockets[l].local_port else |_| null;
     if (s.rulesAtNet(E, .accept, null, listening_port, true)) |e| return e;
     if (s.injected(E, .accept)) |e| return e;
+    // Linux takes the descriptor number before it waits for a connection,
+    // and leaves the connection queued when there is none. Nothing holds
+    // a number here while the task waits, so it is asked again when a
+    // connection is there: what the node's other tasks opened meanwhile
+    // counts, and the limit is never passed.
+    if (s.descriptorsFree(E, 1)) |e| return e;
     while (true) {
         const l = s.net.decode(handleValue(server)) catch return error.SocketNotListening;
         const ls = &s.net.sockets[l];
         if (ls.kind != .listener or ls.shut_recv) return error.SocketNotListening;
+        if (ls.backlog_len != 0) if (s.descriptorsFree(E, 1)) |e| return e;
         if (s.net.popBacklog(l)) |sv| {
             const ss = &s.net.sockets[sv];
             const v = s.net.encode(sv);
@@ -5320,6 +5376,7 @@ pub fn bindStream(s: *Sim, address: ionet.IpAddress) ionet.IpAddress.BindError!i
     const node = s.currentNode();
     if (!net_mod.Net.isLocal(node, a.bytes)) return error.AddressUnavailable;
     const port = if (a.port == 0) s.net.ephemeralPort(node, false) orelse return error.AddressInUse else a.port;
+    if (s.descriptorsFree(E, 1)) |e| return e;
     const slot = try s.net.bindStream(node, port);
     const v = s.net.encode(slot);
     s.record(.net_bind, node, port, v, "stream");
@@ -5373,6 +5430,11 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
         s.last_connect_port = 0;
         return e;
     }
+    // A bound socket has its descriptor already.
+    if (from == null) if (s.descriptorsFree(E, 1)) |e| {
+        s.last_connect_port = 0;
+        return e;
+    };
     const deadline = s.deadlineFrom(options.timeout) orelse s.now_ns + s.config.net.connect_timeout_ns;
     s.record(.net_connect, src, dst, a.port, "syn");
     // The SYN and SYN-ACK need both directions; retransmits continue until
@@ -5397,6 +5459,12 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
         s.netDelay(); // RST
         s.record(.net_connect, src, dst, a.port, "refused");
         return error.ConnectionRefused;
+    };
+    // Asked again: the node's other tasks may have opened something
+    // while the SYN was out.
+    if (from == null) if (s.descriptorsFree(E, 1)) |e| {
+        s.last_connect_port = 0;
+        return e;
     };
     const c = s.net.establish(src, port, listener) catch |err| switch (err) {
         error.ConnectionRefused => {
@@ -5791,6 +5859,7 @@ fn netBindIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: io
     const node = s.currentNode();
     if (!net_mod.Net.isLocal(node, a.bytes)) return error.AddressUnavailable;
     const port = if (a.port == 0) s.net.ephemeralPort(node, true) orelse return error.AddressInUse else a.port;
+    if (s.descriptorsFree(E, 1)) |e| return e;
     const slot = try s.net.bind(node, port);
     const v = s.net.encode(slot);
     s.touchInbox(node, port);
@@ -6009,6 +6078,18 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     var child_end: [3]u32 = undefined;
     var parent_end: [3]?u32 = @splat(null);
     const streams = [3]std.process.SpawnOptions.StdIo{ options.stdin, options.stdout, options.stderr };
+    // The ends the streams need, both of each pipe (the child is on
+    // this node), against the test's limit of open files. A pipe handed
+    // over is the end it was: an end counts once, however many hold it.
+    var ends: u32 = 0;
+    for (streams) |io_opt| switch (io_opt) {
+        .pipe => ends += 2,
+        else => {},
+    };
+    if (ends != 0) if (s.descriptorsFree(E, ends)) |e| {
+        if (cwd != vfs_mod.root_handle_value) s.vfs.closeHandle(cwd);
+        return e;
+    };
     for (streams, 0..) |io_opt, i| {
         child_end[i] = switch (io_opt) {
             .inherit, .ignore => pipe_mod.null_value,
@@ -6355,6 +6436,7 @@ fn dirHardLinkRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8,
     if (s.rulesAtPaths(E, .link, new_dir, new_sub_path, .{ old_dir, old_sub_path })) |e| return e;
     if (s.rulesAtPaths(E, .hard_link, new_dir, new_sub_path, .{ old_dir, old_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.noSpace(E, new_dir, new_sub_path, .metadata)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
     const ino = s.vfs.lookupEx(old_parent, old_sub_path, options.follow_symlinks) catch |err| return vfsError(E, err);
@@ -6372,6 +6454,7 @@ fn fileHardLinkRaw(userdata: ?*anyopaque, file: File, new_dir: Dir, new_sub_path
     if (s.rulesAtPath(E, .link, new_dir, new_sub_path)) |e| return e;
     if (s.rulesAtPath(E, .hard_link, new_dir, new_sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.noSpace(E, new_dir, new_sub_path, .metadata)) |e| return e;
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     const ino = h.inode;
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
@@ -6470,6 +6553,7 @@ fn dirSymLinkRaw(userdata: ?*anyopaque, dir: Dir, target_path: []const u8, sym_l
     s.syncClock();
     if (s.rulesAtPath(E, .link, dir, sym_link_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.noSpace(E, dir, sym_link_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.vfs.symLink(parent, target_path, sym_link_path) catch |err| return vfsError(E, err);
     s.record(.fs_link, 0, 2, 0, sym_link_path);

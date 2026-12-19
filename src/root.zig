@@ -1247,10 +1247,19 @@ pub const Env = struct {
     /// truncation is never refused. A limit below what is in use (one
     /// lowered, or a power loss that brought a deleted file back)
     /// refuses the next new page, file or open and takes nothing away. The limits stay through a crash of the
-    /// node (the disk is the same disk) and end with the run. Sockets and
-    /// pipes are not counted among open files; a `.connect` or `.accept`
-    /// rule, or `faults.fd_quota_ppm`, fails those. In system-call mode
-    /// the program sees `ENOSPC`, `EMFILE` and `ELOOP`.
+    /// node (the disk is the same disk) and end with the run. The node's
+    /// sockets and its ends of pipes are descriptors too, and count
+    /// among `open_files` (revision 190): a listener, a bound socket,
+    /// each end of a connection once it is connected or accepted (one
+    /// that waits to be accepted is nobody's), both ends of a pipe to a
+    /// child. `open_files` is the node's, over all its tasks and
+    /// programs. A device mounted with a size of its own
+    /// (`DeviceOptions.disk_pages`) is not part of `disk_pages`; its
+    /// files are among `files`. In system-call mode the program sees
+    /// `ENOSPC`, `EMFILE` and `ELOOP`; there a socket counts from when
+    /// it is bound or connected, so `EMFILE` comes from `bind`, `listen`
+    /// or `connect` and not from `socket`, where Linux gives it, and
+    /// pipes, event and timer descriptors do not count.
     ///
     /// ```zig
     /// env.setResourceLimits(.{ .disk_pages = 16, .open_files = 8 });
@@ -3375,62 +3384,146 @@ const Regressions = struct {
 
     /// The check failed with `err`: its tokens are added to the file.
     fn keep(r: Regressions, gpa: Allocator, s: *const Sim, options: Options, err: anyerror) void {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(gpa);
-        // A file that cannot be read is left as it is.
-        const old = r.read(gpa) catch return;
-        defer if (old) |b| gpa.free(b);
-        out.appendSlice(gpa, old orelse header) catch return;
-        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') out.append(gpa, '\n') catch return;
-        const before = out.items.len;
-
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(gpa);
         if (options.keep_going) |log| {
-            for (log.slice()) |*e| r.add(gpa, &out, e.token(), e.persona, e.seed, &.{}, e.err);
+            for (log.slice()) |*e| lineFor(gpa, &lines, e.token(), e.persona, e.seed, &.{}, e.err);
         } else if (s.reported_len > 0) {
             // The first failure is the one the check reported and shrank.
             const f = &s.reported[0];
             const shrunk: []const u8 = if (options.shrink_report) |rep| rep.token() else "";
-            r.add(gpa, &out, shrunk, f.persona, f.seed, f.forcedSlice(), err);
+            lineFor(gpa, &lines, shrunk, f.persona, f.seed, f.forcedSlice(), err);
         }
-        if (out.items.len == before) return;
-
-        const cwd = std.Io.Dir.cwd();
-        if (std.fs.path.dirname(r.path)) |dir| cwd.createDirPath(r.io, dir) catch |e| {
-            std.debug.print("tardis: cannot create the directory of regressions {s} ({s})\n", .{ r.path, @errorName(e) });
-            return;
-        };
-        // Written whole beside it and renamed into place: a check killed
-        // here leaves the file as it was.
-        const tmp = std.fmt.allocPrint(gpa, "{s}.{x}.tmp", .{ r.path, std.hash.Wyhash.hash(@intFromPtr(out.items.ptr), out.items) }) catch return;
-        defer gpa.free(tmp);
-        cwd.writeFile(r.io, .{ .sub_path = tmp, .data = out.items }) catch |e| {
-            std.debug.print("tardis: cannot write regressions {s} ({s})\n", .{ tmp, @errorName(e) });
-            cwd.deleteFile(r.io, tmp) catch {};
-            return;
-        };
-        std.Io.Dir.rename(cwd, tmp, cwd, r.path, r.io) catch |e| {
-            std.debug.print("tardis: cannot replace regressions {s} ({s})\n", .{ r.path, @errorName(e) });
-            cwd.deleteFile(r.io, tmp) catch {};
-            return;
-        };
-        if (r.report) std.debug.print("tardis: kept in {s}: every later check runs it first (commit the file)\n", .{r.path});
+        if (lines.items.len == 0) return;
+        if (r.merge(gpa, lines.items) and r.report) std.debug.print("tardis: kept in {s}: every later check runs it first (commit the file)\n", .{r.path});
     }
 
-    /// Adds a line for `token` unless the file has it. A token that is
-    /// empty (the failure was not shrunk, or its token did not fit) or is
-    /// of another run gives way to the run as found: its seed with the
-    /// decisions it was given (`forced`: a guided run's).
-    fn add(r: Regressions, gpa: Allocator, out: *std.ArrayList(u8), token: []const u8, persona: Persona, seed: u64, forced: []const decide.Forced, err: anyerror) void {
-        _ = r;
+    /// A line for `token`. A token that is empty (the failure was not
+    /// shrunk, or its token did not fit) or is of another run gives way
+    /// to the run as found: its seed with the decisions it was given
+    /// (`forced`: a guided run's).
+    fn lineFor(gpa: Allocator, lines: *std.ArrayList(u8), token: []const u8, persona: Persona, seed: u64, forced: []const decide.Forced, err: anyerror) void {
         var prefix_buf: [96]u8 = undefined;
         const prefix = std.fmt.bufPrint(&prefix_buf, "{s}:0x{x:0>16}:", .{ @tagName(persona), seed }) catch return;
         var found_buf: [FailureLog.token_bytes_max]u8 = undefined;
         const text = if (token.len > 0 and std.mem.startsWith(u8, token, prefix)) token else (shrink.formatToken(&found_buf, @tagName(persona), seed, null, forced) orelse return);
-        var lines = std.mem.splitScalar(u8, out.items, '\n');
-        while (lines.next()) |line| {
-            if (tokenOf(line)) |have| if (std.mem.eql(u8, have, text)) return;
+        lines.print(gpa, "{s}  # error.{s}\n", .{ text, @errorName(err) }) catch return;
+    }
+
+    const lock_wait_ms = 5;
+    const lock_tries = 1000;
+
+    /// Takes the file's lock, `<path>.lock`, made as only one program
+    /// can make it: two test programs that fail at once add their lines
+    /// one after the other, and neither's is lost. The holder writes a
+    /// number of its own into it. False: the lock could not be made, and
+    /// the caller goes on without one, as checks did before there was
+    /// one.
+    ///
+    /// A lock whose number has not changed for five seconds was left by
+    /// a check that was killed: it is removed, once, and the wait goes
+    /// on. One that changes hands is in use, however long the queue.
+    /// (Two waiters that give the same dead holder up in the same
+    /// instant can still both go on: the second removes the first's new
+    /// lock. That needs a killed check and two failures within the time
+    /// of one read.)
+    fn lock(r: Regressions, path: []const u8) bool {
+        const cwd = std.Io.Dir.cwd();
+        var raw: [8]u8 = undefined;
+        r.io.random(&raw);
+        const mine = std.fmt.bytesToHex(raw, .lower);
+        var seen: [16]u8 = @splat(0);
+        var tries: u32 = 0;
+        var denied: u32 = 0;
+        var took_over = false;
+        while (true) {
+            if (cwd.createFile(r.io, path, .{ .exclusive = true })) |f| {
+                f.writePositionalAll(r.io, &mine, 0) catch {};
+                f.close(r.io);
+                return true;
+            } else |err| switch (err) {
+                error.PathAlreadyExists => {},
+                // Windows, while the last holder's delete is pending;
+                // or a directory that cannot be written, which is not
+                // waited for long.
+                error.AccessDenied => {
+                    denied += 1;
+                    if (denied > 40) return false;
+                },
+                else => return false,
+            }
+            const holder = r.lockHolder(path);
+            if (tries == 0 or !std.mem.eql(u8, &seen, &holder)) {
+                seen = holder;
+                tries = 0;
+            }
+            tries += 1;
+            if (tries >= lock_tries) {
+                if (took_over) return false;
+                took_over = true;
+                cwd.deleteFile(r.io, path) catch {};
+                tries = 0;
+                continue;
+            }
+            r.io.sleep(.fromMilliseconds(lock_wait_ms), .awake) catch return false;
         }
-        out.print(gpa, "{s}  # error.{s}\n", .{ text, @errorName(err) }) catch return;
+    }
+
+    /// The number in the lock file; zeroes when it has none yet or
+    /// cannot be read.
+    fn lockHolder(r: Regressions, path: []const u8) [16]u8 {
+        var buf: [16]u8 = @splat(0);
+        _ = std.Io.Dir.cwd().readFile(r.io, path, &buf) catch {};
+        return buf;
+    }
+
+    /// Adds each of `lines` whose token the file does not have. True
+    /// when the file was written.
+    fn merge(r: Regressions, gpa: Allocator, lines: []const u8) bool {
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(r.path)) |dir| cwd.createDirPath(r.io, dir) catch |e| {
+            std.debug.print("tardis: cannot create the directory of regressions {s} ({s})\n", .{ r.path, @errorName(e) });
+            return false;
+        };
+        const lock_path = std.fmt.allocPrint(gpa, "{s}.lock", .{r.path}) catch return false;
+        defer gpa.free(lock_path);
+        const locked = r.lock(lock_path);
+        defer if (locked) cwd.deleteFile(r.io, lock_path) catch {};
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        // A file that cannot be read is left as it is.
+        const old = r.read(gpa) catch return false;
+        defer if (old) |b| gpa.free(b);
+        out.appendSlice(gpa, old orelse header) catch return false;
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') out.append(gpa, '\n') catch return false;
+        const before = out.items.len;
+        var it = std.mem.splitScalar(u8, lines, '\n');
+        next: while (it.next()) |l| {
+            const text = tokenOf(l) orelse continue;
+            var have = std.mem.splitScalar(u8, out.items, '\n');
+            while (have.next()) |h| {
+                if (tokenOf(h)) |t| if (std.mem.eql(u8, t, text)) continue :next;
+            }
+            out.print(gpa, "{s}\n", .{l}) catch return false;
+        }
+        if (out.items.len == before) return false;
+
+        // Written whole beside it and renamed into place: a check killed
+        // here leaves the file as it was.
+        const tmp = std.fmt.allocPrint(gpa, "{s}.{x}.tmp", .{ r.path, std.hash.Wyhash.hash(@intFromPtr(out.items.ptr), out.items) }) catch return false;
+        defer gpa.free(tmp);
+        cwd.writeFile(r.io, .{ .sub_path = tmp, .data = out.items }) catch |e| {
+            std.debug.print("tardis: cannot write regressions {s} ({s})\n", .{ tmp, @errorName(e) });
+            cwd.deleteFile(r.io, tmp) catch {};
+            return false;
+        };
+        std.Io.Dir.rename(cwd, tmp, cwd, r.path, r.io) catch |e| {
+            std.debug.print("tardis: cannot replace regressions {s} ({s})\n", .{ r.path, @errorName(e) });
+            cwd.deleteFile(r.io, tmp) catch {};
+            return false;
+        };
+        return true;
     }
 };
 
@@ -3671,6 +3764,71 @@ fn logFound(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, log
         logFailure(gpa, s, body, log, r.iteration, seed, persona, &.{}, err, options);
     }
     log.dropped += found.total - found.len;
+}
+
+test "regressions: programs that add to one file at once lose no line, and a lock left behind is taken over" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [200]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/shared.txt", .{&tmp.sub_path});
+    const r: Regressions = .{ .io = io, .path = path, .report = false };
+
+    const writers = 4;
+    const each = 12;
+    const Writer = struct {
+        fn run(reg: Regressions, id: usize) void {
+            for (0..each) |n| {
+                var buf: [96]u8 = undefined;
+                const text = std.fmt.bufPrint(&buf, "linux_ext4:0x{x:0>16}:*  # error.Writer{d}\n", .{ id * 1000 + n, id }) catch unreachable;
+                _ = reg.merge(std.heap.page_allocator, text);
+            }
+        }
+    };
+    var threads: [writers]std.Thread = undefined;
+    for (&threads, 0..) |*t, id| t.* = try std.Thread.spawn(.{}, Writer.run, .{ r, id });
+    for (threads) |t| t.join();
+
+    const bytes = (try r.read(gpa)).?;
+    defer gpa.free(bytes);
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |l| count += @intFromBool(Regressions.tokenOf(l) != null);
+    try std.testing.expectEqual(@as(usize, writers * each), count);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "# tardis regressions"));
+    // No lock is left.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "shared.txt.lock", .{}));
+
+    // A line the file has is not added again.
+    try std.testing.expect(!r.merge(gpa, "linux_ext4:0x0000000000000001:*  # error.Other\n"));
+
+    // A lock that is there is somebody's: a writer waits for it. (The
+    // five seconds after which one left by a killed check is taken over
+    // are not waited for here.)
+    var lock_buf: [220]u8 = undefined;
+    const lock_path = try std.fmt.bufPrint(&lock_buf, "{s}.lock", .{path});
+    try std.testing.expect(r.lock(lock_path));
+    {
+        const Late = struct {
+            fn run(reg: Regressions) void {
+                _ = reg.merge(std.heap.page_allocator, "linux_ext4:0x00000000000f0000:*  # error.Late\n");
+            }
+        };
+        const late = try std.Thread.spawn(.{}, Late.run, .{r});
+        // Whatever happens below, the lock goes and the writer ends
+        // before the directory does.
+        defer late.join();
+        defer std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+        try io.sleep(.fromMilliseconds(60), .awake);
+        const held = (try r.read(gpa)).?;
+        defer gpa.free(held);
+        try std.testing.expect(std.mem.indexOf(u8, held, "error.Late") == null);
+    }
+    const after = (try r.read(gpa)).?;
+    defer gpa.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "error.Late") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "shared.txt.lock", .{}));
 }
 
 test "FoundRuns keeps the lowest runs in order, whatever the arrival order" {

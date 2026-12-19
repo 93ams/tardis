@@ -172,3 +172,6 @@ Free to change in any release, and marked "Experimental
   (`Env.setResourceLimits`, `ResourceLimits`, `faults.no_space_ppm`,
   `faults.fd_quota_ppm`) and the regressions file
   (`Options.regressions`).
+- what revision 190 added: a mounted device's own size
+  (`DeviceOptions.disk_pages`), and sockets and pipes counted among
+  `ResourceLimits.open_files`.

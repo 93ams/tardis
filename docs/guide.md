@@ -406,8 +406,8 @@ The simulator injects faults by itself. `Options.faults` is a
 | `datagram_loss_ppm` | 20,000 | a datagram is lost |
 | `datagram_duplicate_ppm` | 5,000 | a datagram is delivered twice |
 | `datagram_corrupt_ppm` | 0 | a datagram arrives changed: a bit flipped, a byte, or a run of up to eight bytes, at a drawn place, its length kept |
-| `no_space_ppm` | 0 | a write to a file fails with `NoSpaceLeft` (`ENOSPC`), nothing written |
-| `fd_quota_ppm` | 0 | opening or creating a file, opening a directory, accepting or connecting fails with `ProcessFdQuotaExceeded` (`EMFILE`) |
+| `no_space_ppm` | 0 | a write to a file, or making a file, a directory or a link whose name is not there yet, fails with `NoSpaceLeft` (`ENOSPC`), nothing written or made |
+| `fd_quota_ppm` | 0 | opening or creating a file, opening a directory (`createDirPathOpen` too, once its directories are made), accepting or connecting fails with `ProcessFdQuotaExceeded` (`EMFILE`) |
 
 So by default a test sees short reads and writes, spurious wake-ups,
 latency, datagram loss and duplication, and lossy power cuts. It does not
@@ -521,7 +521,7 @@ must handle, not bounds of the simulation. There are three ways to
 make them, from the bluntest to the most exact:
 
 - *A rate.* `faults.no_space_ppm` and `faults.fd_quota_ppm` (the table
-  above) fail a write or an open now and then, in swarm class
+  above) fail a write, a create or an open now and then, in swarm class
   `resource`. The class is drawn only in a check that sets one of the
   two, so other checks run the runs they always ran.
 - *A limit that the code runs into.* `env.setResourceLimits` gives the
@@ -545,7 +545,14 @@ make them, from the bluntest to the most exact:
   makes no file and truncates none. Each call replaces all four
   (`.{}` lifts them); a limit below what is in use takes nothing away;
   the limits stay through a crash of the node and end with the run.
-  Sockets and pipes are not counted among open files. A run that is
+  Sockets and the ends of pipes are descriptors too and count among
+  the open files: a listener, each end of a connection, both ends of a
+  pipe to a child. An `accept` at the limit fails and leaves the
+  connection queued, as Linux does, so a server that closes something
+  and accepts again loses no client. A device mounted with
+  `env.mountDevice("mnt/usb", .{ .disk_pages = 4 })` has a size of its
+  own, and fills and empties apart from the node's disk (its files
+  still count among the node's `files`). A run that is
   refused has a `resource limit reached` note in its trace, and is not
   reported as having reached a limit of the simulation. From
   [`src/tests/resource_test.zig`](../src/tests/resource_test.zig), a
@@ -963,7 +970,11 @@ being shrunk again (under `keep_going` too). A token that passes stays, as a reg
 for the bug it found: a line goes when someone deletes it. Lines that
 are empty or begin with `#` are comments, so a line can be annotated
 by hand; a token of a persona the check does not run is passed over.
-With `keep_going`, every failure the campaign logged is added.
+With `keep_going`, every failure the campaign logged is added. Test
+programs that fail at the same time and name the same file add their
+lines one after the other, under a lock file beside it
+(`<file>.lock`, there for the time of one write; do not commit it, and
+one left by a check that was killed is removed after five seconds).
 
 The path is from the working directory, the project's root under
 `zig build test`. A token pins a run by its seed and the decisions
