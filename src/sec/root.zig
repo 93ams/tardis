@@ -980,6 +980,145 @@ pub fn markSanitized(bytes: []const u8) void {
     if (inShadow(w, bytes)) w.setRange(spanOf(bytes), bytes.len, .valid_clean);
 }
 
+// --- Taint for Zig code (revision 187) --------------------------------------
+//
+// The engine follows bytes by content: `markSecret`, `markTenant` and
+// `markTainted` remember every distinctive 8-byte window of what they are
+// given, and a copy of those bytes anywhere (another buffer, the middle of
+// a formatted line) carries the label with it. So the labels need no
+// instrumented loads and stores, and values shorter than 8 bytes, or 8
+// bytes of fewer than three different values, cannot be followed.
+
+/// What marked bytes can be; see `labelsOf`.
+pub const Labels = engine.Labels;
+/// A place bytes leave by that the program names itself; see `checkSink`.
+pub const DeclaredSink = engine.DeclaredSink;
+
+/// Declares bytes as untrusted: input that did not come through the
+/// simulated network (which taints what it delivers by itself): an
+/// argument, an environment variable, a file another party wrote. A path,
+/// a spawned command or a declared sink that holds them is a finding until
+/// `markSanitized` clears them.
+pub fn markTainted(bytes: []const u8) void {
+    if (engine.active()) |e| e.taintBytes(bytes);
+}
+
+/// The labels the bytes carry now. Nothing without the engine, and nothing
+/// for fewer than 8 bytes.
+pub fn labelsOf(bytes: []const u8) Labels {
+    const e = engine.active() orelse return .none;
+    return e.labelsOf(bytes, null);
+}
+
+/// True when `bytes` hold marked secret bytes (`markSecret`).
+pub fn isSecret(bytes: []const u8) bool {
+    return labelsOf(bytes).secret;
+}
+
+/// True when `bytes` hold untrusted bytes: received or `markTainted`, and
+/// not `markSanitized` since.
+pub fn isTainted(bytes: []const u8) bool {
+    return labelsOf(bytes).untrusted;
+}
+
+/// What `checkSink` refuses by default: secrets and untrusted bytes.
+/// Tenant data is not refused, because a declared sink has no tenant to
+/// compare with: add it for a sink no tenant's data may reach.
+pub const sink_forbids: Labels = .{ .secret = true, .untrusted = true };
+
+/// Asserts that `bytes`, about to leave the program by `sink`, carry none
+/// of the default forbidden labels (`sink_forbids`): a serialized
+/// manifest, a log line, a request body. A hit is a finding with the
+/// sink's CWE and fails the run with `error.SecurityViolation`, as a hit
+/// at a network write does, so it shrinks and replays. Returns true when
+/// the bytes are clean (always, without the engine).
+///
+/// Core already scans what is written to a simulated socket or file. This
+/// is for the earlier point, where the program still knows what the bytes
+/// are for (the report then names the sink), and for bytes core never
+/// sees: a buffer handed to a C library, a line a logger keeps in memory.
+pub fn checkSink(sink: DeclaredSink, bytes: []const u8) bool {
+    return checkSinkFor(sink, bytes, sink_forbids);
+}
+
+/// `checkSink` with the labels to refuse given.
+pub fn checkSinkFor(sink: DeclaredSink, bytes: []const u8, forbid: Labels) bool {
+    return engine.declaredSink(sink, bytes, forbid) == 0;
+}
+
+/// A `std.Io.Writer` that passes everything on to `out` and checks it on
+/// the way as `checkSink` does, so a serializer or a logger is checked by
+/// writing through it. A label that straddles two writes is seen: the
+/// last 7 bytes are kept for the next.
+///
+/// ```zig
+/// var buf: [256]u8 = undefined;
+/// var sw: tardis_sec.SinkWriter = .init(&file_writer.interface, .manifest, &buf);
+/// try manifest.serialize(&sw.writer);
+/// try sw.writer.flush();
+/// ```
+pub const SinkWriter = struct {
+    out: *std.Io.Writer,
+    sink: DeclaredSink,
+    forbid: Labels = sink_forbids,
+    /// False after the first finding (the run has failed; nothing more is
+    /// reported).
+    clean: bool = true,
+    tail: [engine.window_bytes - 1]u8 = undefined,
+    tail_len: u8 = 0,
+    writer: std.Io.Writer,
+
+    pub fn init(out: *std.Io.Writer, sink: DeclaredSink, buffer: []u8) SinkWriter {
+        return .{
+            .out = out,
+            .sink = sink,
+            .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain } },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const this: *SinkWriter = @alignCast(@fieldParentPtr("writer", w));
+        try this.pass(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            try this.pass(slice);
+            n += slice.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| try this.pass(pattern);
+        return n + splat * pattern.len;
+    }
+
+    fn pass(this: *SinkWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        this.check(bytes);
+        try this.out.writeAll(bytes);
+    }
+
+    fn check(this: *SinkWriter, bytes: []const u8) void {
+        const keep = this.tail.len;
+        if (this.clean and this.tail_len != 0) {
+            // The windows that start in the kept bytes and end in these.
+            var joint: [2 * (engine.window_bytes - 1)]u8 = undefined;
+            const head = bytes[0..@min(bytes.len, keep)];
+            @memcpy(joint[0..this.tail_len], this.tail[0..this.tail_len]);
+            @memcpy(joint[this.tail_len..][0..head.len], head);
+            if (!checkSinkFor(this.sink, joint[0 .. this.tail_len + head.len], this.forbid)) this.clean = false;
+        }
+        if (this.clean and !checkSinkFor(this.sink, bytes, this.forbid)) this.clean = false;
+        if (bytes.len >= keep) {
+            @memcpy(&this.tail, bytes[bytes.len - keep ..]);
+            this.tail_len = keep;
+        } else {
+            const old = @min(this.tail_len, keep - bytes.len);
+            std.mem.copyForwards(u8, this.tail[0..old], this.tail[this.tail_len - old .. this.tail_len]);
+            @memcpy(this.tail[old..][0..bytes.len], bytes);
+            this.tail_len = @intCast(old + bytes.len);
+        }
+    }
+};
+
 /// Runs `f(args...)` with allocations and received bytes tagged `tenant`.
 pub fn withTenant(tenant: TenantId, comptime f: anytype, args: anytype) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
     assert(tenant != tenant_poison);
@@ -1045,6 +1184,143 @@ pub const Mutex = struct {
         engine.lockRelease(m.class);
     }
 };
+
+/// The number of a lock class given as an enum's value or as an integer.
+fn lockClassOf(comptime class: anytype) u16 {
+    const v: comptime_int = switch (@typeInfo(@TypeOf(class))) {
+        .@"enum" => @backingInt(class),
+        .comptime_int, .int => class,
+        .enum_literal => @compileError("a lock class is a value of your own enum (Class.table), not an enum literal (.table): name the enum"),
+        else => @compileError("a lock class is an enum's value or an integer, not " ++ @typeName(@TypeOf(class))),
+    };
+    if (v < 0 or v >= engine.races.c_lock_class_first) @compileError(std.fmt.comptimePrint("lock class {d} is out of range: classes are 0 to {d}", .{ v, engine.races.c_lock_class_first - 1 }));
+    return v;
+}
+
+/// A drop-in `std.Io.Mutex` whose lock class is part of its type
+/// (revision 187): `CheckedMutex(Class.table)`, with `Class` an enum of
+/// the program's own (or an integer below 128). The methods are std's,
+/// so only the field's type changes.
+///
+/// - Lock order (lockdep, §4.2): taking it while another class is held
+///   records "that class, then this one" for the whole run, and taking
+///   two classes in an order some task has taken them the other way round
+///   is CWE-833 and fails the run, on a schedule that does not deadlock
+///   too. Two locks of one class are never ordered against each other.
+/// - A `tryLock` that succeeds is held, and ordered after nothing: a lock
+///   that is not waited for cannot close a cycle.
+/// - Every `lock` and `unlock` is a scheduling point (`tardis.sync`), so a
+///   bug between two critical sections can be found; std's own
+///   uncontended lock never reaches the simulator.
+///
+/// Without the engine it is `tardis.sync.Mutex`; outside a simulation, a
+/// plain mutex. For `std.Io.Condition.wait`, pass `m.raw()`.
+pub fn CheckedMutex(comptime class: anytype) type {
+    return struct {
+        inner: tardis.sync.Mutex = .init,
+
+        const Self = @This();
+        pub const init: Self = .{};
+        pub const lock_class: u16 = lockClassOf(class);
+
+        pub fn tryLock(m: *Self) bool {
+            if (!m.inner.tryLock()) return false;
+            engine.lockTried(lock_class);
+            return true;
+        }
+
+        pub fn lock(m: *Self, io: std.Io) std.Io.Cancelable!void {
+            engine.lockAcquire(lock_class);
+            m.inner.lock(io) catch |err| {
+                engine.lockRelease(lock_class);
+                return err;
+            };
+        }
+
+        pub fn lockUncancelable(m: *Self, io: std.Io) void {
+            engine.lockAcquire(lock_class);
+            m.inner.lockUncancelable(io);
+        }
+
+        pub fn unlock(m: *Self, io: std.Io) void {
+            engine.lockRelease(lock_class);
+            m.inner.unlock(io);
+        }
+
+        /// The `std.Io.Mutex` inside, for `std.Io.Condition.wait`. While
+        /// the condition waits the mutex is free and the class still
+        /// counts as held, which is what lock order wants: the task takes
+        /// it again before it goes on.
+        pub fn raw(m: *Self) *std.Io.Mutex {
+            return &m.inner.inner;
+        }
+    };
+}
+
+/// A drop-in `std.Io.RwLock` whose lock class is part of its type; see
+/// `CheckedMutex`.
+///
+/// A shared lock is ordered as an exclusive one is. Two tasks that take
+/// two locks shared, in opposite orders, do deadlock once a writer waits
+/// on each: std's lock (as most) lets no new reader in past a waiting
+/// writer.
+pub fn CheckedRwLock(comptime class: anytype) type {
+    return struct {
+        inner: tardis.sync.RwLock = .init,
+
+        const Self = @This();
+        pub const init: Self = .{};
+        pub const lock_class: u16 = lockClassOf(class);
+
+        pub fn tryLock(rl: *Self, io: std.Io) bool {
+            if (!rl.inner.tryLock(io)) return false;
+            engine.lockTried(lock_class);
+            return true;
+        }
+
+        pub fn lock(rl: *Self, io: std.Io) std.Io.Cancelable!void {
+            engine.lockAcquire(lock_class);
+            rl.inner.lock(io) catch |err| {
+                engine.lockRelease(lock_class);
+                return err;
+            };
+        }
+
+        pub fn lockUncancelable(rl: *Self, io: std.Io) void {
+            engine.lockAcquire(lock_class);
+            rl.inner.lockUncancelable(io);
+        }
+
+        pub fn unlock(rl: *Self, io: std.Io) void {
+            engine.lockRelease(lock_class);
+            rl.inner.unlock(io);
+        }
+
+        pub fn tryLockShared(rl: *Self, io: std.Io) bool {
+            if (!rl.inner.tryLockShared(io)) return false;
+            engine.lockTried(lock_class);
+            return true;
+        }
+
+        pub fn lockShared(rl: *Self, io: std.Io) std.Io.Cancelable!void {
+            engine.lockAcquire(lock_class);
+            rl.inner.lockShared(io) catch |err| {
+                engine.lockRelease(lock_class);
+                return err;
+            };
+        }
+
+        pub fn lockSharedUncancelable(rl: *Self, io: std.Io) void {
+            engine.lockAcquire(lock_class);
+            rl.inner.lockSharedUncancelable(io);
+        }
+
+        pub fn unlockShared(rl: *Self, io: std.Io) void {
+            engine.lockRelease(lock_class);
+            rl.inner.unlockShared(io);
+        }
+    };
+}
 
 /// A value another party can change under the reader: memory shared with a
 /// peer process, a DMA buffer, a ring written by another task. Zig has no

@@ -256,3 +256,45 @@ test "ext4: a file's fsync commits an unlink made at once after the file's creat
     }.run, options);
     try testing.expect(unlinked_back > 0);
 }
+
+test "deleteTree returns, and a reader std starts already reading sees every entry once (revision 187)" {
+    try tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            const io = env.io;
+            try env.dir.createDirPath(io, "t/inner/deep");
+            const names = [_][]const u8{ "t/a", "t/b", "t/c", "t/inner/d", "t/inner/e", "t/inner/deep/f" };
+            for (names) |name| {
+                var f = try env.dir.createFile(io, name, .{});
+                f.close(io);
+            }
+            // `iterateAssumeFirstIteration` hands the simulator a reader in
+            // the `.reading` state whose buffer nothing has written.
+            {
+                var d = try env.dir.openDir(io, "t", .{ .iterate = true });
+                defer d.close(io);
+                var it = d.iterateAssumeFirstIteration();
+                var seen: u32 = 0;
+                var count: u32 = 0;
+                while (try it.next(io)) |entry| {
+                    const bit: u32 = if (std.mem.eql(u8, entry.name, "a")) 1 else if (std.mem.eql(u8, entry.name, "b")) 2 else if (std.mem.eql(u8, entry.name, "c")) 4 else if (std.mem.eql(u8, entry.name, "inner")) 8 else 16;
+                    try testing.expect(seen & bit == 0);
+                    seen |= bit;
+                    count += 1;
+                }
+                try testing.expectEqual(@as(u32, 4), count);
+                try testing.expectEqual(@as(u32, 15), seen);
+            }
+            try env.dir.deleteTree(io, "t");
+            try testing.expectError(error.FileNotFound, env.dir.access(io, "t", .{}));
+            // Nothing there, a file, and an empty directory.
+            try env.dir.deleteTree(io, "t");
+            var f = try env.dir.createFile(io, "plain", .{});
+            f.close(io);
+            try env.dir.deleteTree(io, "plain");
+            try env.dir.createDir(io, "empty", .default_dir);
+            try env.dir.deleteTree(io, "empty");
+            try testing.expectError(error.FileNotFound, env.dir.access(io, "plain", .{}));
+            try testing.expectError(error.FileNotFound, env.dir.access(io, "empty", .{}));
+        }
+    }.run, .{ .iterations = 20, .personas = std.enums.values(tardis.Persona), .faults = .{ .io_error_ppm = 0 } });
+}

@@ -205,6 +205,7 @@ pub fn errnoOf(err: anyerror) E {
         error.AccessDenied => .ACCES,
         error.ReadOnlyFileSystem => .ROFS,
         error.CrossDevice => .XDEV,
+        error.OperationUnsupported => .OPNOTSUPP,
         error.LinkQuotaExceeded => .MLINK,
         error.Unseekable => .SPIPE,
         error.LockViolation, error.WouldBlock => .AGAIN,
@@ -610,6 +611,14 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         }
     }
     const cmd: u32 = @truncate(a[1]);
+    // `ioctl(fd, FICLONE, src)`: the third argument is a descriptor too.
+    if (number == 16 and cmd == ficlone) switch (lookup(s, fdOf(a[2]))) {
+        .internal => |x| b[2] = @as(u32, @bitCast(x)),
+        .closed => b[2] = @as(u32, @bitCast(dead_fd)),
+        // A number the program has nothing open at; its standard streams
+        // are real, and on another device.
+        .unknown => if (fdOf(a[2]) < 0 or fdOf(a[2]) > 2) return fail(.BADF),
+    };
     const dupfd = number == 72 and (cmd == 0 or cmd == 1030);
     switch (number) {
         3 => return closeNumber(s, first, first_look),
@@ -1001,7 +1010,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
                 },
                 else => return fail(.BADF),
             };
-            if (number == 16) return ioctl(s, fd, @truncate(a[1]));
+            if (number == 16) return ioctl(s, fd, @truncate(a[1]), a[2]);
             // A duplicate of the random device is not emulated.
             const dups_it = number == 32 or (number == 72 and (@as(u32, @truncate(a[1])) == 0 or @as(u32, @truncate(a[1])) == 1030));
             if (fd == random_fd) return if (dups_it) null else randomDevice(s, number, a);
@@ -1129,13 +1138,39 @@ fn messages(s: *Sim, number: u64, a: *const [6]u64, fd: i32) ?u64 {
 /// `ioctl` on a file, a directory or the random device: the requests
 /// that ask whether it is a terminal (`TCGETS` and `TCGETS2`, which are
 /// `isatty`, and `TIOCGWINSZ`, which musl's `fopen` makes to choose its
-/// buffering), and it is not. Any other is not emulated.
-fn ioctl(s: *Sim, fd: i32, request: u32) ?u64 {
+/// buffering), and it is not; and `FICLONE` (revision 187), which makes
+/// the file a clone of the one `arg` names. Any other is not emulated.
+fn ioctl(s: *Sim, fd: i32, request: u32, arg: u64) ?u64 {
     if (fd != root_fd and fd != random_fd and handleOf(s, fd) == null) return fail(.BADF);
     return switch (request) {
         0x5401, 0x802C542A, 0x5413 => fail(.NOTTY),
+        ficlone => ficloneFrom(s, fd, arg),
         else => null,
     };
+}
+
+const ficlone = 0x40049409;
+
+/// `ioctl(fd, FICLONE, src_fd)`. Linux refuses a destination not open for
+/// writing or a source not open for reading with `EBADF`, two mounts with
+/// `EXDEV`, a filesystem without reflinks with `EOPNOTSUPP` and a
+/// directory with `EISDIR`.
+fn ficloneFrom(s: *Sim, fd: i32, arg: u64) ?u64 {
+    // The source may be a duplicate (`dup`): the file it names.
+    const src_fd: i32 = resolve(s, fdOf(arg));
+    if (fd == root_fd or fd == random_fd) return fail(.BADF);
+    // A source that is not one of the simulated filesystem's files (a
+    // pipe, a socket, a real file) is on another device at best.
+    if (src_fd == dead_fd) return fail(.BADF);
+    if (!simulated(src_fd) or src_fd == root_fd or src_fd == random_fd) return fail(.XDEV);
+    if (handleOf(s, src_fd) == null) return fail(.BADF);
+    const same = handleOf(s, src_fd).?.inode == handleOf(s, fd).?.inode;
+    s.fileClone(fileOf(src_fd), fileOf(fd)) catch |err| return fail(switch (err) {
+        // A file onto itself, on a filesystem that can clone: `EINVAL`.
+        error.OperationUnsupported => if (same and s.vfs.reflinksAt(handleOf(s, fd).?.inode)) .INVAL else .OPNOTSUPP,
+        else => errnoOf(err),
+    });
+    return 0;
 }
 
 // --- /proc (revision 160) ---------------------------------------------------------
@@ -2777,6 +2812,17 @@ comptime {
 /// The device number of every simulated filesystem.
 const device = 0x7a;
 
+/// `st_dev` of a file of the simulated filesystem: one number for each
+/// of its devices (`Env.mountDevice`, revision 187), so that a program
+/// that compares two files' devices before it renames or links sees the
+/// boundary `rename` and `link` would refuse with `EXDEV`.
+fn deviceOf(st: *const Io.File.Stat) u32 {
+    const s = Sim.activeOrNull() orelse return device;
+    const number: u64 = if (@TypeOf(st.inode) == void) return device else st.inode;
+    if (number == 0 or number > s.vfs.inodes.len) return device;
+    return device + s.vfs.deviceOf(@intCast(number - 1));
+}
+
 const Fields = struct { mode: u32, blocks: u64, sec: i64, nsec: u32 };
 
 fn fields(st: *const Io.File.Stat) Fields {
@@ -2800,7 +2846,7 @@ fn putStat(st: *const Io.File.Stat, out_ptr: u64, comptime shape: enum { old, x 
         .old => {
             const t: [2]i64 = .{ f.sec, f.nsec };
             @as(*align(1) KernelStat, @ptrFromInt(out_ptr)).* = .{
-                .dev = device,
+                .dev = deviceOf(st),
                 .ino = st.inode,
                 .nlink = st.nlink,
                 .mode = f.mode,
@@ -2830,7 +2876,7 @@ fn putStat(st: *const Io.File.Stat, out_ptr: u64, comptime shape: enum { old, x 
                 .btime = t,
                 .ctime = t,
                 .mtime = t,
-                .dev_minor = device,
+                .dev_minor = deviceOf(st),
             };
         },
     }

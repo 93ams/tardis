@@ -7663,3 +7663,74 @@ test "system-call mode: a datagram sent from a source address the model does not
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try testing.expectError(error.StraySyscall, tardis.check(gpa, sendsFromOtherSource, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
 }
+
+// --- FICLONE, and two devices (revision 187) -------------------------------------
+
+const ficlone: usize = 0x40049409;
+
+fn ficloneCalls(env: *Env) !void {
+    try env.mountDevice("mnt", .{});
+    const src = try open("src", o_creat | o_rdwr);
+    defer close(src);
+    try writeAll(src, "cloned bytes");
+    const dst = try open("dst", o_creat | o_rdwr);
+    defer close(dst);
+
+    if (env.persona.reflinks()) {
+        _ = try ok(sys(.ioctl, dst, ficlone, src, 0));
+        var buf: [12]u8 = undefined;
+        try preadAll(dst, &buf, 0);
+        try testing.expectEqualStrings("cloned bytes", &buf);
+        // The clone is its own file from there on.
+        try testing.expectEqual(@as(isize, 1), sys(.pwrite64, dst, @intFromPtr("C"), 1, 0));
+        try preadAll(src, &buf, 0);
+        try testing.expectEqualStrings("cloned bytes", &buf);
+    } else {
+        try testing.expectEqual(errOf(.OPNOTSUPP), sys(.ioctl, dst, ficlone, src, 0));
+    }
+
+    // The access modes are checked first, as the kernel does.
+    const ro = try open("src", o_rdonly);
+    defer close(ro);
+    const wo = try open("dst", o_wronly);
+    defer close(wo);
+    try testing.expectEqual(errOf(.BADF), sys(.ioctl, ro, ficlone, src, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.ioctl, dst, ficlone, wo, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.ioctl, dst, ficlone, 1 << 20, 0));
+
+    // Across the mount: EXDEV, for a clone, a link and a rename, and the
+    // two sides have different device numbers.
+    const far = try open("mnt/far", o_creat | o_rdwr);
+    defer close(far);
+    try testing.expectEqual(errOf(.XDEV), sys(.ioctl, far, ficlone, src, 0));
+    try testing.expectEqual(errOf(.XDEV), sys(.ioctl, dst, ficlone, far, 0));
+    try testing.expectEqual(errOf(.XDEV), sys6(.linkat, at_cwd, @intFromPtr("src"), at_cwd, @intFromPtr("mnt/link"), 0, 0));
+    try testing.expectEqual(errOf(.XDEV), sys(.renameat, cwd, @intFromPtr("src"), cwd, @intFromPtr("mnt/src")));
+    try testing.expectEqual(errOf(.BUSY), sys(.renameat, cwd, @intFromPtr("mnt"), cwd, @intFromPtr("mnt2")));
+    var here: linux.Statx = undefined;
+    var there: linux.Statx = undefined;
+    _ = try ok(sys6(.statx, src, @intFromPtr(""), 0x1000, 0x7ff, @intFromPtr(&here), 0));
+    _ = try ok(sys6(.statx, far, @intFromPtr(""), 0x1000, 0x7ff, @intFromPtr(&there), 0));
+    try testing.expect(here.dev_major != there.dev_major or here.dev_minor != there.dev_minor);
+
+    // A rule fails a clone, by the path the destination was opened by.
+    // (A rule with a path reaches the files opened after it.)
+    env.calls().fail(.clone, .{ .path = "dst" }, error.NoSpaceLeft, .{ .times = 1 });
+    const again = try open("dst", o_rdwr);
+    defer close(again);
+    try testing.expectEqual(errOf(.NOSPC), sys(.ioctl, again, ficlone, src, 0));
+    env.calls().fail(.hard_link, .{ .path = "again" }, error.OperationUnsupported, .{ .times = 1 });
+    try testing.expectEqual(errOf(.OPNOTSUPP), sys6(.linkat, at_cwd, @intFromPtr("src"), at_cwd, @intFromPtr("again"), 0, 0));
+    // A duplicate names the same file, as a source too.
+    const copy = try ok(sys(.dup, src, 0, 0, 0));
+    defer close(copy);
+    const expected: isize = if (env.persona.reflinks()) 0 else errOf(.OPNOTSUPP);
+    try testing.expectEqual(expected, sys(.ioctl, again, ficlone, copy, 0));
+    // A file onto itself, where the filesystem can clone: EINVAL.
+    if (env.persona.reflinks()) try testing.expectEqual(errOf(.INVAL), sys(.ioctl, src, ficlone, src, 0));
+}
+
+test "system-call mode: ioctl(FICLONE) clones where the filesystem can, and a mount is EXDEV for clone, link and rename" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, ficloneCalls, .{ .iterations = 10, .mode = .syscalls, .personas = &.{ .linux_ext4, .linux_xfs }, .faults = .{ .io_error_ppm = 0 } });
+}

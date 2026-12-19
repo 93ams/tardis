@@ -158,3 +158,12 @@ Free to change in any release, and marked "Experimental
   (`Calls.strayReturns`, `Calls.strayFile`), recording a check's
   operations (`Options.record_calls`), and a file another program holds
   on NTFS (`Calls.heldByAnother`).
+- what revision 187 added: devices and clones (`Env.mountDevice`,
+  `DeviceOptions`, `tardis.cloneFile`, `CloneError`, the rule kinds
+  `.hard_link`, `.clone` and `.spawn`); the locks that are scheduling
+  points (`tardis.sync`); a spawned program's working directory,
+  environment and end (`Process.cwd`, `Process.environ`,
+  `Process.getEnv`, `Process.term`, `tardis.any_program`); and in
+  `tardis_sec`, declared sinks (`markTainted`, `labelsOf`, `isSecret`,
+  `isTainted`, `checkSink`, `checkSinkFor`, `SinkWriter`, `Labels`,
+  `DeclaredSink`) and `CheckedMutex` and `CheckedRwLock`.

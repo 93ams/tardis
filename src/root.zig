@@ -127,6 +127,9 @@ pub const net = @import("model/net.zig");
 /// Atomics that the simulator schedules around, with store buffers for
 /// weak orderings (`sim/atomic.zig`).
 pub const atomic = @import("sim/atomic.zig");
+/// Locks with scheduling points, and `sync.point` (`sim/sync.zig`,
+/// revision 187). Experimental (docs/stability.md).
+pub const sync = @import("sim/sync.zig");
 const assert = std.debug.assert;
 
 pub const Persona = vfs.Persona;
@@ -399,12 +402,15 @@ fn ruleErrorSets(comptime kind: CallKind) []const type {
         .send => &.{ Op.NetWrite.Error, Op.NetSend.Error },
         .recv => &.{ Op.NetRead.Error, Op.NetReceive.Error },
         .lookup => &.{std.Io.net.HostName.LookupError},
+        .hard_link => &.{ Dir.HardLinkError, File.HardLinkError },
+        .clone => &.{CloneError},
+        .spawn => &.{std.process.SpawnError},
     };
 }
 
 /// A field the kind never has would make a rule that never matches: refused.
 fn checkRuleMatch(kind: CallKind, m: CallMatch) void {
-    const file = @backingInt(kind) < @backingInt(CallKind.connect);
+    const file = kind.onFile();
     if (m.path != null and !file) std.debug.panic("tardis: a rule's .path is for file kinds (.{s})", .{@tagName(kind)});
     if (m.host != null and kind != .lookup) std.debug.panic("tardis: a rule's .host is for .lookup (.{s})", .{@tagName(kind)});
     if ((m.peer_node != null or m.port != null) and (file or kind == .lookup)) std.debug.panic("tardis: a rule's .peer_node and .port are for network kinds (.{s})", .{@tagName(kind)});
@@ -1099,9 +1105,31 @@ pub const Process = struct {
     allocator: Allocator,
     /// The process's own copy of its arguments.
     argv: []const []const u8,
+    /// Its working directory (revision 187): the one the spawn asked for
+    /// (`SpawnOptions.cwd`), else the spawning program's own, else the
+    /// filesystem's root. Paths are relative to it only where the program
+    /// uses it: `Dir.cwd()` is the root in every simulated task.
+    cwd: std.Io.Dir,
+    /// Its environment, names and values (revision 187): the map the
+    /// spawn gave (`SpawnOptions.environ_map`), else the spawning
+    /// program's own, else empty. At most 32 variables and 2048 bytes; a
+    /// spawn with more fails with `error.SystemResources`.
+    environ: []const [2][]const u8,
     stdin: std.Io.File,
     stdout: std.Io.File,
     stderr: std.Io.File,
+    /// Set before returning to end another way than by an exit code: by a
+    /// signal (`.{ .signal = .KILL }` on POSIX), stopped, or unknown. The
+    /// parent's `wait` returns it and the returned code is not seen.
+    term: ?std.process.Child.Term = null,
+
+    /// The value of the environment variable `name`, compared as written.
+    pub fn getEnv(p: *const Process, name: []const u8) ?[]const u8 {
+        for (p.environ) |kv| {
+            if (std.mem.eql(u8, kv[0], name)) return kv[1];
+        }
+        return null;
+    }
 };
 
 /// The simulated world handed to a test body.
@@ -1147,6 +1175,30 @@ pub const Env = struct {
     /// (docs/stability.md).
     pub fn calls(env: *Env) Calls {
         return .{ .sim = env.sim };
+    }
+
+    /// Makes the directory `sub_path` (from the filesystem's root; made
+    /// with its parents if it is not there, and it must be empty) the root
+    /// of another device, as a second filesystem mounted there. Revision
+    /// 187. Experimental (docs/stability.md).
+    ///
+    /// A rename, a hard link or a clone between the device and the rest of
+    /// the tree then fails with `error.CrossDevice` (`EXDEV`), which is
+    /// what code that moves a file into place meets when its temporary
+    /// directory and its destination are on different filesystems. The
+    /// mount point itself is neither renamed nor deleted (`FileBusy`).
+    /// `options` say what the device cannot do: no hard links
+    /// (`error.PermissionDenied`, Linux's `EPERM` there), reflinks or
+    /// not. Only the calling task's node is mounted on; a mount that is
+    /// refused may leave the directories it made on the way.
+    ///
+    /// The devices share the run's one pool of space, its persona and its
+    /// crash behaviour: the boundary is modelled, not a second filesystem.
+    /// Mounting makes every name made so far durable (the mount point must
+    /// survive a power loss), so call it before the code under test
+    /// starts. At most three devices can be mounted in a run.
+    pub fn mountDevice(env: *Env, sub_path: []const u8, options: DeviceOptions) !void {
+        _ = try env.sim.mountDevice(sub_path, options);
     }
 
     /// The next `successes` operations of kind `op` succeed; the one after
@@ -1575,10 +1627,15 @@ pub const Env = struct {
     /// (`SpawnOptions.exe` is not looked at). Pipes block as real ones do
     /// (64 KiB), so a parent that waits before it drains a pipe, or that
     /// never closes the child's standard input, deadlocks here as it would
-    /// on a real system. The working directory and the environment are not
-    /// modelled. A name nobody registered fails to spawn with
-    /// `error.FileNotFound`. Registrations end with the run; registering
-    /// in `Options.setup` turns warm starts off.
+    /// on a real system. The program is given its working directory and
+    /// its environment (`Process.cwd`, `Process.environ`; revision 187).
+    /// A name nobody registered fails to spawn with `error.FileNotFound`,
+    /// unless a program is registered as `tardis.any_program` ("*"), which
+    /// then runs every such command and tells them apart by its `argv`.
+    /// `env.calls().fail(.spawn, .{ .path = "git" }, error.AccessDenied,
+    /// .{})` makes a spawn fail, and `.expect(.spawn, ...)` counts those
+    /// that succeed. Registrations end with the run; registering in
+    /// `Options.setup` turns warm starts off.
     pub fn registerProgram(env: *Env, name: []const u8, comptime function: fn (*Process) anyerror!u8) !void {
         const Wrapper = struct {
             fn start(context: *const anyopaque, result: *anyopaque) void {
@@ -1589,6 +1646,8 @@ pub const Env = struct {
                     .io = s.io(),
                     .allocator = s.nodes[s.currentNode()].heap.allocator(),
                     .argv = view.argv,
+                    .cwd = view.cwd,
+                    .environ = view.environ,
                     .stdin = view.stdin,
                     .stdout = view.stdout,
                     .stderr = view.stderr,
@@ -1598,7 +1657,7 @@ pub const Env = struct {
                     failed = err;
                     break :blk 1;
                 };
-                s.procExited(slot.*, code, failed);
+                s.procExited(slot.*, code, failed, p.term);
                 @as(*u8, @ptrCast(result)).* = code;
             }
         };
@@ -1853,6 +1912,58 @@ pub fn yield() void {
 /// Returns true if `io` is a TARDIS simulated io.
 pub fn isSimulated(io: std.Io) bool {
     return Sim.fromIo(io) != null;
+}
+
+/// What `cloneFile` can fail with.
+pub const CloneError = Sim.CloneError;
+/// The name to register a program under for it to run every command no
+/// other registration names (`Env.registerProgram`; revision 187).
+pub const any_program = Sim.any_program;
+/// What a device mounted with `Env.mountDevice` can do.
+pub const DeviceOptions = vfs.DeviceOptions;
+
+/// Clones `src` into `dst`: `src`'s blocks replace the same blocks of
+/// `dst`, and the two share them until one is written (a reflink; Linux's
+/// `ioctl(dst, FICLONE, src)`). As there, `dst` is never made shorter: one
+/// that was longer keeps what it held past `src`'s last block, so truncate
+/// it first for an exact copy. An empty `src` changes nothing, and a file
+/// is not cloned onto itself (`error.OperationUnsupported`). `src` must be
+/// open for reading and `dst` for writing, not appending. Revision 187.
+/// Experimental (docs/stability.md).
+///
+/// `std.Io` has no such operation, so code that wants to clone (and fall
+/// back to a copy where it cannot) has nothing to call that a simulated
+/// `Io` could answer. This is that call:
+///
+/// - Under a simulated `Io` the simulated filesystem answers: the clone
+///   is made, or refused with `error.OperationUnsupported` where the
+///   persona or the device has no reflinks (ext4, NTFS, ZFS on FreeBSD;
+///   `Persona.reflinks`, `DeviceOptions.reflinks`) and with
+///   `error.CrossDevice` between two devices (`Env.mountDevice`). Rules
+///   reach it as `.clone` (`Env.calls`), and it is a scheduling point.
+/// - Under any other `Io`, on Linux, it makes the system call itself
+///   (blocking, and not cancelable); elsewhere it is
+///   `error.OperationUnsupported`, which is the caller's cue to copy.
+pub fn cloneFile(io: std.Io, src: std.Io.File, dst: std.Io.File) CloneError!void {
+    if (Sim.fromIo(io)) |s| return s.fileClone(src, dst);
+    if (builtin.os.tag != .linux) return error.OperationUnsupported;
+    const linux = std.os.linux;
+    const ficlone = 0x40049409;
+    while (true) {
+        const rc = linux.ioctl(dst.handle, ficlone, @as(usize, @intCast(src.handle)));
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .XDEV => return error.CrossDevice,
+            .OPNOTSUPP, .NOTTY, .NOSYS, .INVAL => return error.OperationUnsupported,
+            .ISDIR => return error.IsDir,
+            .BADF => return error.NotOpenForWriting,
+            .PERM, .ACCES, .TXTBSY => return error.AccessDenied,
+            .NOSPC, .DQUOT => return error.NoSpaceLeft,
+            .IO => return error.InputOutput,
+            else => return error.Unexpected,
+        }
+    }
 }
 
 // ===========================================================================
@@ -4742,6 +4853,8 @@ test {
     _ = @import("tests/corpus_test.zig");
     _ = @import("tests/diff_net_test.zig");
     _ = @import("tests/process_test.zig");
+    _ = @import("tests/sync_test.zig");
+    _ = @import("tests/device_test.zig");
     _ = @import("model/pipe.zig");
     _ = syscalls;
     _ = atomic;

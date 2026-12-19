@@ -415,6 +415,14 @@ pub fn describe(w: *Io.Writer, f: engine.Finding) Io.Writer.Error!void {
         .read_past_end => return w.print("a {d}-byte read on node {d} landed {d} bytes past the end of an allocation", .{ f.detail[0], f.detail[1], f.offset }),
         .use_after_free => return w.print("a {d}-byte {s} of freed memory on node {d}", .{ f.detail[0], if (f.offset != 0) "write" else "read", f.detail[1] }),
         .data_race => return w.print("task {d} {s} an address on node {d} that task {d} {s}, and nothing orders the two", .{ f.offset & 0xffff, if (f.offset & 0x10000 != 0) "stored to" else "loaded from", f.detail[1], f.detail[0], if (f.offset & 0x20000 != 0) "stored to" else "loaded from" }),
+        .secret_in_sink => {
+            const sink: engine.DeclaredSink = @fromBackingInt(@intCast(f.detail[0]));
+            return w.print("marked bytes in what node {d} was about to write to a {t} sink (offset {d})", .{ f.detail[1], sink, f.offset });
+        },
+        .tainted_in_sink => {
+            const sink: engine.DeclaredSink = @fromBackingInt(@intCast(f.detail[0]));
+            return w.print("received bytes, not sanitized, in what node {d} was about to write to a {t} sink (offset {d})", .{ f.detail[1], sink, f.offset });
+        },
         .tainted_sql => return w.print("received bytes, not sanitized, in SQL text on node {d} (offset {d})", .{ f.detail[1], f.offset }),
         .spectre_v1 => return w.print("after a bounds check on node {d}, load {d} reads an address that moves {d} bytes per unit of the value load {d} returned (the Spectre-v1 shape)", .{ f.detail[1], f.offset % 16, f.detail[0], f.offset / 16 }),
         .tainted_command => return w.print("received bytes, not sanitized, in argument {d} of a process spawned on node {d} (offset {d})", .{ f.detail[0], f.detail[1], f.offset }),

@@ -212,11 +212,45 @@ closed, and waiting before reading output larger than a pipe. A pipe end
 passed to a second child (`.stdin = .{ .file = a.stdout.? }`) is
 duplicated, so a pipeline works when the parent closes its copy. A child
 never waited for is a leak. A command nobody registered fails with
-`error.FileNotFound`; only `argv[0]` is matched. Not modelled: the working
-directory and the environment of the child, signals other than `kill`
-(which cancels the program at its next cancelation point, so a program
-that never reaches one is waited for), resource usage statistics, and,
-for the security layer, taint carried through a pipe.
+`error.FileNotFound`; only `argv[0]` is matched.
+
+Since revision 187 a program is also given what its spawn said about
+where and with what it runs, so code that runs a tool in a scratch
+directory with a scrubbed environment (a sandbox's `execute`) can be put
+under a campaign:
+
+- `p.cwd` is the child's working directory: `SpawnOptions.cwd` (a path
+  or a `Dir`), else the spawning program's own, else the root. It is a
+  handle of the child's own, closed when it exits. `Dir.cwd()` stays the
+  filesystem's root in every simulated task, so a program that honours
+  its working directory opens through `p.cwd`.
+- `p.environ` and `p.getEnv(name)` are its environment:
+  `SpawnOptions.environ_map`, else the spawning program's own, else
+  empty (32 variables and 2048 bytes at most).
+- Setting `p.term` before returning ends the program another way than by
+  an exit code (`.{ .signal = .KILL }` on POSIX, `.{ .unknown = code }`
+  anywhere), which is what the parent's `wait` then returns.
+- A program registered as `tardis.any_program` (`"*"`) runs every command
+  no other registration names, and tells them apart by `p.argv`.
+- A spawn is an operation rules reach: `env.calls().fail(.spawn, .{ .path
+  = "git" }, error.AccessDenied, .{})` fails it, `.delay` delays it and
+  `.expect` counts those that succeed. The pattern is matched against
+  `argv[0]` as a path from the root: `"git"` matches a spawn of `git`,
+  `"**/git"` one of `/usr/bin/git` too.
+
+`process_test.zig` ends with such a campaign: the tool succeeds, fails,
+crashes, hangs past its time limit and is refused at spawn, as each run
+draws, and a careless `execute` (one that leaves a failed tool's scratch
+directory behind and passes the parent's environment on whole) is found.
+A time limit on a child is put on its output, not on its `wait`: a
+canceled `wait` lets go of the child, as std's own does, and the child
+can then no longer be killed.
+
+Not modelled: signals other than `kill` (which cancels the program at its
+next cancelation point, so a program that never reaches one is waited
+for), `SpawnOptions.exe`, user and group ids, inherited files and
+directories, resource usage statistics, and, for the security layer,
+taint carried through a pipe.
 
 ## 3. The oracles
 
@@ -574,6 +608,48 @@ alone.
 On every persona but `posix_strict`, the metadata operations lost in a
 power cut are the most recent ones. These rules are the functions of
 `Persona` in `src/model/vfs.zig`.
+
+**Devices and clones** (revision 187, experimental). The simulated
+filesystem is one device until a test mounts another:
+`env.mountDevice("mnt/usb", .{})` makes that directory (made with its
+parents if it is not there; it must be empty) the root of a second
+device, up to three besides the root's. A rename or a hard link from one
+device to another fails with `error.CrossDevice` (`EXDEV`), as it does
+between two mounts, and the code's fallback (copy and delete) gets
+tested. The mount point itself is busy: not renamed, replaced or
+deleted. A mount is durable at once and survives every crash.
+
+`tardis.cloneFile(io, src, dst)` shares `src`'s blocks with `dst`, as
+`ioctl(FICLONE)` does on Linux (which is what it calls outside the
+simulator; elsewhere it is `error.OperationUnsupported`). In the
+simulator it succeeds on the personas whose filesystem has reflinks
+(`linux_xfs`, `macos_apfs`), fails with `error.OperationUnsupported`
+(`EOPNOTSUPP`) on the others and with `error.CrossDevice` between two
+devices; the devices are compared before the access modes, as the
+kernel does. As `FICLONE` does, it never makes the destination shorter:
+one that was longer keeps what it held past the source's last block, so
+truncate it first for an exact copy. A file is not cloned onto itself. A
+clone is as durable as a write: whole once the destination is synced,
+and before that a power cut may undo it, or leave part of it, as it
+may of a write. A device can say otherwise than its persona:
+`.{ .reflinks = true }`, and `.{ .hard_links = false }` for a
+filesystem with no hard links (a link there is `error.PermissionDenied`,
+Linux's `EPERM` on FAT and exFAT). Only the calling task's node is
+mounted on. In system-call mode the program's own
+`ioctl(fd, FICLONE, src)` is answered the same way, and `st_dev` differs
+between devices.
+
+Both errors, and `error.OperationUnsupported` for a hard link (which no
+POSIX system gives through std, but a caller may still have to handle),
+can also be injected where no device is mounted:
+`env.calls().fail(.hard_link, .{ .path = "b" }, error.CrossDevice, .{})`
+and `.fail(.clone, .{ .path = "b" }, error.OperationUnsupported, .{})`.
+`.hard_link` reaches hard links only (a `.link` rule also reaches
+symbolic links, and so cannot name an error only a hard link has);
+`.clone` is matched by the path the destination was opened by.
+[`src/tests/device_test.zig`](../src/tests/device_test.zig) has a
+deduplication that falls back from a link to a clone to a copy, and the
+version that loses the file.
 
 The personas are models written from documentation. One rule of
 `linux_ext4` has been checked against the real filesystem under power

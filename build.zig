@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "tardis", .module = mod },
         .{ .name = "tardis_sec", .module = sec_mod },
     };
-    for ([_][]const u8{ "src/sec/tests/pillar1_test.zig", "src/sec/tests/pillar2_test.zig", "src/sec/tests/pillar45_test.zig", "src/sec/tests/example1.zig", "src/sec/tests/example2.zig", "src/sec/tests/refall_test.zig" }) |path| {
+    for ([_][]const u8{ "src/sec/tests/pillar1_test.zig", "src/sec/tests/pillar2_test.zig", "src/sec/tests/pillar45_test.zig", "src/sec/tests/example1.zig", "src/sec/tests/example2.zig", "src/sec/tests/refall_test.zig", "src/sec/tests/zig_api_test.zig" }) |path| {
         const t = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),

@@ -126,6 +126,16 @@ pub const Kind = enum(u8) {
     /// the earlier task, `detail[1]` the node; `offset` is the later
     /// task, plus 0x10000 if it stored and 0x20000 if the earlier did.
     data_race,
+    /// Marked secret bytes in what the program handed to
+    /// `tardis_sec.checkSink` (revision 187); `detail[0]` is the
+    /// `DeclaredSink`, `detail[1]` the node, and the finding's `cwe` is the
+    /// sink's (CWE-532 for a log, CWE-312 for a manifest, CWE-201 for a
+    /// payload).
+    secret_in_sink,
+    /// Received (or `markTainted`) bytes, not sanitized, in what the
+    /// program handed to `tardis_sec.checkSink`; fields as for
+    /// `secret_in_sink` (CWE-117 for a log, CWE-74 otherwise).
+    tainted_in_sink,
 
     pub fn cwe(k: Kind) u16 {
         return switch (k) {
@@ -147,9 +157,62 @@ pub const Kind = enum(u8) {
             .read_past_end => 125,
             .use_after_free => 416,
             .data_race => 362,
+            .secret_in_sink => 200,
+            .tainted_in_sink => 74,
         };
     }
 };
+
+/// What marked bytes can be (`tardis_sec.labelsOf`).
+pub const Labels = packed struct(u8) {
+    /// `markSecret`.
+    secret: bool = false,
+    /// `markTenant`, for any tenant.
+    tenant_data: bool = false,
+    /// Received from the network or `markTainted`, and not `markSanitized`
+    /// since.
+    untrusted: bool = false,
+    _: u5 = 0,
+
+    pub const none: Labels = .{};
+
+    pub fn any(l: Labels) bool {
+        return l.secret or l.tenant_data or l.untrusted;
+    }
+};
+
+/// A place the program itself says bytes leave by
+/// (`tardis_sec.checkSink`, `tardis_sec.SinkWriter`): what it serializes,
+/// before core sees a write, or what it hands to code core does not see
+/// at all.
+pub const DeclaredSink = enum(u8) {
+    /// A file the program persists and others read: a manifest, a cache
+    /// entry, a report.
+    manifest,
+    /// A log line.
+    log,
+    /// The body or the headers of a request or a response.
+    payload,
+    /// Anything else.
+    other,
+
+    pub fn secretCwe(k: DeclaredSink) u16 {
+        return switch (k) {
+            .manifest => 312,
+            .log => 532,
+            .payload => 201,
+            .other => 200,
+        };
+    }
+
+    pub fn untrustedCwe(k: DeclaredSink) u16 {
+        return switch (k) {
+            .log => 117,
+            .manifest, .payload, .other => 74,
+        };
+    }
+};
+pub const declared_sinks = std.enums.values(DeclaredSink).len;
 
 pub const Origin = struct {
     kind: Kind,
@@ -356,6 +419,8 @@ pub const Engine = struct {
     spectre_detector: spectre.Detector,
     /// Taint checks made this run, by sink (whether they hit or not).
     sink_checks: [sink_kinds]u32,
+    /// `checkSink` calls of the run, by `DeclaredSink`.
+    declared_checks: [declared_sinks]u32,
     /// The last run's seed and `campaign.runOrder` (for `forkExport`).
     run_seed: u64,
     run_order: u64,
@@ -404,6 +469,7 @@ pub const Engine = struct {
         e.deltas_len = 0;
         e.deltas_dropped = 0;
         e.sink_checks = @splat(0);
+        e.declared_checks = @splat(0);
         if (e.shadow_memory) |*m| m.reset();
         if (e.race_detector) |*d| d.reset();
         e.uninit = patternFor(seed, 0x5EC0_0000_0000_0908);
@@ -485,6 +551,38 @@ pub const Engine = struct {
             }
             e.untrusted.putAssumeCapacity(key, {});
         }
+    }
+
+    /// `markTainted`: bytes the program says are untrusted.
+    pub fn taintBytes(e: *Engine, bytes: []const u8) void {
+        e.taint(bytes);
+    }
+
+    /// Which labels the windows of `bytes` carry, and where the first
+    /// window of each is.
+    pub fn labelsOf(e: *const Engine, bytes: []const u8, first: ?*[3]usize) Labels {
+        var l: Labels = .{};
+        if (bytes.len < window_bytes) return l;
+        var i: usize = 0;
+        while (i + window_bytes <= bytes.len) : (i += 1) {
+            const key = std.mem.readInt(u64, bytes[i..][0..window_bytes], .little);
+            if (e.fingerprints.get(key)) |o| switch (o.kind) {
+                .secret => if (!l.secret) {
+                    l.secret = true;
+                    if (first) |f| f[0] = i;
+                },
+                .tenant_data => if (!l.tenant_data) {
+                    l.tenant_data = true;
+                    if (first) |f| f[1] = i;
+                },
+                else => {},
+            };
+            if (!l.untrusted and e.untrusted.count() != 0 and e.untrusted.contains(key)) {
+                l.untrusted = true;
+                if (first) |f| f[2] = i;
+            }
+        }
+        return l;
     }
 
     /// `markSanitized`: these bytes were validated. Taint is by content,
@@ -694,6 +792,7 @@ fn create(gpa: std.mem.Allocator, params: seam.Params) error{OutOfMemory}!*anyop
         .deltas_dropped = 0,
         .spectre_detector = .{},
         .sink_checks = @splat(0),
+        .declared_checks = @splat(0),
         .run_seed = 0,
         .run_order = 0,
         .shadow_memory = null,
@@ -1027,6 +1126,37 @@ pub fn cSink(sink: SinkKind, bytes: []const u8) u16 {
     return cwe;
 }
 
+/// `tardis_sec.checkSink`: `bytes` are about to leave by `sink`. A label in
+/// `forbid` that they carry is a finding and fails the run. Returns the
+/// CWE, or 0. A secret is reported before untrusted bytes.
+pub fn declaredSink(sink: DeclaredSink, bytes: []const u8, forbid: Labels) u16 {
+    const e = active() orelse return 0;
+    e.declared_checks[@backingInt(sink)] += 1;
+    var first: [3]usize = undefined;
+    const found = e.labelsOf(bytes, &first);
+    const s = tardis.Sim.activeOrNull().?;
+    const kind: Kind, const cwe: u16, const at: usize = if (found.secret and forbid.secret)
+        .{ .secret_in_sink, sink.secretCwe(), first[0] }
+    else if (found.tenant_data and forbid.tenant_data)
+        .{ .secret_in_sink, 668, first[1] }
+    else if (found.untrusted and forbid.untrusted)
+        .{ .tainted_in_sink, sink.untrustedCwe(), first[2] }
+    else
+        return 0;
+    e.report(.{
+        .cwe = cwe,
+        .kind = kind,
+        .tenant = e.current_tenant,
+        .dest_tenant = tenant_system,
+        .sink = null,
+        .offset = @intCast(at),
+        .detail = .{ @backingInt(sink), s.currentNode() },
+        .at_ns = s.now_ns,
+    });
+    s.securityFailed(cwe, @tagName(kind));
+    return cwe;
+}
+
 /// A marked bounds check at `site` passed (§6.3): the next loads are
 /// watched for the Spectre-v1 shape.
 pub fn spectreCheck(site: usize) void {
@@ -1204,6 +1334,12 @@ pub fn cLock(addr: usize, held: bool) void {
     const s = tardis.Sim.activeOrNull().?;
     const class = e.races.cLockClass(s.currentNode(), addr) orelse return;
     if (held) lockAcquire(class) else lockRelease(class);
+}
+
+/// A `tryLock` that succeeded: held from here, ordered after nothing.
+pub fn lockTried(class: u16) void {
+    const e = active() orelse return;
+    e.races.hold(taskOf(tardis.Sim.activeOrNull().?), class);
 }
 
 pub fn lockRelease(class: u16) void {

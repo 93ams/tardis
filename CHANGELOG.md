@@ -5,6 +5,47 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 187 (core and security: child processes with a directory and an environment; declared sinks; devices and clones; locks that are scheduling points; checked locks)
+
+Five things asked for together. Each had a base already (`registerProgram`, `markSecret`, hard links, `Io.Group` and `Io.RwLock` over the simulated futex, `sec.Mutex`), so this revision is the gaps, not five new subsystems. All of it is experimental (docs/stability.md).
+
+**Child processes** (`src/sim/Sim.zig`, `src/root.zig`, `src/sim/rules.zig`; docs/guide.md §2).
+- A program is given its working directory (`Process.cwd`: `SpawnOptions.cwd`, else the spawning program's, else the root; a handle of its own, closed at exit) and its environment (`Process.environ`, `getEnv`: `SpawnOptions.environ_map`, else the spawning program's, else empty; 32 variables and 2048 bytes).
+- `Process.term` ends a program by a signal or an unknown status instead of an exit code.
+- `tardis.any_program` (`"*"`) registers a program for every command nothing else names.
+- A rule kind `.spawn`, matched by `argv[0]`: a spawn can be failed with any `SpawnError`, delayed and expected.
+- Tested with a campaign over a sandbox's `execute` (scratch directory, scrubbed environment, time limit, cleanup): the tool succeeds, fails, crashes, hangs and is refused at spawn, and a careless version is found. The campaign found a mistake in the test's own first version: `Select.async` may run its function inline, so its time limit never raced the tool.
+- Not modelled: `SpawnOptions.exe`, ids, inherited files, signals other than `kill`. `Dir.cwd()` is still the root in every task.
+
+**Declared sinks** (`src/sec/root.zig`, `engine.zig`, `evidence.zig`; docs/security.md). `markTainted`, `labelsOf`, `isSecret`, `isTainted`, `checkSink`, `checkSinkFor` and the pass-through writer `SinkWriter`: a program says in Zig that what it serializes into a manifest, a log or a payload holds no marked secret and no untrusted bytes, with the CWE by sink (312/532/201/200 for a secret, 117 for a log and 74 otherwise for untrusted bytes, 668 for another tenant's). Two finding kinds, `secret_in_sink` and `tainted_in_sink`. Found by content, as the scan at the I/O boundary is: eight bytes at least, and not through an encoding.
+
+**Devices, clones and hard links** (`src/model/vfs.zig`, `Sim.zig`, `sysemu.zig`; docs/guide.md §5).
+- `Env.mountDevice` makes a directory the root of another device (three besides the root's). Rename and hard link across devices are `CrossDevice`, checked where Linux checks it (before the source of a rename is looked up, after a link's new name is found taken). The mount point is busy. A mount is durable at once.
+- `tardis.cloneFile` (`FICLONE`): shares pages copy-on-write on `linux_xfs` and `macos_apfs`, `OperationUnsupported` elsewhere, `CrossDevice` between devices, then the access modes (`vfs_clone_file_range`'s order). As `FICLONE`, it never shortens the destination, changes nothing for an empty source, and refuses a file onto itself. Durable as a write is. A device with `hard_links = false` answers a link with `PermissionDenied` (`EPERM`, as FAT and exFAT on Linux). `DeviceOptions.reflinks` and `.hard_links` override the persona for one device.
+- System-call mode answers `ioctl(FICLONE)` and gives each device its own `st_dev`.
+- Rule kinds `.hard_link` (hard links only, so it can name `CrossDevice` and `OperationUnsupported`, which `.link` cannot since it also reaches symbolic links) and `.clone`.
+- Not modelled: `FICLONERANGE`, `copy_file_range`, read-only mounts, per-device free space, unmounting.
+
+**Locks that are scheduling points** (`src/sim/sync.zig`; docs/threads.md). `tardis.sync.Mutex` and `tardis.sync.RwLock`: the std locks with a scheduling point before each acquire and after each release, and `tardis.sync.point(io)`. Code that shares memory under locks and makes no other call was not interleaved at all (an uncontended `Io.Mutex` never reaches the simulator); with these it is, between its critical sections. `src/tests/sync_test.zig`: a lost update, a reader-to-writer upgrade and an unlocked writer, each hidden behind the std lock and found behind these under the random and the PCT schedule; an `Io.Group` worker pool closed, drained and canceled; group members canceled while holding or waiting for a lock.
+
+**Checked locks** (`src/sec/root.zig`, `races.zig`). `CheckedMutex(class)` and `CheckedRwLock(class)`: the lock class in the type, the methods of the std locks, lock order checked through the engine's graph. A shared lock is ordered like an exclusive one; a successful `tryLock` is held without an edge.
+
+**Two simulator bugs found on the way, both older than this revision.**
+- A task woken from a futex wait and then canceled got `error.Canceled` and the wake was lost. std's implementations never do that: the wait returns and the cancelation stays pending. A canceled worker pool looked deadlocked. Fixed (`Task.woke_by_futex`).
+- `Dir.deleteTree` never returned. std starts its directory readers already in the reading state (`iterateAssumeFirstIteration`), which the simulator took for a reader it had set up: it read the visiting order out of a buffer nothing had written, some entries were never returned, and the directory never looked empty. A reader that has read nothing now gets its order whatever state it is in. Tested in `fs_test.zig`.
+
+**Review.** A fresh reviewer read the whole change. Fixed from it:
+- a clone truncated a longer destination, emptied it for an empty source and accepted a file onto itself; Linux does none of the three;
+- a device without hard links answered `OperationUnsupported`, which no POSIX system gives through std (`EPERM`, `PermissionDenied`);
+- the security layer's hard-link swap deleted the entry and then could fail to link (another device), leaving nothing;
+- a task that outlived the program that started it inherited the directory and environment of whatever program had its slot next (now by slot and generation), and a daemon on another node looked the directory up in the wrong filesystem;
+- a wait or kill whose child was dropped by a crash meanwhile reaped whatever process had the slot by then;
+- a rename of a mount point onto itself was `FileBusy` (nothing to do), and a file onto a mount point was `FileBusy` before `IsDir`;
+- `ioctl(FICLONE)` in system-call mode took the source's number as the simulator's own descriptor, where it is the program's (found by the Linux run: every such clone was `EXDEV`).
+Not changed: a canceled `wait` keeps the process's slot for the rest of the run (16 slots), as before; `page_refs` is 16 bits, which `inodes_max` above about 32,000 could overflow with clones; a `.spawn` pattern is matched against the command with the persona's separators, while a program is found by its base name after either separator; bytes marked as a tenant's and then as secret keep the first label.
+
+**Verified** on top of revision 186: Linux (WSL Debian, x86_64-linux-musl cross build), the main test binary (527 passed, 3 skipped) and the new security tests, with and without `TARDIS_TRAP_SYSCALLS=1`; Windows: every step in Debug, with `-Dsec`, and in ReleaseSafe and ReleaseFast, and ReleaseSmall before revision 186 was merged in; `zig fmt --check src build.zig test`. Not run on Linux: the other test binaries (examples, the rest of the security tests), and `-Dsec` there.
+
 ## Revision 186 (core: a file another program holds, on NTFS; plan4.md R5)
 
 On Windows a file that an antivirus scanner, an indexer, a backup or an editor has open without sharing cannot be opened, renamed or deleted: a sharing violation. It is the error only NTFS has, and code that passes on Linux meets it in the field. A test can now say that it happens:

@@ -133,6 +133,18 @@ pub const State = struct {
         return inversion;
     }
 
+    /// Records that `task` holds `class` after a `tryLock` that succeeded.
+    /// A lock that was not waited for cannot close a cycle, so nothing is
+    /// ordered before it and no inversion is looked for; what `task` takes
+    /// while it holds `class` is ordered after it.
+    pub fn hold(st: *State, task: u16, class: u16) void {
+        assert(class < lock_classes_max);
+        if (st.held_len < held_max) {
+            st.held[st.held_len] = .{ .task = task, .class = class };
+            st.held_len += 1;
+        }
+    }
+
     pub fn release(st: *State, task: u16, class: u16) void {
         var i: usize = st.held_len;
         while (i > 0) {

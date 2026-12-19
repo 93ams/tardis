@@ -95,13 +95,31 @@ pub const Kind = enum(u8) {
     recv,
     /// and looking a host name up.
     lookup,
+    /// Hard links only (revision 187): a `.link` rule also reaches
+    /// symbolic links, so it cannot fail with an error only a hard link
+    /// has (`CrossDevice`, `OperationUnsupported`). A hard link is matched
+    /// by its `.link` rules first, then by these.
+    hard_link,
+    /// Cloning a file's contents into another (`tardis.cloneFile`;
+    /// `ioctl(FICLONE)`), matched by the path the destination was opened
+    /// by.
+    clone,
+    /// Starting a child process (`std.process.spawn` and `run`; revision
+    /// 187), matched by the command, `argv[0]`, as a path from the root:
+    /// "git" matches a spawn of `git`, "**/git" one of `/usr/bin/git` too.
+    spawn,
 
     /// Kinds that name a handle, and are matched by the path it was opened by.
     pub fn onHandle(k: Kind) bool {
         return switch (k) {
-            .read, .write, .set_length, .sync => true,
+            .read, .write, .set_length, .sync, .clone => true,
             else => false,
         };
+    }
+
+    /// Kinds of file operation (the others are network operations).
+    pub fn onFile(k: Kind) bool {
+        return @backingInt(k) < @backingInt(Kind.connect) or k == .hard_link or k == .clone or k == .spawn;
     }
 };
 

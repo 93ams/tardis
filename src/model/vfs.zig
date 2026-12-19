@@ -129,6 +129,14 @@ pub const Persona = enum {
         return p == .linux_ext4 or p == .freebsd_zfs;
     }
     /// Unsynced data survives a power loss all-or-nothing per file.
+    /// A file can share its blocks with another (`Vfs.clone`: Linux's
+    /// `FICLONE`, macOS's `clonefile`). XFS (made with `reflink=1`, the
+    /// default since xfsprogs 5.1) and APFS can; ext4 and NTFS cannot, and
+    /// ZFS on FreeBSD has no such call (it clones blocks inside
+    /// `copy_file_range`). A device can say otherwise (`DeviceOptions`).
+    pub fn reflinks(p: Persona) bool {
+        return p == .linux_xfs or p == .macos_apfs;
+    }
     pub fn atomicWrites(p: Persona) bool {
         return p == .freebsd_zfs;
     }
@@ -170,6 +178,33 @@ pub const Error = error{
     SymLinkLoop,
     NotLink,
     PermissionDenied,
+    /// A rename, a hard link or a clone from one device to another
+    /// (`EXDEV`, revision 187).
+    CrossDevice,
+    /// A hard link or a clone on a device that has none (`EOPNOTSUPP`).
+    OperationUnsupported,
+};
+
+/// The most devices one filesystem tree is made of: the root's, and those
+/// mounted in it (`Vfs.mountDevice`).
+pub const devices_max = 4;
+
+/// What a mounted device can do (`Vfs.mountDevice`).
+pub const DeviceOptions = struct {
+    /// False: a hard link made on the device is refused with
+    /// `PermissionDenied` (`EPERM`), as Linux answers on a filesystem
+    /// with no hard links (FAT, exFAT).
+    hard_links: bool = true,
+    /// Whether files can be cloned on the device. Null: as the persona
+    /// says (`Persona.reflinks`).
+    reflinks: ?bool = null,
+};
+
+const Device = struct {
+    /// The directory the device is mounted on, or `none` once a crash
+    /// has taken the directory away.
+    root: InodeId,
+    options: DeviceOptions,
 };
 
 pub const InodeId = u32;
@@ -196,6 +231,11 @@ pub const Inode = struct {
     /// The same for the changes an `fdatasync` must keep: the file's
     /// creation and a change of its length (`Vfs.touchData`).
     data_seq: u64 = 0,
+    /// The device the inode is on (0: the root's), and for a directory the
+    /// device of what is made in it. Nothing moves between devices, so it
+    /// is set once: when the inode is made, or for a mount point when the
+    /// device is mounted.
+    device: u8 = 0,
 };
 
 const Dentry = struct {
@@ -297,6 +337,10 @@ pub const Vfs = struct {
     /// passed over. The filesystem has them on disk; the model keeps them
     /// waiting, and commits them at the `fsync` of any inode they name.
     timed_len: u32,
+    /// The devices of the tree: 0 is the root's, the others are mounted
+    /// (`mountDevice`). An index is never used twice in a run.
+    devices: [devices_max]Device,
+    devices_len: u8,
     /// Pages written to media by fsync, rename flushes and crashes (cost ledger).
     flushed_pages: u64 = 0,
 
@@ -404,6 +448,8 @@ pub const Vfs = struct {
         v.txn_start_ns = no_txn;
         v.timed_len = 0;
         v.flushed_pages = 0;
+        v.devices[0] = .{ .root = root_inode, .options = .{} };
+        v.devices_len = 1;
         @memset(v.page_refs[0..v.page_hwm], 0);
         @memset(v.pageData(0), 0); // page 0: the shared zero page
         // The free list is pages `pages_max - 1` down to 1, so that pages
@@ -532,6 +578,8 @@ pub const Vfs = struct {
         commit_seq: u64,
         txn_start_ns: u64,
         timed_len: u32,
+        devices: [devices_max]Device,
+        devices_len: u8,
         flushed_pages: u64,
         free_pages_len: u32,
         page_hwm: u32,
@@ -632,6 +680,8 @@ pub const Vfs = struct {
             .commit_seq = v.commit_seq,
             .txn_start_ns = v.txn_start_ns,
             .timed_len = v.timed_len,
+            .devices = v.devices,
+            .devices_len = v.devices_len,
             .flushed_pages = v.flushed_pages,
             .free_pages_len = v.free_pages_len,
             .page_hwm = v.page_hwm,
@@ -688,11 +738,20 @@ pub const Vfs = struct {
             v.flushed_pages == sn.flushed_pages and v.free_pages_len == sn.free_pages_len and
             v.cur_hwm == sn.cur_hwm and v.dur_hwm == sn.dur_hwm and v.inode_hwm == sn.inode_hwm and
             v.journal_len == sn.journal_len and
+            v.devicesEql(sn) and
             v.page_hwm == sn.page_hwm and
             std.mem.eql(u16, v.page_refs[0..v.page_hwm], sn.page_refs) and
             std.mem.eql(u32, v.free_pages[v.limits.pages_max - v.page_hwm .. v.free_pages_len], sn.free_pages) and
             std.mem.eql(u32, v.cur_slots[0..sn.cur_slots.len], sn.cur_slots) and
             std.mem.eql(u32, v.dur_slots[0..sn.dur_slots.len], sn.dur_slots);
+    }
+
+    fn devicesEql(v: *const Vfs, sn: *const Snapshot) bool {
+        if (v.devices_len != sn.devices_len) return false;
+        for (v.devices[0..v.devices_len], sn.devices[0..sn.devices_len]) |a, b| {
+            if (a.root != b.root or a.options.hard_links != b.options.hard_links or a.options.reflinks != b.options.reflinks) return false;
+        }
+        return true;
     }
 
     /// Makes a freshly `reset` filesystem the one `sn` was taken from. The
@@ -705,6 +764,8 @@ pub const Vfs = struct {
         v.commit_seq = sn.commit_seq;
         v.txn_start_ns = sn.txn_start_ns;
         v.timed_len = sn.timed_len;
+        v.devices = sn.devices;
+        v.devices_len = sn.devices_len;
         v.flushed_pages = sn.flushed_pages;
         // A reset filesystem has taken no page, and one compared with the
         // snapshot has taken the same ones: nothing above the snapshot's
@@ -1232,9 +1293,120 @@ pub const Vfs = struct {
         const slot = try v.freeDentrySlot();
         const ino = try v.inodeAlloc(kind);
         v.inodes[ino].parent = parent;
+        v.inodes[ino].device = v.inodes[parent].device;
         v.addDentry(slot, parent, name, ino);
         v.touchData(ino);
         return ino;
+    }
+
+    // ------------------------------------------------------------------
+    // Devices (revision 187)
+
+    /// Makes the empty directory `ino` the root of another device: what
+    /// is made below it from now on is on that device, and a rename, a
+    /// hard link or a clone between it and the rest of the tree is
+    /// refused with `CrossDevice`, as between two mounted filesystems.
+    /// Returns the device's number.
+    ///
+    /// The devices share the one pool of pages and inodes, the persona
+    /// and the journal: this models the boundary, not a second
+    /// filesystem. Mounting commits the journal, so that the mount point
+    /// (and every change of names before it) is durable and a power loss
+    /// does not take the mount away.
+    pub fn mountDevice(v: *Vfs, ino: InodeId, options: DeviceOptions) Error!u8 {
+        if (v.inodes[ino].kind != .dir) return error.NotDir;
+        if (ino == root_inode or v.deviceRoot(ino)) return error.FileBusy;
+        if (v.hasChildren(ino)) return error.DirNotEmpty;
+        if (v.devices_len == devices_max) return error.SystemResources;
+        const id = v.devices_len;
+        v.devices[id] = .{ .root = ino, .options = options };
+        v.devices_len += 1;
+        v.inodes[ino].device = id;
+        v.commitJournal(v.journal_len);
+        return id;
+    }
+
+    /// The device `ino` is on (0: the root's).
+    pub fn deviceOf(v: *const Vfs, ino: InodeId) u8 {
+        return v.inodes[ino].device;
+    }
+
+    /// True for a directory a device is mounted on.
+    fn deviceRoot(v: *const Vfs, ino: InodeId) bool {
+        for (v.devices[1..v.devices_len]) |d| {
+            if (d.root == ino) return true;
+        }
+        return false;
+    }
+
+    fn deviceReflinks(v: *const Vfs, device: u8) bool {
+        return v.devices[device].options.reflinks orelse v.persona.reflinks();
+    }
+
+    /// After a crash rebuilt the names: a device whose mount point is gone
+    /// is gone too.
+    fn dropLostDevices(v: *Vfs) void {
+        for (v.devices[1..v.devices_len]) |*d| {
+            if (d.root == none) continue;
+            const i = &v.inodes[d.root];
+            if (i.kind != .dir or i.cur_links == 0) d.root = none;
+        }
+    }
+
+    /// What Linux checks of a clone before the files' access modes
+    /// (`vfs_clone_file_range`): two files on different mounts (`EXDEV`),
+    /// then a directory (`EISDIR`).
+    pub fn cloneCheck(v: *const Vfs, src: InodeId, dst: InodeId) Error!void {
+        const from = &v.inodes[src];
+        const to = &v.inodes[dst];
+        if (from.device != to.device) return error.CrossDevice;
+        if (from.kind == .dir or to.kind == .dir) return error.IsDir;
+    }
+
+    /// Whether `ino` can be given a name in the directory `parent`: on
+    /// one device, and one that has hard links.
+    pub fn linkable(v: *const Vfs, ino: InodeId, parent: InodeId) bool {
+        const device = v.inodes[ino].device;
+        return device == v.inodes[parent].device and v.devices[device].options.hard_links;
+    }
+
+    /// Whether the device `ino` is on can share blocks between files.
+    pub fn reflinksAt(v: *const Vfs, ino: InodeId) bool {
+        return v.deviceReflinks(v.inodes[ino].device);
+    }
+
+    /// Shares the pages of `src` with `dst`, as `ioctl(FICLONE)` does: the
+    /// blocks of `src` replace the same blocks of `dst`, copy-on-write.
+    /// As on Linux, `dst` is never made shorter: one that was longer keeps
+    /// its length and what it held past `src`'s last block. An empty
+    /// source changes nothing. A file cloned onto itself is refused
+    /// (`EINVAL` on Linux; here `OperationUnsupported`, which is what
+    /// `tardis.cloneFile` makes of it outside the simulator too).
+    ///
+    /// After `cloneCheck`, a filesystem that cannot clone is
+    /// `EOPNOTSUPP`.
+    pub fn clone(v: *Vfs, src: InodeId, dst: InodeId) Error!void {
+        try v.cloneCheck(src, dst);
+        const from = &v.inodes[src];
+        const to = &v.inodes[dst];
+        if (from.kind != .file or to.kind != .file) return error.OperationUnsupported;
+        if (!v.deviceReflinks(to.device)) return error.OperationUnsupported;
+        const n = pagesFor(from.cur_len_bytes);
+        if (n == 0) return;
+        if (src == dst) return error.OperationUnsupported;
+        const src_slots = v.curSlots(src);
+        const dst_slots = v.curSlots(dst);
+        for (dst_slots[0..n], src_slots[0..n]) |*slot, want| {
+            if (slot.* == want) continue;
+            v.pageRef(want);
+            v.pageUnref(slot.*);
+            slot.* = want;
+        }
+        const grew = to.cur_len_bytes < from.cur_len_bytes;
+        if (grew) to.cur_len_bytes = from.cur_len_bytes;
+        to.mtime_ns = v.now_ns;
+        v.touch(dst);
+        v.touchData(dst);
     }
 
     /// Creates a hard link `path` to file `ino`.
@@ -1247,7 +1419,13 @@ pub const Vfs = struct {
         if (v.persona == .macos_apfs and v.inodes[ino].kind == .dir) return error.PermissionDenied;
         const pn = try v.resolveParent(dir, path);
         if (v.findCur(pn.parent, pn.name) != null) return error.PathAlreadyExists;
+        // Linux: the name taken first, then the two mounts compared, then
+        // the directory refused (`do_linkat`, `vfs_link`).
+        if (v.inodes[ino].device != v.inodes[pn.parent].device) return error.CrossDevice;
         if (v.inodes[ino].kind == .dir) return error.PermissionDenied;
+        // A filesystem with no hard links (FAT, exFAT): `EPERM`, as
+        // `vfs_link` answers one with no link operation.
+        if (!v.devices[v.inodes[ino].device].options.hard_links) return error.PermissionDenied;
         v.addDentry(try v.freeDentrySlot(), pn.parent, pn.name, ino);
     }
 
@@ -1334,6 +1512,8 @@ pub const Vfs = struct {
         const idx = v.findCur(pn.parent, pn.name) orelse return error.FileNotFound;
         const ino = v.cur_dentries[idx].inode;
         if (v.inodes[ino].kind != .dir) return error.NotDir;
+        // A mount point is busy (`EBUSY`), empty or not.
+        if (v.deviceRoot(ino)) return error.FileBusy;
         if (v.hasChildren(ino)) return error.DirNotEmpty;
         v.unlinkAt(pn.parent, idx);
     }
@@ -1365,13 +1545,22 @@ pub const Vfs = struct {
     pub fn rename(v: *Vfs, old_dir: InodeId, old_path: []const u8, new_dir: InodeId, new_path: []const u8) Error!void {
         const src = try v.resolveParent(old_dir, old_path);
         const dst = try v.resolveParent(new_dir, new_path);
+        // Linux compares the two parents' mounts before it looks either
+        // name up (`do_renameat2`): a source that does not exist is still
+        // `EXDEV`.
+        if (v.inodes[src.parent].device != v.inodes[dst.parent].device) return error.CrossDevice;
         const src_idx = v.findCur(src.parent, src.name) orelse return error.FileNotFound;
         const ino = v.cur_dentries[src_idx].inode;
         const kind = v.inodes[ino].kind;
+        // A mount point is not renamed, nor replaced (`EBUSY`), but Linux
+        // finds that last: after a rename onto itself (nothing to do) and
+        // after it has compared the two kinds.
+        const src_busy = kind == .dir and v.deviceRoot(ino);
         if (kind == .dir and v.isAncestor(ino, dst.parent)) return error.BadPathName;
         if (kind == .dir and v.persona.mandatoryLocks() and v.openBelow(ino)) return error.AccessDenied;
 
         var replaced = false;
+        if (src_busy and v.findCur(dst.parent, dst.name) == null) return error.FileBusy;
         if (v.findCur(dst.parent, dst.name)) |dst_idx| {
             if (dst_idx == src_idx) return;
             const victim = v.cur_dentries[dst_idx].inode;
@@ -1389,6 +1578,7 @@ pub const Vfs = struct {
             // A directory replaces only a directory: not a file, and on
             // POSIX not a symbolic link either (differential test).
             if (kind == .dir and (vkind == .file or (vkind == .symlink and !v.persona.win32Names()))) return error.NotDir;
+            if (src_busy or (vkind == .dir and v.deviceRoot(victim))) return error.FileBusy;
             if (vkind == .dir and v.hasChildren(victim)) return error.DirNotEmpty;
             v.cur_dentries[dst_idx].used = false;
             v.inodes[victim].cur_links -= 1;
@@ -1715,6 +1905,7 @@ pub const Vfs = struct {
 
         // 3. Rebuild the volatile namespace from the durable one and collect orphans.
         report.inodes_orphaned = v.rebuildFromDurable();
+        v.dropLostDevices();
         v.epoch +%= 1;
         v.commit_seq += 1;
         v.txn_start_ns = no_txn;

@@ -178,6 +178,30 @@ const Bank = struct {
 File locks taken in both orders are reported the same way, with no
 `tardis_sec` type in the program.
 
+`sec.CheckedMutex(class)` and `sec.CheckedRwLock(class)` (revision 187,
+experimental) are drop-in locks with the class in the type: the methods
+of `std.Io.Mutex` and `std.Io.RwLock`, `.init` as their value, and no
+field to fill in. The class is an enum value or an integer.
+
+```zig
+const Lock = enum { accounts, audit };
+const Bank = struct {
+    accounts: sec.CheckedMutex(Lock.accounts) = .init,
+    audit: sec.CheckedRwLock(Lock.audit) = .init,
+};
+```
+
+Each acquire and release is a scheduling point (they are
+`tardis.sync` locks, [threads.md](threads.md)), so the code between the
+locks is interleaved as well as ordered. A shared lock is ordered like
+an exclusive one: two classes taken in opposite orders are reported
+even when every acquire is shared, which cannot deadlock by itself but
+does as soon as a writer waits between them. A `tryLock` that succeeds
+is held without an ordering edge, since it cannot wait; what is taken
+while it is held is ordered after it. `raw()` gives the `std.Io.Mutex`
+for a `std.Io.Condition`. A canceled `lock` holds nothing. With no
+engine attached they are the plain locks.
+
 ### Double fetch (steers)
 
 `sec.Shared(T)` wraps a value another party can change under the reader.
@@ -241,6 +265,49 @@ row when it is opened, created, deleted or renamed is CWE-22
 ```
 
 Received bytes in the arguments of a process spawn are CWE-78.
+
+**Sinks the program declares** (revision 187, experimental). The scan
+above runs where bytes leave through the simulator. A program can also
+say, in Zig and with no C wrapper, that bytes it is about to serialize
+must be clean:
+
+```zig
+sec.markSecret(token);            // already there
+sec.markTainted(request_field);   // bytes from anywhere, not only the network
+
+// One buffer:
+if (!sec.checkSink(.manifest, bytes)) return error.Refused;
+
+// Or everything a serializer writes, as it writes it:
+var guard: sec.SinkWriter = .init(&file_writer.interface, .manifest, &buffer);
+try manifest.serialize(&guard.writer);
+try guard.writer.flush();
+try file_writer.interface.flush(); // the guard flushes itself, not what it writes to
+```
+
+`checkSink(sink, bytes)` returns false, records a finding and fails the
+run when `bytes` holds a marked secret or eight untrusted bytes in a
+row; `checkSinkFor` takes the labels to refuse (`.tenant_data` for a
+sink no tenant's bytes may reach). `SinkWriter` is a pass-through
+`std.Io.Writer` that checks what goes through it, across the seams
+between writes. The sink names the weakness:
+
+| Sink | A secret | Untrusted bytes |
+|---|---|---|
+| `.manifest` (a file written for others to read) | CWE-312 | CWE-74 |
+| `.log` | CWE-532 | CWE-117 |
+| `.payload` (a request or response body) | CWE-201 | CWE-74 |
+| `.other` | CWE-200 | CWE-74 |
+
+`sec.labelsOf(bytes)`, `isSecret` and `isTainted` ask without
+reporting, for a test's own assertions. Labels are found by content:
+they follow the bytes through copies, and a secret shorter than eight
+bytes or transformed (encoded, hashed, encrypted) is not followed, as
+for the scan at the I/O boundary. With no engine attached every call is
+a no-op that says the bytes are clean.
+[`src/sec/tests/zig_api_test.zig`](../src/sec/tests/zig_api_test.zig)
+has a manifest, a log line and an HTTP body, each with the leak and
+without.
 
 ### Capabilities used after initialization
 

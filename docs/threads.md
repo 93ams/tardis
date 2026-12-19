@@ -104,6 +104,39 @@ giving it back, between two accesses another task could come between)
 gives the simulator the choice; so does `tardis.atomic.Value` for the
 atomics.
 
+**Locks that are scheduling points** (revision 187). `tardis.sync.Mutex`
+and `tardis.sync.RwLock` are `std.Io.Mutex` and `std.Io.RwLock` with a
+scheduling point before each acquire and after each release, and the
+same methods, so they replace the std ones field for field:
+
+```zig
+const Counter = struct {
+    lock: tardis.sync.Mutex = .init,
+    value: u64 = 0,
+};
+```
+
+With them, code whose tasks share memory under locks and make no other
+call is interleaved between its critical sections: a read in one section
+and the write in another (a lost update), a reader that drops a shared
+lock to take the exclusive one, a worker pool that hands work out under
+a lock. `tardis.sync.point(io)` is `tardis.yield()` for code that has an
+`Io` and no `Env`. Outside the simulator all of it is the std lock and
+nothing more. A point is never inside the lock's own code: what is
+tested is the code between the locks, not the lock.
+[`src/tests/sync_test.zig`](../src/tests/sync_test.zig) has each of
+those bugs hidden behind a std lock and found behind these, under the
+random and the PCT schedule, and an `Io.Group` worker pool whose queue
+is closed, drained, and canceled with members holding or waiting for a
+lock. `tardis_sec.CheckedMutex(class)` and `CheckedRwLock(class)` are
+the same locks with lock-order checking ([security.md](security.md)).
+
+A task canceled while it waits on a futex that has been woken keeps the
+wake, as std's own implementations do: the wait returns, and the
+cancelation is delivered at the task's next cancelation point. Until
+revision 187 the simulator returned `error.Canceled` there and the wake
+was lost, which made a correct lock or queue look deadlocked.
+
 More switch points are not always better for finding a bug. A user of
 TARDIS whose bug needed one task to stay out while others did three
 transactions found it in 1 to 37 seeds with three yields under the

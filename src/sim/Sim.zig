@@ -169,6 +169,15 @@ pub const program_name_bytes = 64;
 pub const procs_max = 16;
 const proc_args_max = 32;
 const proc_argv_bytes = 2048;
+/// A child's environment (`SpawnOptions.environ_map`): variables, and the
+/// bytes of their names and values together.
+pub const proc_env_max = 32;
+const proc_env_bytes = 2048;
+/// The program registered under this name runs any command no other
+/// registration names.
+pub const any_program = "*";
+/// A task that is no spawned program's.
+const no_prog: u8 = 0xFF;
 
 /// A program a test registered (`Env.registerProgram`): what a spawn of
 /// `name` runs, as a future whose result is the exit code (one byte).
@@ -190,12 +199,24 @@ const Proc = struct {
     argc: u8 = 0,
     argv: [proc_args_max][]const u8 = undefined,
     argv_bytes: [proc_argv_bytes]u8 = undefined,
+    /// Its working directory: a handle of its own, closed when it exits
+    /// (the root's value where it has none of its own).
+    cwd: u32 = vfs_mod.root_handle_value,
+    envc: u8 = 0,
+    env: [proc_env_max][2][]const u8 = undefined,
+    env_bytes: [proc_env_bytes]u8 = undefined,
+    /// How it ended, where not by an exit code (`Process.term`).
+    term: ?std.process.Child.Term = null,
+    /// Its program returned: nothing inherits from it any more.
+    exited: bool = false,
 };
 
 /// What a program's wrapper (root.zig) is given: its arguments and its
 /// standard streams.
 pub const ProcView = struct {
     argv: []const []const u8,
+    cwd: Dir,
+    environ: []const [2][]const u8,
     stdin: File,
     stdout: File,
     stderr: File,
@@ -226,6 +247,14 @@ const Task = struct {
     /// node's own, unless `spawnProcess` started it (or a task of such a
     /// one). Its own descriptors, pid and POSIX lock owner.
     proc: u8 = 0,
+    /// The spawned program (`Env.registerProgram`) it runs or was started
+    /// by, a slot of `procs`; `no_prog` for any other task. What a spawn
+    /// with nothing said inherits: that program's working directory and
+    /// environment.
+    prog: u8 = no_prog,
+    /// That slot's generation when the task was given it: a slot used
+    /// again is another program.
+    prog_generation: u16 = 0,
     /// Closes what its process left open once the process is dead
     /// (`startReaper`): the process's exit, not its work.
     reaper: bool = false,
@@ -272,6 +301,9 @@ const Task = struct {
     cancelable_block: bool,
     deadline_ns: ?u64,
     woke_by_timeout: bool,
+    /// The task's block was ended by a futex wake (which it used up), not
+    /// by a cancel request or its deadline.
+    woke_by_futex: bool,
     cancel_requested: bool,
     cancel_protection: Io.CancelProtection,
     /// Parked inside an emulated system call (system-call mode): dropping
@@ -975,6 +1007,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     const t = &s.tasks[id];
     t.node = 0;
     t.proc = 0;
+    t.prog = no_prog;
     t.reaper = false;
     t.daemon = false;
     t.harness = false;
@@ -988,6 +1021,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.cancelable_block = false;
     t.deadline_ns = null;
     t.woke_by_timeout = false;
+    t.woke_by_futex = false;
     t.cancel_requested = false;
     t.in_call = false;
     t.cancel_protection = .unblocked;
@@ -1967,6 +2001,7 @@ fn block(s: *Sim, reason: Block, deadline_ns: ?u64, cancelable: bool) void {
     s.timers[id] = deadline_ns orelse no_timer;
     if (deadline_ns) |d| s.timerPush(d, id);
     t.woke_by_timeout = false;
+    t.woke_by_futex = false;
     s.runq.remove(id);
     s.reschedule();
     assert(s.tasks[id].state == .runnable);
@@ -2113,6 +2148,8 @@ fn spawn(s: *Sim, start: Start, context: []const u8, group: ?*Io.Group, result_l
     const t = &s.tasks[id];
     t.node = s.tasks[s.current].node;
     t.proc = s.tasks[s.current].proc;
+    t.prog = s.tasks[s.current].prog;
+    t.prog_generation = s.tasks[s.current].prog_generation;
     t.daemon = s.tasks[s.current].daemon;
     t.harness = s.tasks[s.current].harness;
     const parent = &s.tasks[s.current];
@@ -2415,7 +2452,10 @@ pub fn spawnDaemon(s: *Sim, node: NodeId, start: *const fn (context: *const anyo
     s.tasks[id].node = node;
     // On another node it is that node's own process's, not one of the
     // same number there.
-    if (node != s.tasks[s.current].node) s.tasks[id].proc = 0;
+    if (node != s.tasks[s.current].node) {
+        s.tasks[id].proc = 0;
+        s.tasks[id].prog = no_prog;
+    }
     s.tasks[id].daemon = true;
     // Work of the node, even when the nemesis restarts it.
     s.tasks[id].harness = false;
@@ -2573,6 +2613,10 @@ fn secVfs(s: *Sim, op: seam.VfsOp, parent: vfs_mod.InodeId, path: []const u8) vo
         .hard_link => {
             const ino = s.vfs.lookup(parent, swap.target) catch return;
             if (s.vfs.inodes[ino].kind != .file) return;
+            // A link that would be refused (another device, a device
+            // with no hard links) is found before the entry is deleted:
+            // a swap that cannot be made leaves the entry as it was.
+            if (!s.vfs.linkable(ino, parent)) return;
             s.vfs.deleteFile(parent, path) catch return;
             s.vfs.hardLink(ino, parent, path) catch return;
             s.record(.fs_link, parent, 4, 0, "toctou hard link");
@@ -4196,7 +4240,17 @@ pub fn futexWaitSyscall(s: *Sim, ptr: *const u32, expected: u32, timeout: Io.Tim
 fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
     const s = fromUserdata(userdata);
     try s.cancelPoint();
+    s.tasks[s.current].woke_by_futex = false;
     s.futexWaitImpl(ptr, expected, s.deadlineFrom(timeout), true);
+    // A wake this task used up is not also its cancelation (revision 187).
+    // std's own wait never is both: on Linux, macOS and the BSDs it returns
+    // from the system call without an error and the cancel request stays
+    // for the next cancelation point. Were it both, a task woken by an
+    // `Io.Mutex.unlock` and canceled before it ran would give up with the
+    // lock free and the wake spent, and the next waiter would sleep for
+    // ever. The caller looks at its word again: the lock is taken if it is
+    // free, and the next wait is the cancelation point.
+    if (s.tasks[s.current].woke_by_futex) return;
     try s.cancelPoint();
 }
 
@@ -4228,6 +4282,7 @@ pub fn futexWakeNoYield(s: *Sim, ptr: *const u32, max_waiters: u32) u32 {
         for (s.tasks, 0..) |*t, i| {
             if (t.state != .blocked or t.block != .futex or t.block.futex != addr) continue;
             if (pick == 0) {
+                t.woke_by_futex = true;
                 s.wake(@intCast(i));
                 break;
             }
@@ -4879,9 +4934,16 @@ fn dirRead(userdata: ?*anyopaque, r: *Dir.Reader, entries: []Dir.Entry) Dir.Read
     const slots: u32 = @intCast(s.vfs.dentrySlots());
     assert(r.buffer.len > dir_reader_state_bytes);
     const state: *[2]u32 = @ptrCast(r.buffer[0..dir_reader_state_bytes]);
+    // A reader that has read nothing has no order yet. That is one in
+    // `.reset`, and also one std made already `.reading`
+    // (`Dir.iterateAssumeFirstIteration`, which `Dir.deleteTree` uses):
+    // its buffer is as the caller left it. Read as an order, those bytes
+    // gave a stride that could share a factor with the number of slots,
+    // so some entries were never returned, the directory never looked
+    // empty, and `deleteTree` went round for ever (revision 187).
     switch (r.state) {
         .finished => return 0,
-        .reset => {
+        .reset, .reading => if (r.state == .reset or r.index == 0) {
             // Visit slot (offset + k * stride) mod slots for k = 0..slots-1.
             var stride: u32 = @intCast(s.decider.range(.fault, 1, slots));
             while (std.math.gcd(stride, slots) != 1) stride += 1;
@@ -4890,7 +4952,6 @@ fn dirRead(userdata: ?*anyopaque, r: *Dir.Reader, entries: []Dir.Entry) Dir.Read
             r.index = 0;
             r.state = .reading;
         },
-        .reading => {},
     }
     var name_pos: usize = dir_reader_state_bytes;
     var n: usize = 0;
@@ -5731,7 +5792,18 @@ fn findProgram(s: *const Sim, arg0: []const u8) ?u8 {
     for (s.programs[0..s.programs_len], 0..) |p, i| {
         if (std.mem.eql(u8, p.name, arg0) or std.mem.eql(u8, p.name, arg0[base_at..])) return @intCast(i);
     }
+    for (s.programs[0..s.programs_len], 0..) |p, i| {
+        if (std.mem.eql(u8, p.name, any_program)) return @intCast(i);
+    }
     return null;
+}
+
+/// The spawned program the running task belongs to, if it is still alive.
+fn currentProg(s: *Sim) ?*Proc {
+    const slot = s.tasks[s.current].prog;
+    if (slot == no_prog) return null;
+    const p = &s.procs[slot];
+    return if (p.used and !p.exited and p.generation == s.tasks[s.current].prog_generation and p.node == s.tasks[s.current].node) p else null;
 }
 
 fn isPipe(file: File) bool {
@@ -5771,6 +5843,8 @@ pub fn procView(s: *Sim, slot: u8) ProcView {
     const p = &s.procs[slot];
     return .{
         .argv = p.argv[0..p.argc],
+        .cwd = .{ .handle = toHandle(p.cwd) },
+        .environ = p.env[0..p.envc],
         .stdin = makeFile(p.stdio[0]),
         .stdout = makeFile(p.stdio[1]),
         .stderr = makeFile(p.stdio[2]),
@@ -5780,13 +5854,39 @@ pub fn procView(s: *Sim, slot: u8) ProcView {
 /// For a program's wrapper: the program returned (or failed, with
 /// `err`). Its ends of its pipes close, as the system closes a dead
 /// process's descriptors.
-pub fn procExited(s: *Sim, slot: u8, code: u8, err: ?anyerror) void {
+pub fn procExited(s: *Sim, slot: u8, code: u8, err: ?anyerror, term: ?std.process.Child.Term) void {
     const p = &s.procs[slot];
     if (err) |e| s.record(.note, p.node, @intFromError(e), code, @errorName(e));
     for (p.stdio) |v| {
         if (s.pipes.decode(v) != null) s.pipeClose(v);
     }
     p.stdio = @splat(pipe_mod.closed_value);
+    s.procCloseCwd(p);
+    p.term = term;
+    p.exited = true;
+}
+
+fn procCloseCwd(s: *Sim, p: *Proc) void {
+    if (p.cwd == vfs_mod.root_handle_value) return;
+    // A crash since the spawn has dropped the handle already.
+    if (s.vfs.handle(p.cwd)) |_| s.vfs.closeHandle(p.cwd) else |_| {}
+    p.cwd = vfs_mod.root_handle_value;
+}
+
+/// The working directory a spawn asks for, as an inode. With nothing
+/// said, the spawning program's own, or the root for a task that is no
+/// program's.
+fn spawnCwd(s: *Sim, cwd: std.process.Child.Cwd) vfs_mod.Error!vfs_mod.InodeId {
+    const base: Dir = if (s.currentProg()) |p| .{ .handle = toHandle(p.cwd) } else rootDir();
+    switch (cwd) {
+        .inherit => return s.dirInode(base),
+        .dir => |d| return s.dirInode(d),
+        .path => |path| {
+            const ino = try s.vfs.lookup(try s.dirInode(base), path);
+            if (s.vfs.inodes[ino].kind != .dir) return error.NotDir;
+            return ino;
+        },
+    }
 }
 
 fn pipeClose(s: *Sim, v: u32) void {
@@ -5807,14 +5907,21 @@ fn closeChildStreams(s: *Sim, child: *std.process.Child) void {
 }
 
 /// Runs a registered program as a task on the caller's node, after the
-/// security layer has seen the command. A name nobody registered is
-/// `error.FileNotFound`, as on a system without that program. The
-/// working directory and the environment are not modelled: the program
-/// sees the run's one filesystem.
-fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+/// security layer has seen the command. A name nobody registered (and no
+/// `any_program`) is `error.FileNotFound`, as on a system without that
+/// program. The program is given its working directory (a handle of its
+/// own: `SpawnOptions.cwd`, or the spawning program's, or the root) and
+/// its environment (`SpawnOptions.environ_map`, or the spawning
+/// program's, or none); every program sees the run's one filesystem. A
+/// `.spawn` rule (revision 187) delays or fails it, matched by the
+/// command.
+const processSpawn = expecting(processSpawnRaw);
+fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
     const s = fromUserdata(userdata);
+    const E = std.process.SpawnError;
     s.secCapability(.process_spawn, options.argv);
     if (options.argv.len == 0) return error.InvalidName;
+    if (s.rulesAtPath(E, .spawn, rootDir(), options.argv[0])) |e| return e;
     const program = s.findProgram(options.argv[0]) orelse return error.FileNotFound;
     const slot = for (s.procs, 0..) |p, i| {
         if (!p.used) break i;
@@ -5824,6 +5931,33 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
     var used: usize = 0;
     for (options.argv) |a| used += a.len;
     if (used > proc_argv_bytes) return error.SystemResources;
+    // The environment: the one given, or the spawning program's own.
+    const parent_prog = s.currentProg();
+    var env_count: usize = 0;
+    var env_used: usize = 0;
+    if (options.environ_map) |map| {
+        var it = map.iterator();
+        while (it.next()) |kv| {
+            env_count += 1;
+            env_used += kv.key_ptr.len + kv.value_ptr.len;
+        }
+    } else if (parent_prog) |pp| {
+        env_count = pp.envc;
+        for (pp.env[0..pp.envc]) |kv| env_used += kv[0].len + kv[1].len;
+    }
+    if (env_count > proc_env_max or env_used > proc_env_bytes) return error.SystemResources;
+    const cwd_ino = s.spawnCwd(options.cwd) catch |err| return switch (err) {
+        error.FileNotFound, error.InvalidHandle => error.FileNotFound,
+        error.NotDir => error.NotDir,
+        error.AccessDenied => error.AccessDenied,
+        error.SymLinkLoop => error.SymLinkLoop,
+        error.NameTooLong => error.NameTooLong,
+        else => error.FileNotFound,
+    };
+    const cwd: u32 = if (cwd_ino == vfs_mod.root_inode)
+        vfs_mod.root_handle_value
+    else
+        s.vfs.openHandle(cwd_ino, true, false) catch return error.SystemResources;
 
     const node = s.tasks[s.current].node;
     // The child's end, then the parent's end, of each stream.
@@ -5840,6 +5974,7 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
                 const v = handleValue(f.handle);
                 if (s.pipes.decode(v)) |r| s.pipes.dup(r) catch {
                     s.undoSpawnStreams(parent_end[0..i], child_end[0..i]);
+                    if (cwd != vfs_mod.root_handle_value) s.vfs.closeHandle(cwd);
                     return error.SystemResources;
                 };
                 break :blk v;
@@ -5847,6 +5982,7 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
             .pipe => blk: {
                 const pipe = (s.pipes.create(node, node) catch null) orelse {
                     s.undoSpawnStreams(parent_end[0..i], child_end[0..i]);
+                    if (cwd != vfs_mod.root_handle_value) s.vfs.closeHandle(cwd);
                     return error.SystemResources;
                 };
                 // stdin: the child reads; stdout and stderr: the child writes.
@@ -5857,7 +5993,8 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
         };
     }
 
-    p.* = .{ .used = true, .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end };
+    // (`p` is not the spawning program's slot: that one is in use.)
+    p.* = .{ .used = true, .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .cwd = cwd };
     var at: usize = 0;
     for (options.argv, 0..) |a, i| {
         @memcpy(p.argv_bytes[at..][0..a.len], a);
@@ -5865,13 +6002,29 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
         at += a.len;
     }
     p.argc = @intCast(options.argv.len);
+    at = 0;
+    if (options.environ_map) |map| {
+        var it = map.iterator();
+        while (it.next()) |kv| {
+            p.env[p.envc] = .{ procEnvCopy(p, &at, kv.key_ptr.*), procEnvCopy(p, &at, kv.value_ptr.*) };
+            p.envc += 1;
+        }
+    } else if (parent_prog) |pp| {
+        for (pp.env[0..pp.envc]) |kv| {
+            p.env[p.envc] = .{ procEnvCopy(p, &at, kv[0]), procEnvCopy(p, &at, kv[1]) };
+            p.envc += 1;
+        }
+    }
     const context: u8 = @intCast(slot);
     const id = s.spawn(.{ .future = s.programs[program].start }, std.mem.asBytes(&context), null, 1) orelse {
+        s.procCloseCwd(p);
         p.used = false;
         s.undoSpawnStreams(&parent_end, &child_end);
         return error.SystemResources;
     };
     p.task = id;
+    s.tasks[id].prog = context;
+    s.tasks[id].prog_generation = p.generation;
     // A program is a process of the node's own, not of its parent's: it
     // outlives a parent `killProcess` kills, as on Linux.
     s.tasks[id].proc = 0;
@@ -5887,6 +6040,13 @@ fn processSpawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.pr
     };
     s.maybeYield();
     return child;
+}
+
+fn procEnvCopy(p: *Proc, at: *usize, text: []const u8) []const u8 {
+    const out = p.env_bytes[at.*..][0..text.len];
+    @memcpy(out, text);
+    at.* += text.len;
+    return out;
 }
 
 /// A spawn that failed lets go of the streams it had made or duplicated.
@@ -5918,9 +6078,13 @@ fn childWait(userdata: ?*anyopaque, child: *std.process.Child) std.process.Child
     }
     var code: [1]u8 = undefined;
     s.awaitTask(task, &code);
-    s.procs[slot].used = false;
+    // A crash during the wait dropped the process, and its slot may be
+    // another's by now.
+    if (s.procOf(child) != slot) return .{ .unknown = 0 };
+    const term = s.procs[slot].term;
+    s.procReap(slot);
     s.record(.finish, s.procs[slot].task, 4, code[0], "process");
-    return .{ .exited = code[0] };
+    return term orelse .{ .exited = code[0] };
 }
 
 /// Cancels the program's task and waits for it: a program blocked in a
@@ -5937,8 +6101,21 @@ fn childKill(userdata: ?*anyopaque, child: *std.process.Child) void {
     var code: [1]u8 = undefined;
     s.requestCancel(task);
     s.awaitTask(task, &code);
-    s.procs[slot].used = false;
+    if (s.procOf(child) != slot) return;
+    s.procReap(slot);
     s.record(.finish, task, 4, code[0], "process killed");
+}
+
+/// The process is waited for: its slot is free. (A program that was
+/// killed before it ran never reached `procExited`.)
+fn procReap(s: *Sim, slot: usize) void {
+    const p = &s.procs[slot];
+    for (p.stdio) |v| {
+        if (s.pipes.decode(v) != null) s.pipeClose(v);
+    }
+    p.stdio = @splat(pipe_mod.closed_value);
+    s.procCloseCwd(p);
+    p.used = false;
 }
 
 /// A read of a pipe; null while it would block.
@@ -6131,6 +6308,7 @@ fn dirHardLinkRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8,
     try s.enter(E);
     s.syncClock();
     if (s.rulesAtPaths(E, .link, new_dir, new_sub_path, .{ old_dir, old_sub_path })) |e| return e;
+    if (s.rulesAtPaths(E, .hard_link, new_dir, new_sub_path, .{ old_dir, old_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
@@ -6147,12 +6325,69 @@ fn fileHardLinkRaw(userdata: ?*anyopaque, file: File, new_dir: Dir, new_sub_path
     try s.enter(E);
     s.syncClock();
     if (s.rulesAtPath(E, .link, new_dir, new_sub_path)) |e| return e;
+    if (s.rulesAtPath(E, .hard_link, new_dir, new_sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     const ino = h.inode;
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
     s.vfs.hardLink(ino, new_parent, new_sub_path) catch |err| return vfsError(E, err);
     s.record(.fs_link, ino, 1, 0, new_sub_path);
+}
+
+/// What cloning a file can fail with (`tardis.cloneFile`, revision 187).
+pub const CloneError = error{
+    /// The two files are on different devices (`EXDEV`).
+    CrossDevice,
+    /// The filesystem cannot share blocks between files (`EOPNOTSUPP`).
+    OperationUnsupported,
+    IsDir,
+    NotOpenForReading,
+    NotOpenForWriting,
+    /// The destination is locked through another handle (NTFS), or one of
+    /// the two is not a regular file.
+    AccessDenied,
+    NoSpaceLeft,
+    InputOutput,
+    Unexpected,
+} || Io.Cancelable;
+
+/// Makes `dst` a clone of `src` (`vfs.Vfs.clone`): the operation behind
+/// `tardis.cloneFile`, and behind `ioctl(FICLONE)` in system-call mode.
+/// `std.Io` has no such operation, so it is no entry of the VTable.
+pub const fileClone = expecting(fileCloneRaw);
+fn fileCloneRaw(s: *Sim, src: File, dst: File) CloneError!void {
+    const E = CloneError;
+    try s.enter(E);
+    s.rulesDelayHandle(.clone, dst);
+    const from = s.fileHandle(src) catch |err| return vfsError(E, err);
+    const to = s.fileHandle(dst) catch |err| return vfsError(E, err);
+    // Linux: the two mounts and a directory first, then the access modes
+    // (a destination opened for appending is refused with them), then
+    // whether the filesystem can clone (`vfs_clone_file_range`).
+    s.vfs.cloneCheck(from.inode, to.inode) catch |err| return vfsError(E, err);
+    if (!from.readable) return error.NotOpenForReading;
+    if (!to.writable or to.append) return error.NotOpenForWriting;
+    if (s.lockViolation(dst)) return error.AccessDenied;
+    const src_ino = from.inode;
+    const dst_ino = to.inode;
+    if (s.rulesFailHandle(E, .clone, to)) |e| return e;
+    if (s.injected(E, .write)) |e| return e;
+    s.syncClock();
+    s.vfs.clone(src_ino, dst_ino) catch |err| return vfsError(E, err);
+    // In the trace: a = the destination's inode, b = 2 (a clone), c = the
+    // source's.
+    s.record(.fs_link, dst_ino, 2, src_ino, "clone");
+}
+
+/// Makes the directory `sub_path` (made if it is not there, with its
+/// parents) the root of another device (`vfs.Vfs.mountDevice`). The
+/// device's number.
+pub fn mountDevice(s: *Sim, sub_path: []const u8, options: vfs_mod.DeviceOptions) vfs_mod.Error!u8 {
+    s.syncClock();
+    const made = try s.vfs.makePath(vfs_mod.root_inode, sub_path);
+    const id = try s.vfs.mountDevice(made.inode, options);
+    s.record(.note, id, made.inode, 0, "device mounted");
+    return id;
 }
 
 const dirSymLink = expecting(dirSymLinkRaw);
