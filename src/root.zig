@@ -1201,6 +1201,38 @@ pub const Env = struct {
         _ = try env.sim.mountDevice(sub_path, options);
     }
 
+    /// A file the code under test finds as if it had been there before
+    /// the run: made at `sub_path` (from the filesystem's root, with its
+    /// directories) with `contents`, unless something is there already
+    /// (a file, a directory or a link, whatever it holds), which is left
+    /// as it is (plan4.md R1's `seedOnce`, revision 188). The file's
+    /// time is the run's start; the directories it makes are dated now.
+    /// A path with no name, a `.` or `..`, or a `/` at its end is
+    /// `error.BadPathName`. Experimental (docs/stability.md).
+    ///
+    /// It is made outside the `Io`: no fault, rule (`env.calls()`),
+    /// expectation or recording (`Options.record_calls`) sees it, and it
+    /// is durable at once,
+    /// as a file of the disk image would be: a power loss keeps it, torn
+    /// writes and lost metadata included. Seeding commits every change of
+    /// names made so far (the file's directory must survive a power loss
+    /// too), as `mountDevice` does, so call it before the code under test
+    /// starts, in the body or in `Options.setup`. The file is on the
+    /// calling task's node. A seed that fails (`error.NoSpaceLeft`,
+    /// `error.FileTooBig`, `error.NotDir` and the like) leaves no file,
+    /// even after a power loss, but may leave the directories it made,
+    /// and commits names as a seed that succeeds does. In system-call
+    /// mode a path under `/proc`, `/sys` or `/dev` is a panic: the
+    /// program's open of it is answered outside the simulated file
+    /// system (`Calls.strayFile` answers it).
+    ///
+    /// ```zig
+    /// try env.seedFile("etc/app.conf", "port=8080\n");
+    /// ```
+    pub fn seedFile(env: *Env, sub_path: []const u8, contents: []const u8) !void {
+        _ = try env.sim.seedFile(sub_path, contents);
+    }
+
     /// The next `successes` operations of kind `op` succeed; the one after
     /// fails with `err` (converted into that operation's error set).
     pub fn injectIoErrorAfter(env: *Env, op: OpKind, successes: u32, err: anyerror) void {
@@ -4860,6 +4892,7 @@ test {
     _ = atomic;
     _ = @import("tests/fs_test.zig");
     _ = @import("tests/rules_test.zig");
+    _ = @import("tests/seed_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");
     _ = @import("tests/determinism_test.zig");

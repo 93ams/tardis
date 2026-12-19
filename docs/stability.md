@@ -156,8 +156,9 @@ Free to change in any release, and marked "Experimental
   `CallKind`, `CallMatch`, `CallCount`, `CallExpect`, `CallAfter`,
   `Error.ExpectationFailed`), and answers for stray calls
   (`Calls.strayReturns`, `Calls.strayFile`), recording a check's
-  operations (`Options.record_calls`), and a file another program holds
-  on NTFS (`Calls.heldByAnother`).
+  operations (`Options.record_calls`), a file another program holds
+  on NTFS (`Calls.heldByAnother`), and files seeded before the code
+  starts (`Env.seedFile`).
 - what revision 187 added: devices and clones (`Env.mountDevice`,
   `DeviceOptions`, `tardis.cloneFile`, `CloneError`, the rule kinds
   `.hard_link`, `.clone` and `.spawn`); the locks that are scheduling

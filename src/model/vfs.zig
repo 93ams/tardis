@@ -1326,6 +1326,47 @@ pub const Vfs = struct {
         return id;
     }
 
+    /// Makes a file with `contents` at `path` (from the root; its
+    /// directories made as needed) unless something is there already,
+    /// and makes it durable at once: its data synced, and every change of
+    /// names so far committed (a failed seed's too), and the file's time
+    /// the run's start (its directories' is now). False:
+    /// something was there (a file, a directory or a link, followed or
+    /// not), left as it is. A path with no name, a `.` or `..`, or a
+    /// separator at its end is `BadPathName`; too large a file, where
+    /// nothing is, `FileTooBig`. A seed that fails leaves no file, but may
+    /// leave the directories it made.
+    pub fn seed(v: *Vfs, path: []const u8, contents: []const u8) Error!bool {
+        var rest = path;
+        var last: ?[]const u8 = null;
+        while (v.nextComponent(rest)) |c| {
+            if (std.mem.eql(u8, c.name, ".") or std.mem.eql(u8, c.name, "..")) return error.BadPathName;
+            last = c.name;
+            rest = c.rest;
+        }
+        const name = last orelse return error.BadPathName;
+        if (v.isSeparator(path[path.len - 1])) return error.BadPathName;
+        if (v.lookupEx(root_inode, path, false)) |_| return false else |err| if (err != error.FileNotFound) return err;
+        // Not a limit the program reached: not `hit`.
+        if (contents.len > @as(u64, v.limits.file_pages_max) * page_bytes) return error.FileTooBig;
+        const prefix = path[0 .. @intFromPtr(name.ptr) - @intFromPtr(path.ptr)];
+        if (prefix.len != 0) _ = try v.makePath(root_inode, prefix);
+        const ino = try v.createFile(root_inode, path, .{ .exclusive = true });
+        // Its pages go at once (a name's removal waits in the journal), and
+        // its making and removal are committed together: a power loss that
+        // loses names must not keep the one and drop the other.
+        errdefer {
+            v.setLength(ino, 0) catch {};
+            v.deleteFile(root_inode, path) catch {};
+            v.commitJournal(v.journal_len);
+        }
+        if (try v.write(ino, 0, contents) != contents.len) return error.NoSpaceLeft;
+        v.inodes[ino].mtime_ns = 0;
+        v.syncData(ino);
+        v.commitJournal(v.journal_len);
+        return true;
+    }
+
     /// The device `ino` is on (0: the root's).
     pub fn deviceOf(v: *const Vfs, ino: InodeId) u8 {
         return v.inodes[ino].device;

@@ -6390,6 +6390,23 @@ pub fn mountDevice(s: *Sim, sub_path: []const u8, options: vfs_mod.DeviceOptions
     return id;
 }
 
+/// `Env.seedFile`: a file the code under test finds as if it had been
+/// there before the run, made outside the `Io` (no fault, rule,
+/// expectation or recording sees it). False: something was there.
+pub fn seedFile(s: *Sim, path: []const u8, contents: []const u8) vfs_mod.Error!bool {
+    if (s.config.emulate_syscalls) {
+        const p = std.mem.trimStart(u8, path, "/");
+        for ([_][]const u8{ "proc/", "sys/", "dev/" }) |prefix| {
+            if (std.mem.startsWith(u8, p, prefix)) @panic("tardis: in system-call mode an open under /proc, /sys or /dev is answered outside the simulated file system, so a program never sees a file seeded there (Calls.strayFile answers such an open)");
+        }
+    }
+    s.syncClock();
+    const made = try s.vfs.seed(path, contents);
+    // What was seeded, so that runs that seed differently trace differently.
+    s.record(.note, @intFromBool(made), std.hash.Wyhash.hash(0, path), std.hash.Wyhash.hash(1, contents), "file seeded");
+    return made;
+}
+
 const dirSymLink = expecting(dirSymLinkRaw);
 fn dirSymLinkRaw(userdata: ?*anyopaque, dir: Dir, target_path: []const u8, sym_link_path: []const u8, flags: Dir.SymLinkFlags) Dir.SymLinkError!void {
     _ = flags;

@@ -5,6 +5,46 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 188 (core: files seeded before the code under test starts; plan4.md R1's `seedOnce`)
+
+A test often needs a file to be there when the code starts: a configuration, a database from an earlier version. Written in the body with `env.dir`, it goes through the faults, it is counted by expectations and recordings, and a power loss can take it away. Now:
+
+```zig
+try env.seedFile("etc/app.conf", "port=8080\n");
+```
+
+**What it is** (`Vfs.seed`, `Sim.seedFile`, `Env.seedFile`). Experimental (docs/stability.md).
+- **Made outside the `Io`.** No fault, rule, expectation or recording (`Options.record_calls`) sees the file being made. The program's own operations on it are seen as usual.
+- **Durable at once**, as a file of a disk image would be. A power loss keeps it, torn writes and lost names included, on every persona. Seeding commits every change of names made so far, as `mountDevice` does, so it belongs before the code under test starts: in the body or in `Options.setup` (warm starts keep it).
+- **Once.** If something is at the path (a file, a directory, a link, a name that differs only in case on a case-insensitive persona), it is left as it is.
+- **Dated at the run's start.** The directories it makes are dated now.
+- **Refused:** a path with no name, a `.` or `..`, or a `/` at its end (`BadPathName`); in system-call mode, a path under `/proc`, `/sys` or `/dev` (a panic: the program's open of it is answered outside the simulated file system, so it would never see the file; `Calls.strayFile` is for those).
+- **A seed that fails** (`NoSpaceLeft`, `FileTooBig`, `NotDir`) leaves no file, even after a power loss. It may leave the directories it made.
+- **The trace** has a note with hashes of the path and the contents.
+
+**Not what plan4.md said.** Not a rule on `open` (`on(.open, path).seedOnce(...)`) that makes the file at the program's first open: a `stat` or a listing before that open would say the file is not there, the inconsistency the plan rules out for `fail(FileNotFound)`. Not a pattern: a file is made at one path, now. Not on `env.calls()`, since no call is matched.
+
+**Review.** A fresh reviewer found no error in durability or in the simulator's other state (warm starts, the search's history, page accounting, nodes). It found six smaller points, all fixed:
+- a failed seed left a file that a second seed then took for its own;
+- `""`, `/`, `.` and `..` paths, and a trailing `/`, were taken;
+- seeding under `/proc` was invisible in system-call mode;
+- too large a seed counted as a limit the program reached;
+- the file was dated now;
+- the trace did not say what was seeded.
+A second reviewer, on the fixes, found that a failed seed's making and removal stayed in the journal, so a power loss that loses names could keep the one and drop the other and bring back an empty file. A failed seed now commits too. With that commit taken out, the test below fails. The `-Dsec` run then found that the setup test expected warm starts, which a security layer turns off; it now expects them only without one.
+
+Not done: no test seeds on a second node, and no test checks the trace note or the panic in system-call mode.
+
+**Tested** (`src/tests/seed_test.zig`):
+- with 30% of operations failing and rules that fail creates and writes on the path, seeds are made, no expectation sees them, and a power loss keeps them, on all six personas;
+- what is there is left as it is: a file, a directory, a dangling link, a name differing in case on APFS and NTFS; a second seed does nothing; the seeded file's time is not after the run's start; a file in the way of its directory is `NotDir`; names made before a seed survive a power loss;
+- refused paths make nothing; a seed past the file size limit and one past the disk leave no file, also after a power loss, and a seed that fits is made after them;
+- a seed in `Options.setup` is there in every iteration, with warm starts and without (with `-Dsec`, which turns warm starts off, setup runs every time);
+- a recording lists the program's open of a seeded file and nothing of its making;
+- in system-call mode a program reads a seeded file with `openat` and `read`.
+
+**Verified.** Linux (WSL Debian, x86_64-linux-musl cross build), all 43 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing; the same with `-Dsec`; Windows: 88 of 88 steps, 610 tests passed and 137 skipped (before the `-Dsec` fix, which changes nothing without a security layer); `zig fmt --check src build.zig test`. Not run: release builds, the Rust crate, SQLite, CPython.
+
 ## Revision 187 (core and security: child processes with a directory and an environment; declared sinks; devices and clones; locks that are scheduling points; checked locks)
 
 Five things asked for together. Each had a base already (`registerProgram`, `markSecret`, hard links, `Io.Group` and `Io.RwLock` over the simulated futex, `sec.Mutex`), so this revision is the gaps, not five new subsystems. All of it is experimental (docs/stability.md).
