@@ -5,6 +5,55 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 186 (core: a file another program holds, on NTFS; plan4.md R5)
+
+On Windows a file that an antivirus scanner, an indexer, a backup or an editor has open without sharing cannot be opened, renamed or deleted: a sharing violation. It is the error only NTFS has, and code that passes on Linux meets it in the field. A test can now say that it happens:
+
+```zig
+env.calls().heldByAnother("data/*.db", 200 * std.time.ns_per_ms);
+```
+
+**What it is** (`src/sim/rules.zig` `Holds`, `Sim.zig`, `src/root.zig` `Calls.heldByAnother`). Experimental (docs/stability.md). On `windows_ntfs`, for that much virtual time, a file that exists and whose path matches is held. On every other persona the call does nothing, so one body runs on all of them.
+- **What fails, as with Zig's `std.Io` on Windows:**
+  - `openFile`, `statFile` and a `createFile` that is not exclusive: `error.FileBusy`, after 14 tries with sleeps of 0, 1, 2, 4 ... 2048 ms between them (4.095 s of virtual time). If the hold ends meanwhile, the next try goes through. A cancel ends the wait;
+  - `rename` with the file as source: the same. Onto the file: `error.AccessDenied`. So `createFileAtomic` makes its temporary file and fails at `replace`;
+  - `deleteFile`: `error.FileBusy`, at once.
+- **What does not:** a handle the test already has, `access`, an exclusive `createFile` (`PathAlreadyExists`), and a path that names no file.
+- **How long.** Until the time is over, a power loss on the node, or the run's end. A crash of the process under test alone does not end it: the other program is still running.
+- **System-call mode.** The retries are `std.Io`'s, so an open, an unlink and a rename fail at once: `EBUSY`, and `EACCES` for a rename onto the file. `stat`, `access` and `truncate` by path are not refused.
+- **Cost.** Without a hold, one length check in each of the six path operations. A check with a hold has no warm start, and the exhaustive search does not prune by history for it.
+
+**Not what plan4.md said.**
+- The error is not a new member of `vfs.Error`. `std.Io` already has its name for it, `FileBusy`, and the model gives it.
+- It is not something the model does by itself. Since revision 181 the model gives no sharing violation for the test's own handles, which Zig opens sharing everything. The violation comes from another program, so the test says when.
+- The APFS normalization clash was already in the model (`Persona.normalizationInsensitive`). Nothing was added for it.
+- No differential test checks it: none of the machines these tests run on has a second program holding a file.
+
+**Not modelled:** a program that shares deletion; `readLink`, hard links, permissions and starting a held program; directories. 8 holds at a time, and a ninth stops the test.
+
+**Review.** The first design was a short form over `fail` and `delay` rules with a count. A fresh reviewer rejected it: `statFile` does fail on Windows, the two rules' counts drifted apart with two tasks or a crash, it fired for files that do not exist, and `createFileAtomic` failed at creation. The design above replaced it. A reviewer of that found these, all fixed, and gaps in the comment:
+- system-call `access` and `stat` got `EBUSY`;
+- a rename with no source onto a held file waited;
+- the wait could not be cancelled;
+- a link at the end of the path was followed where the operation does not follow it;
+- a file removed during the wait was still busy;
+- a process crash ended holds;
+- holds whose time was over stayed in the table.
+
+A third reviewer, on the fixes, found no error in them and four smaller points, fixed: a file's times after a try that went through were those of the first try; `openFile` not following links looked at the link's target; two gaps in the comment.
+
+Not done: no test covers a link at the end of the path with `follow_symlinks` off, or a file removed while an open waits.
+
+**Tested** (`src/tests/rules_test.zig`, and `Holds`' own test in `rules.zig`):
+- on NTFS a held file gives `FileBusy` to open, stat, create, rename and delete, and `AccessDenied` to a rename onto it, each after the virtual time `std.Io` takes; a file whose path does not match, a file that does not exist, an open handle and `access` are as before; on the Linux and macOS personas nothing changes;
+- an open that starts while the file is held and is still trying when the hold ends succeeds; a process crash leaves the hold, a power loss ends it;
+- a cancel ends the tries of an open;
+- in system-call mode: `EBUSY` at once for open, unlink and rename, `EACCES` for a rename onto the file, and `faccessat` and `newfstatat` succeed.
+
+**Verified.** Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing; the same with `-Dsec`; Windows: 86 of 86 steps, 568 tests passed and 135 skipped; `zig fmt --check src build.zig test`. Not run: release builds, the Rust crate, SQLite, CPython.
+
+**One failure not explained.** In one earlier `-Dsec` run under the trap, one of the 502 tests of the main binary failed, and the log kept too little to name it. It did not come back: about 110 more runs of that binary under the trap, alone and six at a time, and 720 runs of the four new tests alone, all passed. Seeds are fixed, and this revision's code does nothing unless a test registers a hold, so the test was one that depends on something outside the simulation; which one is not known.
+
 ## Revision 185 (tests: a rule registered while a check is recorded)
 
 Revision 184 fixed a case where recording changed a run, and no test held the fix: a short-transfer rule registered while a stream receive waited reached that receive only when the check was recorded.

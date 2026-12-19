@@ -716,6 +716,95 @@ test "recorder: groups, the fewest and the most in one run, and the text (revisi
     try std.testing.expect(std.mem.indexOf(u8, text, ".lookup") == null);
 }
 
+/// Files another program holds open without sharing them, for a while
+/// (`Calls.heldByAnother`; plan4.md R5, revision 186).
+pub const Holds = struct {
+    pub const max = 8;
+
+    pub const Entry = struct {
+        node: u8,
+        /// Virtual time the program lets go at.
+        until_ns: u64,
+        path_len: u8,
+        path_buf: [path_max]u8 = undefined,
+
+        pub fn path(e: *const Entry) []const u8 {
+            return e.path_buf[0..e.path_len];
+        }
+    };
+
+    entries: [max]Entry = undefined,
+    len: u8 = 0,
+
+    pub fn clear(t: *Holds) void {
+        t.len = 0;
+    }
+
+    /// Forgets the holds that have ended, so that a run is as without
+    /// them again (and the 8 are those that last).
+    pub fn prune(t: *Holds, now_ns: u64) void {
+        var kept: u8 = 0;
+        for (t.entries[0..t.len]) |e| {
+            if (now_ns >= e.until_ns) continue;
+            t.entries[kept] = e;
+            kept += 1;
+        }
+        t.len = kept;
+    }
+
+    pub fn add(t: *Holds, node: u8, pattern: []const u8, until_ns: u64) void {
+        if (pattern.len > path_max) @panic("tardis: a held file's pattern is longer than 255 bytes");
+        if (t.len == max) @panic("tardis: more than 8 files held by another program in one run (env.calls().heldByAnother)");
+        const e = &t.entries[t.len];
+        e.* = .{ .node = node, .until_ns = until_ns, .path_len = @intCast(pattern.len) };
+        @memcpy(e.path_buf[0..pattern.len], pattern);
+        t.len += 1;
+    }
+
+    /// The node went down, and the programs on it (null: every node).
+    pub fn reboot(t: *Holds, node: ?u8) void {
+        var kept: u8 = 0;
+        for (t.entries[0..t.len]) |e| {
+            if (node == null or e.node == node.?) continue;
+            t.entries[kept] = e;
+            kept += 1;
+        }
+        t.len = kept;
+    }
+
+    /// Whether the file at `p` (from the node's root) is held at `now_ns`.
+    pub fn held(t: *const Holds, node: u8, p: []const u8, fold: bool, now_ns: u64) bool {
+        for (t.entries[0..t.len]) |*e| {
+            if (e.node == node and now_ns < e.until_ns and globMatch(e.path(), p, fold)) return true;
+        }
+        return false;
+    }
+};
+
+test "holds: by node, path and time, and gone at a reboot (revision 186)" {
+    var t: Holds = .{};
+    t.add(0, "data/*.db", 100);
+    t.add(1, "/log", std.math.maxInt(u64));
+    try std.testing.expect(t.held(0, "/data/a.db", true, 99));
+    try std.testing.expect(t.held(0, "/DATA/A.DB", true, 0));
+    try std.testing.expect(!t.held(0, "/data/a.db", true, 100));
+    try std.testing.expect(!t.held(1, "/data/a.db", true, 0));
+    try std.testing.expect(!t.held(0, "/data/sub/a.db", true, 0));
+    try std.testing.expect(t.held(1, "/log", true, 1 << 60));
+    t.prune(99);
+    try std.testing.expectEqual(@as(u8, 2), t.len);
+    t.add(0, "/gone", 100);
+    t.prune(100);
+    try std.testing.expectEqual(@as(u8, 1), t.len);
+    try std.testing.expect(t.held(1, "/log", true, 100));
+    t.add(0, "data/*.db", 1000);
+    t.reboot(0);
+    try std.testing.expect(!t.held(0, "/data/a.db", true, 0));
+    try std.testing.expect(t.held(1, "/log", true, 0));
+    t.reboot(null);
+    try std.testing.expectEqual(@as(u8, 0), t.len);
+}
+
 /// Answers for what the simulation does not answer in system-call mode
 /// (plan4.md R3, revision 183): a system call by its number, and a file
 /// of the host's own trees (`/proc`, `/sys`, `/dev`) by its path.

@@ -121,7 +121,7 @@ Not in scope: a constraint solver for input bytes; branches that depend on input
 
 ## R. Call rules and expectations
 
-**Done so far** (revision 177): R0's kinds for file operations and R1's `fail` and `delay` with path, node, `skip`, `times` and `until_reboot`, in both modes, with every review point of R0 and R1 above that concerns them. The call API is `env.calls().fail(kind, match, err, count)` and `.delay(kind, match, ns, count)`, not a chained builder: a chain's last value cannot be dropped silently in Zig. Revision 178 added `chance_ppm` and `short`; revision 179 network kinds (`connect`, `accept`, `send`, `recv`, `lookup`); revision 182 R2's expectations, with `CallExpect` fields in place of a chained builder. Revision 183 did R3 as `strayReturns(number, value)` and `strayFile(path, contents)`. Revision 184 did R4 as `Options.record_calls`, without call sites or path patterns. Not yet: `seedOnce`, R5.
+**Done so far** (revision 177): R0's kinds for file operations and R1's `fail` and `delay` with path, node, `skip`, `times` and `until_reboot`, in both modes, with every review point of R0 and R1 above that concerns them. The call API is `env.calls().fail(kind, match, err, count)` and `.delay(kind, match, ns, count)`, not a chained builder: a chain's last value cannot be dropped silently in Zig. Revision 178 added `chance_ppm` and `short`; revision 179 network kinds (`connect`, `accept`, `send`, `recv`, `lookup`); revision 182 R2's expectations, with `CallExpect` fields in place of a chained builder. Revision 183 did R3 as `strayReturns(number, value)` and `strayFile(path, contents)`. Revision 184 did R4 as `Options.record_calls`, without call sites or path patterns. Revision 186 did R5 as `Calls.heldByAnother`: a sharing violation another program causes, for a time. Not yet: `seedOnce`.
 
 ### R0. The operation vocabulary (public; designed first)
 
@@ -189,7 +189,7 @@ try calls.onStray(.{ .path = "/proc/self/cgroup" }).reply(.{ .contents = "0::/\n
 
 ### R5. Persona errors
 
-`vfs.Error` has no persona-specific errors today (differences are remaps, Sim.zig:3767). R5 first adds them to the model (an NTFS sharing violation, an APFS normalization clash), then maps each to the nearest errno in system-call mode, checked by the differential tests where such a file system is available.
+An error only one persona has. Two were named: an NTFS sharing violation and an APFS normalization clash. The clash is in the model (`Persona.normalizationInsensitive`). The sharing violation is not one the model gives by itself: since revision 181 the test's own handles share everything, as Zig opens them, so it comes from another program and the test says when (`env.calls().heldByAnother(pattern, ns)`, revision 186). The error is `error.FileBusy`, which `std.Io` already has; in system-call mode it is `EBUSY`. No differential test checks it.
 
 ## Order
 

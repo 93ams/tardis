@@ -345,6 +345,9 @@ rules: rules_mod.Table = .{},
 /// Answers for calls the simulation does not answer (`Env.calls`,
 /// revision 183): cleared with the rules.
 strays: rules_mod.Strays = .{},
+/// Files another program holds (`Calls.heldByAnother`, revision 186):
+/// cleared with the rules, and a node's at its crash.
+holds: rules_mod.Holds = .{},
 /// Counts the operations of a check's runs (`Options.record_calls`,
 /// revision 184); the caller's.
 call_recorder: ?*rules_mod.Recorder = null,
@@ -558,6 +561,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.plan = .init(config.faults);
     s.rules = .{};
     s.strays = .{};
+    s.holds = .{};
     s.call_recorder = null;
     s.rule_short = null;
     s.expect_broken = null;
@@ -783,6 +787,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
     s.rules.clear();
     s.strays.clear();
+    s.holds.clear();
     s.rule_short = null;
     s.expect_broken = null;
     s.trace.reset();
@@ -963,6 +968,7 @@ pub fn endRun(s: *Sim) void {
     s.plan.clearTargeted();
     s.rules.clear();
     s.strays.clear();
+    s.holds.clear();
 }
 
 fn resetTask(s: *Sim, id: TaskId) void {
@@ -1230,7 +1236,7 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     if (s.crash_at != null or s.limits_hit != 0) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
     // Nor are rules registered by setup (`Env.calls`).
-    if (s.rules.len != 0 or s.strays.len != 0) return false;
+    if (s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0) return false;
     // Programs registered by setup, processes and pipes are not in a snapshot.
     if (s.programs_len != 0 or !s.pipes.pristine()) return false;
     if (s.catalog.len != s.warm.catalog_len or s.catalogReached() != s.warm.catalog_reached) return false;
@@ -1502,7 +1508,7 @@ fn historyPoint(s: *Sim) void {
     // A security layer keeps state across nodes, and a pending targeted
     // fault counts operations on every node: the histories miss both.
     // So do rules' counts (revision 178).
-    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0 or s.strays.len != 0) h.blind = true;
+    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0) h.blind = true;
     if (h.blind or h.len == h.points.len) {
         h.blind = true;
         return;
@@ -2284,6 +2290,9 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     for (s.nodes) |*n| n.heap.reset();
     s.plan.clearTargeted();
     s.rules.reboot(null);
+    // The other programs go down with the machine, not with the program
+    // under test.
+    if (mode != .process_crash) s.holds.reboot(null);
     s.boot_count += 1;
     s.crash_count += 1;
 }
@@ -2352,6 +2361,7 @@ pub fn crashNode(s: *Sim, node: NodeId, mode: CrashMode) void {
 /// `crashNode`, sparing `spare` as well as the running task.
 fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void {
     s.rules.reboot(node);
+    if (mode != .process_crash) s.holds.reboot(node);
     sysemu.beforeCrash(s, node, mode);
     s.crashVfs(&s.nodes[node].vfs, node, mode);
     s.dropTasks(node, spare);
@@ -3341,6 +3351,72 @@ fn takeNetShort(s: *Sim) bool {
     return false;
 }
 
+/// Another program holds the files `pattern` matches on the running
+/// task's node, for `ns` from now (`Calls.heldByAnother`).
+pub fn addHold(s: *Sim, pattern: []const u8, ns: u64) void {
+    s.touchGlobal();
+    s.holds.prune(s.now_ns);
+    if (ns == 0) return;
+    s.holds.add(s.tasks[s.current].node, pattern, s.now_ns +| ns);
+}
+
+/// How long `std.Io` goes on trying on Windows when a file is in use:
+/// 14 tries, with a sleep of 0, 1, 2, 4 ... 2048 ms between them
+/// (`max_windows_kernel_bug_retries` in `std.Io.Threaded`), 4.095 s.
+const windows_busy_sleeps = 13;
+
+/// The running task's operation opens the file at `sub` anew: the error
+/// it fails with when another program holds that file (revision 186; a
+/// sharing violation, which only NTFS has), or null. Only a file that
+/// exists is held; `follow`: the operation opens what a link at the end
+/// of the path names, not the link. `retries`: `std.Io` tries again as it
+/// does on Windows, so the task sleeps here (a cancel ends that), and the
+/// operation goes through if the program lets go, or the file goes, in
+/// time; the caller looks the path up afresh. A system call has no such
+/// loop: refused at once.
+fn heldByAnother(s: *Sim, comptime E: type, dir: Dir, sub: []const u8, retries: bool, follow: bool, refusal: vfs_mod.Error) ?E {
+    if (s.holds.len == 0) return null;
+    if (s.tasks[s.current].harness or s.tasks[s.current].rules_quiet != 0) return null;
+    // The holds are state another task may add to, and time ends them.
+    s.touchGlobal();
+    s.holds.prune(s.now_ns);
+    const node = s.tasks[s.current].node;
+    var buf: [512]u8 = undefined;
+    const p = s.rulePathInto(&buf, dir, sub) orelse return null;
+    if (!s.heldNow(dir, sub, follow, node, p)) return null;
+    s.record(.note, 0, 0, 0, "held by another program");
+    if (!retries or s.config.emulate_syscalls) return vfsError(E, refusal);
+    var attempt: u6 = 0;
+    while (attempt < windows_busy_sleeps) : (attempt += 1) {
+        const sleep_ms = (@as(u64, 1) << attempt) >> 1;
+        if (comptime fault.hasError(E, "Canceled")) {
+            if (sleep_ms != 0) s.sleepUntil(s.now_ns + sleep_ms * std.time.ns_per_ms, true);
+            s.cancelPoint() catch return @field(E, "Canceled");
+        } else if (sleep_ms != 0) s.sleepUntil(s.now_ns + sleep_ms * std.time.ns_per_ms, false);
+        if (!s.heldNow(dir, sub, follow, node, p)) {
+            s.holds.prune(s.now_ns);
+            // The operation happens now, not when it was first tried.
+            s.syncClock();
+            return null;
+        }
+    }
+    return vfsError(E, refusal);
+}
+
+fn pathNamesSomething(s: *Sim, dir: Dir, sub: []const u8) bool {
+    const parent = s.dirInode(dir) catch return false;
+    _ = s.vfs.lookupEx(parent, sub, false) catch return false;
+    return true;
+}
+
+/// Whether a file is at `sub` now and a hold of `node` matches its path `p`.
+fn heldNow(s: *Sim, dir: Dir, sub: []const u8, follow: bool, node: NodeId, p: []const u8) bool {
+    const parent = s.dirInode(dir) catch return false;
+    const ino = s.vfs.lookupEx(parent, sub, follow) catch return false;
+    if (s.vfs.inodes[ino].kind != .file) return false;
+    return s.holds.held(node, p, true, s.now_ns);
+}
+
 /// A system call the simulation left unanswered, made by the running
 /// task: what a rule answers it (revision 183). The harness's tasks get
 /// no answer.
@@ -4280,6 +4356,9 @@ fn dirStatFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
     const E = Dir.StatFileError;
     try s.enter(E);
     if (s.rulesAtPath(E, .stat, dir, sub_path)) |e| return e;
+    // On Windows a stat by path opens the file (an `access` does not).
+    // A system call's stat opens nothing, and never says busy.
+    if (!s.config.emulate_syscalls) if (s.heldByAnother(E, dir, sub_path, true, options.follow_symlinks, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secVfs(.stat, parent, sub_path);
     const ino = s.vfs.lookupEx(parent, sub_path, options.follow_symlinks) catch |err| switch (err) {
@@ -4317,6 +4396,8 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     s.syncClock();
     if (s.rulesAtPath(E, .create, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
+    // An exclusive create of a file that exists fails as that.
+    if (!options.exclusive) if (s.heldByAnother(E, dir, sub_path, true, true, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.create, sub_path);
     const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate }) catch |err|
@@ -4334,6 +4415,8 @@ fn dirOpenFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
     try s.enter(E);
     if (s.rulesAtPath(E, .open, dir, sub_path)) |e| return e;
     if (s.injected(E, .open)) |e| return e;
+    // (Not following a link at the end opens the link itself, which nobody holds.)
+    if (s.heldByAnother(E, dir, sub_path, true, options.follow_symlinks, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.open, sub_path);
     s.secVfs(.open, parent, sub_path);
@@ -4365,6 +4448,8 @@ fn dirDeleteFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.D
     s.syncClock();
     if (s.rulesAtPath(E, .delete, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    // A delete does not try again.
+    if (s.heldByAnother(E, dir, sub_path, false, false, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.delete, sub_path);
     s.vfs.deleteFile(parent, sub_path) catch |err| return vfsError(E, err);
@@ -4392,6 +4477,12 @@ fn dirRenameRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, n
     s.syncClock();
     if (s.rulesAtPaths(E, .rename, old_dir, old_sub_path, .{ new_dir, new_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    // The source is opened first; a held file renamed over refuses access.
+    // (Only once the source is open: one that is not there fails as that.)
+    if (s.heldByAnother(E, old_dir, old_sub_path, true, false, error.FileBusy)) |e| return e;
+    if (s.holds.len != 0 and s.pathNamesSomething(old_dir, old_sub_path)) {
+        if (s.heldByAnother(E, new_dir, new_sub_path, true, false, error.AccessDenied)) |e| return e;
+    }
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
     s.secPath(.rename, old_sub_path);
@@ -4445,6 +4536,7 @@ fn dirRenamePreserveRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []con
     s.syncClock();
     if (s.rulesAtPaths(E, .rename, old_dir, old_sub_path, .{ new_dir, new_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.heldByAnother(E, old_dir, old_sub_path, true, false, error.FileBusy)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
     if (s.vfs.lookupEx(new_parent, new_sub_path, false)) |_| {

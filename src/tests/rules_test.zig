@@ -999,3 +999,145 @@ test "recorder: a rule registered while a receive waits does not reach it, recor
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A persona's own errors (revision 186)
+
+const ms = std.time.ns_per_ms;
+
+fn heldBody(env: *tardis.Env) !void {
+    const io = env.io;
+    const ntfs = env.sim.vfs.persona == .windows_ntfs;
+    try env.dir.writeFile(io, .{ .sub_path = "app.db", .data = "rows" });
+    try env.dir.writeFile(io, .{ .sub_path = "other", .data = "x" });
+    const kept = try env.dir.openFile(io, "app.db", .{});
+    defer kept.close(io);
+    env.calls().heldByAnother("*.DB", 60 * std.time.ns_per_s);
+    if (!ntfs) {
+        // Nowhere else does an open file refuse anyone.
+        (try env.dir.openFile(io, "app.db", .{})).close(io);
+        try env.dir.rename("app.db", env.dir, "app.old", io);
+        try env.dir.deleteFile(io, "app.old");
+        return;
+    }
+    // What opens the file anew is refused after std.Io's 4.095 s of tries.
+    var at = env.sim.now_ns;
+    try testing.expectError(error.FileBusy, env.dir.openFile(io, "app.db", .{}));
+    try testing.expect(env.sim.now_ns - at >= 4095 * ms and env.sim.now_ns - at < 4200 * ms);
+    at = env.sim.now_ns;
+    try testing.expectError(error.FileBusy, env.dir.statFile(io, "app.db", .{}));
+    try testing.expect(env.sim.now_ns - at >= 4095 * ms);
+    try testing.expectError(error.FileBusy, env.dir.createFile(io, "app.db", .{}));
+    at = env.sim.now_ns;
+    try testing.expectError(error.FileBusy, env.dir.rename("app.db", env.dir, "app.old", io));
+    try testing.expect(env.sim.now_ns - at >= 4095 * ms);
+    try testing.expectError(error.AccessDenied, env.dir.rename("other", env.dir, "app.db", io));
+    // A source that is not there fails as that, at once.
+    at = env.sim.now_ns;
+    try testing.expectError(error.FileNotFound, env.dir.rename("nothing", env.dir, "app.db", io));
+    try testing.expect(env.sim.now_ns - at < 100 * ms);
+    // A delete is refused at once.
+    at = env.sim.now_ns;
+    try testing.expectError(error.FileBusy, env.dir.deleteFile(io, "app.db"));
+    try testing.expect(env.sim.now_ns - at < 100 * ms);
+    // An atomic file is made, and fails where it replaces the held one.
+    {
+        var atomic = try env.dir.createFileAtomic(io, "app.db", .{ .replace = true });
+        defer atomic.deinit(io);
+        try atomic.file.writePositionalAll(io, "new", 0);
+        try testing.expectError(error.AccessDenied, atomic.replace(io));
+    }
+    // What does not open it anew goes on: the handle held, and an access.
+    at = env.sim.now_ns;
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try kept.readPositionalAll(io, &buf, 0));
+    try env.dir.access(io, "app.db", .{});
+    // As without it: an exclusive create, a file that is not there, and
+    // a file nobody holds.
+    try testing.expectError(error.PathAlreadyExists, env.dir.createFile(io, "app.db", .{ .exclusive = true }));
+    try testing.expectError(error.FileNotFound, env.dir.openFile(io, "none.db", .{}));
+    (try env.dir.openFile(io, "other", .{})).close(io);
+    try testing.expect(env.sim.now_ns - at < 100 * ms);
+    // The program lets go.
+    try io.sleep(.fromSeconds(60), .awake);
+    (try env.dir.openFile(io, "app.db", .{})).close(io);
+    try env.dir.deleteFile(io, "app.db");
+}
+
+test "persona errors: a file another program holds is busy on NTFS, and only there" {
+    const o: tardis.Options = .{ .iterations = 3, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .personas = &.{ .windows_ntfs, .linux_ext4, .macos_apfs } };
+    try tardis.check(testing.allocator, heldBody, o);
+}
+
+fn heldBriefly(env: *tardis.Env) !void {
+    const io = env.io;
+    try env.dir.writeFile(io, .{ .sub_path = "app.db", .data = "rows" });
+    env.calls().heldByAnother("app.db", std.time.ns_per_s);
+    // The tries come 0, 1, 3, 7 ... 511, 1023 ms after the first: the one
+    // at 1023 ms finds the file free.
+    const at = env.sim.now_ns;
+    (try env.dir.openFile(io, "app.db", .{})).close(io);
+    try testing.expect(env.sim.now_ns - at >= 1023 * ms and env.sim.now_ns - at < 1100 * ms);
+    // A hold that ended leaves nothing behind.
+    try testing.expectEqual(@as(u8, 0), env.sim.holds.len);
+    for (0..20) |_| env.calls().heldByAnother("app.db", 0);
+    // The other program outlives a crash of the process under test, and
+    // goes down with the machine.
+    env.calls().heldByAnother("app.db", std.math.maxInt(u64));
+    try testing.expectError(error.FileBusy, env.dir.deleteFile(io, "app.db"));
+    try env.crashAndReboot(.process_crash);
+    try testing.expectError(error.FileBusy, env.dir.deleteFile(io, "app.db"));
+    try env.crashAndReboot(.power_loss);
+    try testing.expectEqual(@as(u8, 0), env.sim.holds.len);
+}
+
+fn heldCanceled(env: *tardis.Env) !void {
+    const io = env.io;
+    try env.dir.writeFile(io, .{ .sub_path = "app.db", .data = "rows" });
+    env.calls().heldByAnother("app.db", std.math.maxInt(u64));
+    const open = struct {
+        fn run(e: *tardis.Env) !void {
+            (try e.dir.openFile(e.io, "app.db", .{})).close(e.io);
+        }
+    }.run;
+    var f = try io.concurrent(open, .{env});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    // The open is in its tries: a cancel ends them.
+    const at = env.sim.now_ns;
+    try testing.expectError(error.Canceled, f.cancel(io));
+    try testing.expect(env.sim.now_ns - at < 100 * ms);
+}
+
+test "persona errors: a cancel ends the tries of an open of a held file" {
+    try tardis.check(testing.allocator, heldCanceled, .{ .iterations = 3, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .personas = &.{.windows_ntfs} });
+}
+
+test "persona errors: a try after the program lets go succeeds, and only the machine going down ends a hold" {
+    try tardis.check(testing.allocator, heldBriefly, .{ .iterations = 3, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 }, .personas = &.{.windows_ntfs} });
+}
+
+fn heldRaw(env: *tardis.Env) !void {
+    try env.dir.writeFile(env.io, .{ .sub_path = "app.db", .data = "rows" });
+    try env.dir.writeFile(env.io, .{ .sub_path = "other", .data = "x" });
+    env.calls().heldByAnother("app.db", std.time.ns_per_s);
+    // A system call does not try again.
+    const at = env.sim.now_ns;
+    try testing.expectEqual(linux.E.BUSY, errnoOf(linux.openat(-100, "/app.db", .{ .ACCMODE = .RDONLY }, 0)));
+    try testing.expectEqual(linux.E.BUSY, errnoOf(linux.unlinkat(-100, "/app.db", 0)));
+    try testing.expectEqual(linux.E.ACCES, errnoOf(linux.renameat(-100, "/other", -100, "/app.db")));
+    try testing.expectEqual(linux.E.BUSY, errnoOf(linux.renameat(-100, "/app.db", -100, "/app.old")));
+    // A stat and an access open nothing.
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(linux.faccessat(-100, "/app.db", 0, 0)));
+    var st: [144]u8 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(linux.syscall4(.newfstatat, @bitCast(@as(isize, -100)), @intFromPtr("/app.db"), @intFromPtr(&st), 0)));
+    try testing.expect(env.sim.now_ns - at < 100 * ms);
+    try env.io.sleep(.fromSeconds(1), .awake);
+    const again = linux.openat(-100, "/app.db", .{ .ACCMODE = .RDONLY }, 0);
+    try testing.expectEqual(linux.E.SUCCESS, errnoOf(again));
+    _ = linux.close(@intCast(again));
+}
+
+test "persona errors: in system-call mode a held file is EBUSY, at once" {
+    if (!tardis.syscall_mode_supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(testing.allocator, heldRaw, .{ .iterations = 2, .mode = .syscalls, .personas = &.{.windows_ntfs}, .faults = .{ .io_error_ppm = 0, .short_io_ppm = 0 } });
+}

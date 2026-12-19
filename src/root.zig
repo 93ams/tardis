@@ -261,6 +261,53 @@ pub const Calls = struct {
         }, if (e.after) |a| .{ a.kind, a.match } else null);
     }
 
+    /// Another program holds the files `path` matches (a pattern, as a
+    /// rule's, written with `/`) open without sharing them for `ns` of
+    /// virtual time from now, as an antivirus scanner, an indexer, a
+    /// backup or an editor does on Windows (plan4.md R5, revision 186).
+    /// What follows is a sharing violation, an error only NTFS has; on
+    /// every other persona this does nothing, since an open file refuses
+    /// no one there, so a test that runs on several personas keeps one
+    /// body. On `windows_ntfs`, while a file that exists is held:
+    /// - `openFile`, `statFile` and a `createFile` that is not exclusive
+    ///   fail with `error.FileBusy`, after `std.Io` has tried as it does
+    ///   on Windows: 14 times, sleeping 0, 1, 2, 4 ... 2048 ms between
+    ///   them (4.095 s; a cancel ends the wait). If the program lets go
+    ///   meanwhile, the try after that goes through;
+    /// - `rename` fails the same way with the file as its source, and
+    ///   with `error.AccessDenied` onto it; so `createFileAtomic` makes
+    ///   its temporary file and fails at `replace`;
+    /// - `deleteFile` fails with `error.FileBusy` at once.
+    /// A handle the test already holds goes on working, and `access`, an
+    /// exclusive `createFile` (`PathAlreadyExists`) and a path that names
+    /// no file are as without it.
+    ///
+    /// The pattern is matched when an operation is made, against the path
+    /// as the operation wrote it: a file made later whose path matches is
+    /// held too (with `data/*`, the temporary file of `createFileAtomic`,
+    /// which then fails as a rename's source and is left behind), and a
+    /// file reached through a link is held by the link's path. The files
+    /// are those on the node of the task that calls this. A power loss on
+    /// the node ends it, and the run's end; a crash of the process under
+    /// test alone does not. `std.math.maxInt(u64)`: for the rest of the
+    /// run. In a check in system-call mode (its `env.dir` calls too) an
+    /// open, an unlink and a rename fail at once with `EBUSY` (a rename
+    /// onto the file: `EACCES`), since the retries are `std.Io`'s;
+    /// `stat`, `access` and `truncate` by path are not refused. Not
+    /// modelled: a program that shares deletion, `readLink`, hard links,
+    /// permissions, starting a held program, and directories. 8 at a
+    /// time. The model itself never gives this error for the test's own
+    /// handles, which Zig opens sharing everything
+    /// (`Persona.mandatoryLocks`). Experimental (docs/stability.md).
+    ///
+    /// ```zig
+    /// env.calls().heldByAnother("data/*.db", 200 * std.time.ns_per_ms);
+    /// ```
+    pub fn heldByAnother(c: Calls, path: []const u8, ns: u64) void {
+        if (c.sim.vfs.persona != .windows_ntfs) return;
+        c.sim.addHold(path, ns);
+    }
+
     /// System-call mode: a system call the simulation does not answer,
     /// by its number on the target (x86_64: `sysfs` is 139), returns
     /// `value` instead of failing the run with `error.StraySyscall`
