@@ -444,6 +444,9 @@ daemon_error: ?anyerror,
 crash_at: ?CrashArm = null,
 /// The limits reached in this run, one bit per `Limit` (`limitHit`).
 limits_hit: u32 = 0,
+/// The resource limits (`Env.setResourceLimits`) this run was refused by
+/// and has noted in its trace: one bit per `vfs_mod.ResourceKind`.
+resources_noted: u8 = 0,
 /// The limits named on standard error so far by this simulator: once each,
 /// not once per run.
 limits_printed: u32,
@@ -623,6 +626,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
         nodes_ready += 1;
     }
     for (s.nodes) |*n| n.vfs.limit_hook = .{ .ctx = s, .f = vfsLimitThunk };
+    for (s.nodes) |*n| n.vfs.resource_hook = .{ .ctx = s, .f = vfsResourceThunk };
     s.vfs = &s.nodes[0].vfs;
     s.net = try .init(gpa, limits.net, config.nodes);
     errdefer s.net.deinit();
@@ -795,6 +799,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     tls_sim = s;
     s.crash_at = null;
     s.limits_hit = 0;
+    s.resources_noted = 0;
     // The variables of the thread that runs it.
     s.task_copies.beginRun();
     s.seed = seed;
@@ -1267,7 +1272,7 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     if (s.daemon_error != null or s.deadlocked or s.chaos_active or s.heal_at_ns != 0) return false;
     if (s.boot_count != 1 or s.crash_count != 0) return false;
     // Nor is a crash setup armed (`Env.crashAt`), nor a limit it reached.
-    if (s.crash_at != null or s.limits_hit != 0) return false;
+    if (s.crash_at != null or s.limits_hit != 0 or s.resources_noted != 0) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
     // Nor are rules registered by setup (`Env.calls`).
     if (s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0) return false;
@@ -3142,6 +3147,26 @@ fn vfsLimitThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.LimitKind
     }, node);
 }
 
+/// An operation was refused by a limit the test set: noted in the trace
+/// the first time in a run, for whoever reads it, and nothing more (it is
+/// the system's limit, not the simulation's).
+fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.ResourceKind) void {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    const bit = @as(u8, 1) << @backingInt(kind);
+    if (s.resources_noted & bit != 0) return;
+    s.resources_noted |= bit;
+    const node: NodeId = for (s.nodes, 0..) |*n, i| {
+        if (&n.vfs == v) break @intCast(i);
+    } else 0;
+    const max: u64 = switch (kind) {
+        .disk_pages => v.resources.disk_pages.?,
+        .files => v.resources.files.?,
+        .open_files => v.resources.open_files.?,
+        .symlink_hops => v.resources.symlink_hops.?,
+    };
+    s.trace.record(s.now_ns, s.current, .note, node, @backingInt(kind), max, "resource limit reached");
+}
+
 fn netLimitThunk(ctx: *anyopaque, node: NodeId) void {
     const s: *Sim = @ptrCast(@alignCast(ctx));
     s.limitHit(.net_sockets_max, node);
@@ -3172,6 +3197,22 @@ fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
     if (probabilistic and s.plan.isEnabled(.io_error) and s.decider.chance(.fault, s.config.faults.io_error_ppm)) {
         s.record(.fault, @backingInt(op), 0, 0, "InputOutput");
         return fault.castError(E, error.InputOutput);
+    }
+    // A disk that is full, a process at its limit of open files (revision
+    // 189): only where the operation has the error, and drawn only when
+    // the rate is set.
+    const f = &s.config.faults;
+    if (comptime fault.hasError(E, "NoSpaceLeft")) {
+        if (op == .write and f.no_space_ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chance(.fault, f.no_space_ppm)) {
+            s.record(.fault, @backingInt(op), 0, 0, "NoSpaceLeft");
+            return @field(E, "NoSpaceLeft");
+        }
+    }
+    if (comptime fault.hasError(E, "ProcessFdQuotaExceeded")) {
+        if ((op == .open or op == .accept or op == .connect) and f.fd_quota_ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chance(.fault, f.fd_quota_ppm)) {
+            s.record(.fault, @backingInt(op), 0, 0, "ProcessFdQuotaExceeded");
+            return @field(E, "ProcessFdQuotaExceeded");
+        }
     }
     s.rule_short = short;
     return null;
@@ -4455,6 +4496,8 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     if (!options.exclusive) if (s.heldByAnother(E, dir, sub_path, true, true, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.create, sub_path);
+    // No file is made or truncated by a create that cannot open it.
+    s.vfs.handlesFree(1) catch |err| return vfsError(E, err);
     const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate }) catch |err|
         return vfsError(E, err);
     const h = s.vfs.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
@@ -4622,6 +4665,8 @@ fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8,
     var parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     var target_dir = dir;
     var close_dir = false;
+    // Nothing is made by a create that cannot open what it makes.
+    s.vfs.handlesFree(if (parent_path.len > 0) 2 else 1) catch |err| return vfsError(E, err);
     if (parent_path.len > 0) {
         const trimmed = std.mem.trimEnd(u8, parent_path, "/\\");
         parent = if (options.make_path)
@@ -6388,6 +6433,15 @@ pub fn mountDevice(s: *Sim, sub_path: []const u8, options: vfs_mod.DeviceOptions
     const id = try s.vfs.mountDevice(made.inode, options);
     s.record(.note, id, made.inode, 0, "device mounted");
     return id;
+}
+
+/// `Env.setResourceLimits`: the limits of the calling task's node, from
+/// now on.
+pub fn setResourceLimits(s: *Sim, limits: vfs_mod.ResourceLimits) void {
+    s.vfs.resources = limits;
+    // Later operations depend on them: no step commutes with this one.
+    s.touchGlobal();
+    s.record(.note, limits.disk_pages orelse std.math.maxInt(u32), limits.files orelse std.math.maxInt(u32), (@as(u64, limits.open_files orelse std.math.maxInt(u32)) << 16) | @as(u64, limits.symlink_hops orelse 0xFFFF), "resource limits set");
 }
 
 /// `Env.seedFile`: a file the code under test finds as if it had been

@@ -7734,3 +7734,44 @@ test "system-call mode: ioctl(FICLONE) clones where the filesystem can, and a mo
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, ficloneCalls, .{ .iterations = 10, .mode = .syscalls, .personas = &.{ .linux_ext4, .linux_xfs }, .faults = .{ .io_error_ppm = 0 } });
 }
+
+// --- Resource limits (revision 189) ----------------------------------------------
+
+fn resourceCalls(env: *Env) !void {
+    const a = try open("a", o_creat | o_rdwr);
+    defer close(a);
+    try writeAll(a, "x");
+    // (`symlinkat` is not one of the calls the mode answers.)
+    try env.dir.symLink(env.io, "a", "l1", .{});
+    try env.dir.symLink(env.io, "l1", "l2", .{});
+
+    // ELOOP: a path through more links than the limit.
+    env.setResourceLimits(.{ .symlink_hops = 1 });
+    try testing.expectEqual(errOf(.LOOP), openAt(cwd, "l2", o_rdonly));
+    const through = try open("l1", o_rdonly);
+    close(through);
+
+    // EMFILE: `a` is open, and no more may be. A create that is refused
+    // makes no file.
+    env.setResourceLimits(.{ .open_files = 1 });
+    try testing.expectEqual(errOf(.MFILE), openAt(cwd, "a", o_rdonly));
+    try testing.expectEqual(errOf(.MFILE), openAt(cwd, "new", o_creat | o_rdwr));
+    env.setResourceLimits(.{});
+    try testing.expectEqual(errOf(.NOENT), openAt(cwd, "new", o_rdonly));
+
+    // ENOSPC: the disk holds three pages, which `a` and the two links'
+    // targets have; then no more files.
+    env.setResourceLimits(.{ .disk_pages = 3 });
+    try testing.expectEqual(@as(isize, 1), sys(.pwrite64, a, @intFromPtr("y"), 1, 1));
+    try testing.expectEqual(errOf(.NOSPC), sys(.pwrite64, a, @intFromPtr("z"), 1, 4096));
+    env.setResourceLimits(.{ .files = 4 });
+    try testing.expectEqual(errOf(.NOSPC), sys(.mkdirat, cwd, @intFromPtr("d"), 0o755, 0));
+    try testing.expectEqual(errOf(.NOSPC), openAt(cwd, "new", o_creat | o_rdwr));
+    env.setResourceLimits(.{});
+    try testing.expectEqual(@as(isize, 0), sys(.mkdirat, cwd, @intFromPtr("d"), 0o755, 0));
+}
+
+test "system-call mode: resource limits answer ENOSPC, EMFILE and ELOOP" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, resourceCalls, .{ .iterations = 10, .mode = .syscalls, .faults = .{ .io_error_ppm = 0 } });
+}

@@ -551,6 +551,32 @@ pub const Options = struct {
     /// How often, at most, a campaign with `resume_campaign` saves its
     /// progress (0: after every iteration).
     resume_save_ns: u64 = 10 * std.time.ns_per_s,
+    /// A text file of the failures this check has found, to commit with
+    /// the tests (revision 189): one replay token a line, the shrunk run's
+    /// where the failure was shrunk, with the error it failed with after
+    /// a `#`. A check that fails adds its token (a line that is there
+    /// already is not added again); every check runs the file's tokens
+    /// before its campaign, and one that fails fails the check, as a
+    /// failing iteration does, without being shrunk again. A token that
+    /// passes stays: unlike the failed runs of `corpus_dir`, which are
+    /// dropped once they pass, these are regression tests, and a line
+    /// goes when someone deletes it. A line that fails ends the check
+    /// there, under `keep_going` too, and its run counts as a run of the
+    /// check (a `sometimes` it makes true is true). The path is from the working
+    /// directory (the project's root under `zig build test`); its
+    /// directories are made. Lines that are empty or begin with `#` are
+    /// comments, a token of a persona the check does not run is passed
+    /// over, and one that does not parse is named and passed over.
+    ///
+    /// A token pins a run by its seed and the decisions that matter, so
+    /// it keeps failing only while the code draws the same decisions on
+    /// the way: after an edit that adds or removes a draw it may pass
+    /// though the bug is still there (`replay_fuzzy` looks nearby). Not
+    /// run under `seed` or `replay`, which replay one run. Read and
+    /// written with `corpus_io` (tests: `std.testing.io`); elsewhere
+    /// nothing is read or kept without it. Experimental
+    /// (docs/stability.md).
+    regressions: ?[]const u8 = null,
     /// The `std.Io` that reads and writes the corpus file and writes
     /// the trace files of `trace_dir`. Tests use `std.testing.io` when
     /// this is null; elsewhere nothing is kept or written without it.
@@ -1199,6 +1225,38 @@ pub const Env = struct {
     /// starts. At most three devices can be mounted in a run.
     pub fn mountDevice(env: *Env, sub_path: []const u8, options: DeviceOptions) !void {
         _ = try env.sim.mountDevice(sub_path, options);
+    }
+
+    /// The resource limits of the calling task's node, from now on
+    /// (revision 189): how many 4 KiB pages its disk holds and how many
+    /// files (`error.NoSpaceLeft`, `ENOSPC`), how many files and
+    /// directories may be open at once on the node, by all its tasks and
+    /// programs together (`error.ProcessFdQuotaExceeded`, `EMFILE`), and how many symbolic links one path may go through
+    /// (`error.SymLinkLoop`, `ELOOP`). A field left null has no limit
+    /// but the simulation's own (`Options.limits`), and each call replaces
+    /// all four, so `.{}` lifts them. Experimental (docs/stability.md).
+    ///
+    /// These are limits of the system the code runs on, which the code
+    /// must handle, where `Options.limits` are the simulation's: an
+    /// operation one of these refuses is not reported as a limit of the
+    /// simulation. The disk counts what the files hold now: the pages of
+    /// every file that has a name or is open, a page two clones share
+    /// once and a hole not at all. So writing over a file's own page
+    /// takes no room, synced or not, a delete makes room at once, and a
+    /// file deleted while open keeps its pages until it is closed. A
+    /// truncation is never refused. A limit below what is in use (one
+    /// lowered, or a power loss that brought a deleted file back)
+    /// refuses the next new page, file or open and takes nothing away. The limits stay through a crash of the
+    /// node (the disk is the same disk) and end with the run. Sockets and
+    /// pipes are not counted among open files; a `.connect` or `.accept`
+    /// rule, or `faults.fd_quota_ppm`, fails those. In system-call mode
+    /// the program sees `ENOSPC`, `EMFILE` and `ELOOP`.
+    ///
+    /// ```zig
+    /// env.setResourceLimits(.{ .disk_pages = 16, .open_files = 8 });
+    /// ```
+    pub fn setResourceLimits(env: *Env, limits: ResourceLimits) void {
+        env.sim.setResourceLimits(limits);
     }
 
     /// A file the code under test finds as if it had been there before
@@ -1953,6 +2011,7 @@ pub const CloneError = Sim.CloneError;
 pub const any_program = Sim.any_program;
 /// What a device mounted with `Env.mountDevice` can do.
 pub const DeviceOptions = vfs.DeviceOptions;
+pub const ResourceLimits = vfs.ResourceLimits;
 
 /// Clones `src` into `dst`: `src`'s blocks replace the same blocks of
 /// `dst`, and the two share them until one is written (a reflink; Linux's
@@ -3222,6 +3281,13 @@ fn checkOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opti
         return;
     }
 
+    const regress = Regressions.open(options);
+    if (regress) |r| {
+        try r.run(gpa, s, body, options);
+        // What `keep` reads is this campaign's, not an earlier check's.
+        if (options.shrink_report) |rep| rep.* = .{};
+    }
+
     var keeping = Keeping.open(gpa, body, options, caller);
     defer if (keeping) |*k| k.close(gpa);
     const keep: ?*Keeping = if (keeping) |*k| k else null;
@@ -3231,8 +3297,142 @@ fn checkOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opti
         if (result) |_| {} else |_| for (s.reported[0..s.reported_len]) |r| k.kept.addFailure(r);
         k.save(gpa);
     }
+    if (regress) |r| if (result) |_| {} else |err| r.keep(gpa, s, options, err);
     return result;
 }
+
+/// `Options.regressions`: the text file of replay tokens a check runs
+/// first and adds its failures to.
+const Regressions = struct {
+    io: std.Io,
+    path: []const u8,
+    report: bool,
+
+    const header =
+        \\# tardis regressions: replay tokens of runs that failed, one a line.
+        \\# The check that names this file runs them before its campaign.
+        \\# Commit this file; delete a line to retire it.
+        \\
+    ;
+    const bytes_max = 4 << 20;
+
+    fn open(options: Options) ?Regressions {
+        const path = options.regressions orelse return null;
+        const io = options.corpus_io orelse (if (builtin.is_test) std.testing.io else {
+            if (options.report) std.debug.print("tardis: Options.regressions is set but there is no Io to read {s} with (Options.corpus_io)\n", .{path});
+            return null;
+        });
+        return .{ .io = io, .path = path, .report = options.report };
+    }
+
+    /// The file's contents; null when there is no file. A file that is
+    /// there and cannot be read is an error: it is neither run nor
+    /// replaced.
+    fn read(r: Regressions, gpa: Allocator) error{Unreadable}!?[]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(r.io, r.path, gpa, .limited(bytes_max)) catch |err| {
+            if (err == error.FileNotFound) return null;
+            std.debug.print("tardis: cannot read regressions {s} ({s}): its runs are not run, and nothing is added to it\n", .{ r.path, @errorName(err) });
+            return error.Unreadable;
+        };
+    }
+
+    /// The token of a line, or null for a comment or an empty line.
+    fn tokenOf(line: []const u8) ?[]const u8 {
+        const text = std.mem.trim(u8, line, " \t\r");
+        if (text.len == 0 or text[0] == '#') return null;
+        const end = std.mem.indexOfAny(u8, text, " \t#") orelse text.len;
+        return text[0..end];
+    }
+
+    /// Runs every token of the file; the first that fails fails the check.
+    fn run(r: Regressions, gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options) !void {
+        const bytes = (r.read(gpa) catch return) orelse return;
+        defer gpa.free(bytes);
+        var o = options;
+        o.replay_report = null;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        var number: u32 = 0;
+        while (lines.next()) |line| {
+            number += 1;
+            const text = tokenOf(line) orelse continue;
+            var tok = shrink.parseToken(gpa, text) catch {
+                if (r.report) std.debug.print("tardis: {s}:{d}: not a replay token; passed over\n", .{ r.path, number });
+                continue;
+            };
+            const persona = std.meta.stringToEnum(Persona, tok.persona);
+            tok.deinit(gpa);
+            if (persona == null) {
+                if (r.report) std.debug.print("tardis: {s}:{d}: no such persona; passed over\n", .{ r.path, number });
+                continue;
+            }
+            if (std.mem.indexOfScalar(Persona, options.personas, persona.?) == null) continue;
+            runToken(gpa, s, body, text, o) catch |err| {
+                if (r.report) std.debug.print("tardis: that run is a regression kept in {s}:{d}; replay it with:  TARDIS_REPLAY={s} {s}\n\n", .{ r.path, number, text, replayCommand() });
+                return err;
+            };
+        }
+    }
+
+    /// The check failed with `err`: its tokens are added to the file.
+    fn keep(r: Regressions, gpa: Allocator, s: *const Sim, options: Options, err: anyerror) void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        // A file that cannot be read is left as it is.
+        const old = r.read(gpa) catch return;
+        defer if (old) |b| gpa.free(b);
+        out.appendSlice(gpa, old orelse header) catch return;
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') out.append(gpa, '\n') catch return;
+        const before = out.items.len;
+
+        if (options.keep_going) |log| {
+            for (log.slice()) |*e| r.add(gpa, &out, e.token(), e.persona, e.seed, &.{}, e.err);
+        } else if (s.reported_len > 0) {
+            // The first failure is the one the check reported and shrank.
+            const f = &s.reported[0];
+            const shrunk: []const u8 = if (options.shrink_report) |rep| rep.token() else "";
+            r.add(gpa, &out, shrunk, f.persona, f.seed, f.forcedSlice(), err);
+        }
+        if (out.items.len == before) return;
+
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(r.path)) |dir| cwd.createDirPath(r.io, dir) catch |e| {
+            std.debug.print("tardis: cannot create the directory of regressions {s} ({s})\n", .{ r.path, @errorName(e) });
+            return;
+        };
+        // Written whole beside it and renamed into place: a check killed
+        // here leaves the file as it was.
+        const tmp = std.fmt.allocPrint(gpa, "{s}.{x}.tmp", .{ r.path, std.hash.Wyhash.hash(@intFromPtr(out.items.ptr), out.items) }) catch return;
+        defer gpa.free(tmp);
+        cwd.writeFile(r.io, .{ .sub_path = tmp, .data = out.items }) catch |e| {
+            std.debug.print("tardis: cannot write regressions {s} ({s})\n", .{ tmp, @errorName(e) });
+            cwd.deleteFile(r.io, tmp) catch {};
+            return;
+        };
+        std.Io.Dir.rename(cwd, tmp, cwd, r.path, r.io) catch |e| {
+            std.debug.print("tardis: cannot replace regressions {s} ({s})\n", .{ r.path, @errorName(e) });
+            cwd.deleteFile(r.io, tmp) catch {};
+            return;
+        };
+        if (r.report) std.debug.print("tardis: kept in {s}: every later check runs it first (commit the file)\n", .{r.path});
+    }
+
+    /// Adds a line for `token` unless the file has it. A token that is
+    /// empty (the failure was not shrunk, or its token did not fit) or is
+    /// of another run gives way to the run as found: its seed with the
+    /// decisions it was given (`forced`: a guided run's).
+    fn add(r: Regressions, gpa: Allocator, out: *std.ArrayList(u8), token: []const u8, persona: Persona, seed: u64, forced: []const decide.Forced, err: anyerror) void {
+        _ = r;
+        var prefix_buf: [96]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "{s}:0x{x:0>16}:", .{ @tagName(persona), seed }) catch return;
+        var found_buf: [FailureLog.token_bytes_max]u8 = undefined;
+        const text = if (token.len > 0 and std.mem.startsWith(u8, token, prefix)) token else (shrink.formatToken(&found_buf, @tagName(persona), seed, null, forced) orelse return);
+        var lines = std.mem.splitScalar(u8, out.items, '\n');
+        while (lines.next()) |line| {
+            if (tokenOf(line)) |have| if (std.mem.eql(u8, have, text)) return;
+        }
+        out.print(gpa, "{s}  # error.{s}\n", .{ text, @errorName(err) }) catch return;
+    }
+};
 
 fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) anyerror!void {
     if (keep) |k| try runKept(gpa, s, body, options, k);
@@ -4893,6 +5093,7 @@ test {
     _ = @import("tests/fs_test.zig");
     _ = @import("tests/rules_test.zig");
     _ = @import("tests/seed_test.zig");
+    _ = @import("tests/resource_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");
     _ = @import("tests/determinism_test.zig");

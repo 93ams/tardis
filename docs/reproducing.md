@@ -203,6 +203,9 @@ tokens and logs:
 
 ## What must match
 
+(This is also what a line of a regressions file, `Options.regressions`,
+needs in order to keep failing: [guide.md](guide.md), section 8.)
+
 A seed means one run only for the same code and the same options
 ([stability.md](stability.md)). To get the failure back, match these:
 

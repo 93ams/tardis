@@ -158,6 +158,41 @@ pub const Limits = struct {
     handles_max: u32 = 128,
 };
 
+/// Resource limits of the system the code runs on, set by a test
+/// (`Env.setResourceLimits`, revision 189): a disk that is full, a table of
+/// inodes that is, a process at its limit of open files, a path through
+/// too many links. They are below `Limits`, which bound the simulation
+/// itself: an operation refused by one of these fails as it does on the
+/// real system and is not reported as a limit of the simulation. Null: no
+/// limit but the simulation's own.
+pub const ResourceLimits = struct {
+    /// Pages of 4 KiB the filesystem's files may hold (`NoSpaceLeft`,
+    /// `ENOSPC`): the pages of every file that has a name or is open, as
+    /// they are now, a page two clones share counted once and a hole not
+    /// at all. A symbolic link's target takes one.
+    disk_pages: ?u32 = null,
+    /// Files, directories and links the filesystem may hold, the root
+    /// counted, and a deleted file until its last handle is closed
+    /// (`NoSpaceLeft`: a filesystem out of inodes answers `ENOSPC` too).
+    files: ?u32 = null,
+    /// Files and directories open at once (`ProcessFdQuotaExceeded`,
+    /// `EMFILE`).
+    open_files: ?u32 = null,
+    /// Symbolic links followed in one path (`SymLinkLoop`, `ELOOP`); the
+    /// model's own bound is `symlink_hops_max`, Linux's 40. 0 refuses any
+    /// path through a link.
+    symlink_hops: ?u8 = null,
+};
+
+/// Which of `ResourceLimits` an operation failed on.
+pub const ResourceKind = enum { disk_pages, files, open_files, symlink_hops };
+
+/// Told when an operation fails on a resource limit the test set.
+pub const ResourceHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, v: *const Vfs, kind: ResourceKind) void,
+};
+
 pub const Error = error{
     FileNotFound,
     PathAlreadyExists,
@@ -325,6 +360,10 @@ pub const Vfs = struct {
     gpa: Allocator,
     limits: Limits,
     limit_hook: ?LimitHook,
+    resource_hook: ?ResourceHook = null,
+    /// The limits the test set (`ResourceLimits`); none after `reset`. A
+    /// crash keeps them: the disk is the same disk.
+    resources: ResourceLimits = .{},
     persona: Persona,
     now_ns: u64,
     epoch: u16,
@@ -352,6 +391,9 @@ pub const Vfs = struct {
     page_refs: []u16,
     free_pages: []u32,
     free_pages_len: u32,
+    /// One bit per page: scratch for counting the pages in use
+    /// (`diskPagesUsed`).
+    page_marks: []u64,
     /// One past the highest page handed out since the last `reset`. Pages
     /// at or above it were never taken, so their entries at the bottom of
     /// the free list are as `reset` wrote them, and their references are
@@ -386,6 +428,8 @@ pub const Vfs = struct {
         v.gpa = gpa;
         v.limits = limits;
         v.limit_hook = null;
+        v.resource_hook = null;
+        v.resources = .{};
         v.persona = persona;
         v.now_ns = 0;
         v.epoch = 0;
@@ -401,6 +445,8 @@ pub const Vfs = struct {
         errdefer gpa.free(v.page_refs);
         v.free_pages = try gpa.alloc(u32, limits.pages_max);
         errdefer gpa.free(v.free_pages);
+        v.page_marks = try gpa.alloc(u64, limits.pages_max / 64 + 1);
+        errdefer gpa.free(v.page_marks);
         v.inodes = try gpa.alloc(Inode, limits.inodes_max);
         errdefer gpa.free(v.inodes);
         const slots = @as(usize, limits.inodes_max) * limits.file_pages_max;
@@ -433,6 +479,7 @@ pub const Vfs = struct {
         v.gpa.free(v.dur_slots);
         v.gpa.free(v.cur_slots);
         v.gpa.free(v.inodes);
+        v.gpa.free(v.page_marks);
         v.gpa.free(v.free_pages);
         v.gpa.free(v.page_refs);
         for (v.chunks) |c| if (c) |ptr| v.gpa.free(ptr[0..chunk_bytes]);
@@ -450,6 +497,7 @@ pub const Vfs = struct {
         v.flushed_pages = 0;
         v.devices[0] = .{ .root = root_inode, .options = .{} };
         v.devices_len = 1;
+        v.resources = .{};
         @memset(v.page_refs[0..v.page_hwm], 0);
         @memset(v.pageData(0), 0); // page 0: the shared zero page
         // The free list is pages `pages_max - 1` down to 1, so that pages
@@ -494,6 +542,58 @@ pub const Vfs = struct {
     /// A limit is reached: whoever set the hook hears of it.
     fn hit(v: *const Vfs, kind: LimitKind) void {
         if (v.limit_hook) |h| h.f(h.ctx, v, kind);
+    }
+
+    /// An operation is refused by a limit the test set.
+    fn refused(v: *const Vfs, kind: ResourceKind) void {
+        if (v.resource_hook) |h| h.f(h.ctx, v, kind);
+    }
+
+    /// Whether an inode counts against the test's limits: it has a name
+    /// or is open. One deleted and closed is gone for the program, though
+    /// the model keeps it until the deletion is on disk.
+    fn inUse(v: *const Vfs, ino: usize) bool {
+        const i = &v.inodes[ino];
+        return i.kind != .free and (ino == root_inode or i.cur_links != 0 or i.open_count != 0);
+    }
+
+    /// The pages the files in use hold now (`ResourceLimits.disk_pages`),
+    /// leaving out slot `skip_idx` of inode `skip` (the one about to be
+    /// replaced), if any.
+    fn diskPagesUsed(v: *Vfs, skip: ?InodeId, skip_idx: usize) u32 {
+        @memset(v.page_marks, 0);
+        var used: u32 = 0;
+        for (0..v.inode_hwm) |ino| {
+            if (!v.inUse(ino)) continue;
+            const slots = v.curSlots(@intCast(ino));
+            for (slots[0..@min(slots.len, pagesFor(v.inodes[ino].cur_len_bytes))], 0..) |p, idx| {
+                if (p == 0) continue;
+                if (skip != null and skip.? == ino and skip_idx == idx) continue;
+                const word = &v.page_marks[p / 64];
+                const bit = @as(u64, 1) << @intCast(p % 64);
+                if (word.* & bit != 0) continue;
+                word.* |= bit;
+                used += 1;
+            }
+        }
+        return used;
+    }
+
+    /// Whether the test's disk has no room for the page that slot `idx`
+    /// of `ino` is about to get (`ino` null: a page for a new file). A
+    /// page that replaces the file's own takes no room and is never
+    /// refused, on a disk over its limit too (the limit was lowered, or a
+    /// power loss brought a deleted file back); one that fills a hole, or
+    /// replaces a page another file shares, takes one.
+    fn diskFull(v: *Vfs, ino: ?InodeId, idx: usize) bool {
+        const max = v.resources.disk_pages orelse return false;
+        const used = v.diskPagesUsed(null, 0);
+        if (ino) |i| {
+            if (v.curSlots(i)[idx] != 0 and v.diskPagesUsed(i, idx) < used) return false;
+        }
+        if (used < max) return false;
+        v.refused(.disk_pages);
+        return true;
     }
 
     fn pageAlloc(v: *Vfs) Error!u32 {
@@ -552,9 +652,17 @@ pub const Vfs = struct {
 
     /// Returns a page for slot `idx` of `ino`'s cur view that is safe to write.
     fn writableCurPage(v: *Vfs, ino: InodeId, idx: usize) Error!u32 {
+        return v.writablePage(ino, idx, true);
+    }
+
+    /// `limited` false: the test's disk limit is not asked (a truncation
+    /// that clears the end of its last page, which has no `NoSpaceLeft`
+    /// to answer with, and frees more than it takes or takes one page).
+    fn writablePage(v: *Vfs, ino: InodeId, idx: usize, limited: bool) Error!u32 {
         const slots = v.curSlots(ino);
         const p = slots[idx];
         if (p != 0 and v.page_refs[p] == 1) return p;
+        if (limited and v.diskFull(ino, idx)) return error.NoSpaceLeft;
         const fresh = try v.pageAlloc();
         @memcpy(v.pageData(fresh), v.pageData(p));
         v.pageUnref(p);
@@ -580,6 +688,7 @@ pub const Vfs = struct {
         timed_len: u32,
         devices: [devices_max]Device,
         devices_len: u8,
+        resources: ResourceLimits,
         flushed_pages: u64,
         free_pages_len: u32,
         page_hwm: u32,
@@ -682,6 +791,7 @@ pub const Vfs = struct {
             .timed_len = v.timed_len,
             .devices = v.devices,
             .devices_len = v.devices_len,
+            .resources = v.resources,
             .flushed_pages = v.flushed_pages,
             .free_pages_len = v.free_pages_len,
             .page_hwm = v.page_hwm,
@@ -739,6 +849,7 @@ pub const Vfs = struct {
             v.cur_hwm == sn.cur_hwm and v.dur_hwm == sn.dur_hwm and v.inode_hwm == sn.inode_hwm and
             v.journal_len == sn.journal_len and
             v.devicesEql(sn) and
+            std.meta.eql(v.resources, sn.resources) and
             v.page_hwm == sn.page_hwm and
             std.mem.eql(u16, v.page_refs[0..v.page_hwm], sn.page_refs) and
             std.mem.eql(u32, v.free_pages[v.limits.pages_max - v.page_hwm .. v.free_pages_len], sn.free_pages) and
@@ -766,6 +877,7 @@ pub const Vfs = struct {
         v.timed_len = sn.timed_len;
         v.devices = sn.devices;
         v.devices_len = sn.devices_len;
+        v.resources = sn.resources;
         v.flushed_pages = sn.flushed_pages;
         // A reset filesystem has taken no page, and one compared with the
         // snapshot has taken the same ones: nothing above the snapshot's
@@ -811,6 +923,14 @@ pub const Vfs = struct {
     // Inodes
 
     fn inodeAlloc(v: *Vfs, kind: Kind) Error!InodeId {
+        if (v.resources.files) |max| {
+            var live: u32 = 0;
+            for (0..v.inode_hwm) |ino| live += @intFromBool(v.inUse(ino));
+            if (live >= max) {
+                v.refused(.files);
+                return error.NoSpaceLeft;
+            }
+        }
         for (v.inodes, 0..) |*i, idx| {
             if (idx == root_inode) continue;
             if (i.kind != .free) continue;
@@ -1045,6 +1165,10 @@ pub const Vfs = struct {
                 continue;
             }
             hops += 1;
+            if (v.resources.symlink_hops) |max| if (hops > max) {
+                v.refused(.symlink_hops);
+                return error.SymLinkLoop;
+            };
             if (hops > symlink_hops_max) return error.SymLinkLoop;
             // rest := target ++ "/" ++ c.rest, resolved from the link's directory
             // (or the root for an absolute target). `c.rest` may point into the
@@ -1477,6 +1601,7 @@ pub const Vfs = struct {
         if (target.len > path_bytes_max) return error.NameTooLong;
         const pn = try v.resolveParent(dir, path);
         if (v.findCur(pn.parent, pn.name) != null) return error.PathAlreadyExists;
+        if (v.diskFull(null, 0)) return error.NoSpaceLeft;
         if (v.free_pages_len == 0) {
             v.hit(.pages_max);
             return error.NoSpaceLeft;
@@ -1707,7 +1832,7 @@ pub const Vfs = struct {
             const slots = v.curSlots(ino);
             const in_page: usize = @intCast(len_bytes % page_bytes);
             if (in_page != 0 and slots[keep - 1] != 0) {
-                const p = try v.writableCurPage(ino, keep - 1);
+                const p = try v.writablePage(ino, keep - 1, false);
                 @memset(v.pageData(p)[in_page..], 0);
             }
             for (slots[keep..pagesFor(i.cur_len_bytes)]) |*p| {
@@ -1810,7 +1935,25 @@ pub const Vfs = struct {
         return slot;
     }
 
+    /// Whether `count` more handles can be opened: asked before an
+    /// operation that makes or truncates a file and then opens it, which
+    /// must do neither when the open would be refused (Linux takes the
+    /// descriptor number first).
+    pub fn handlesFree(v: *const Vfs, count: u32) Error!void {
+        var open: u32 = 0;
+        for (v.handles) |*h| open += @intFromBool(h.used);
+        if (v.resources.open_files) |max| if (open + count > max) {
+            v.refused(.open_files);
+            return error.ProcessFdQuotaExceeded;
+        };
+        if (open + count > v.handles.len) {
+            v.hit(.handles_max);
+            return error.ProcessFdQuotaExceeded;
+        }
+    }
+
     pub fn openHandle(v: *Vfs, ino: InodeId, readable: bool, writable: bool) Error!u32 {
+        if (v.resources.open_files != null) try v.handlesFree(1);
         for (v.handles, 0..) |*h, idx| {
             if (h.used) continue;
             h.* = .{

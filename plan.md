@@ -870,6 +870,8 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 188: files seeded before the code starts.** `env.seedFile(path, contents)` makes a file the code under test finds as if it had been there before the run: made outside the `Io` (no fault, rule, expectation or recording sees it), durable at once, and only where nothing is (plan4.md R1's `seedOnce`).
 
+**Revision 189: the system's resource limits; a regressions file.** `env.setResourceLimits` gives a node a disk of so many pages and files (`NoSpaceLeft`), a limit of open files (`ProcessFdQuotaExceeded`) and of links in a path (`SymLinkLoop`), counted by what the files hold now and not reported as limits of the simulation; `faults.no_space_ppm` and `faults.fd_quota_ppm` draw the first two as faults. `Options.regressions` names a text file of replay tokens that a failing check adds to and every check runs first.
+
 **Revision 163: O_NOFOLLOW, O_SYNC, O_DSYNC, O_DIRECT and O_PATH in system-call mode.** `ELOOP` for a link as the last component; a sync after every write; 512-byte alignment for direct transfers; path descriptors that refuse every call but `close`, `fstat`, `dup` and `fcntl`'s.
 
 **Revision 164: POSIX record locks recorded, and meeting open-file-description locks, in system-call mode.** Held by the node's process, never in each other's way, in the way of open files' locks both ways and told of by `F_GETLK`, given up at the process's close of any descriptor of the file; `F_SETLKW` through a number closed meanwhile says `EBADF`.

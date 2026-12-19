@@ -333,3 +333,153 @@ test "resume_campaign: a resumed campaign does not fail a sometimes that only it
 fn sometimesNever(env: *Env) !void {
     env.sometimes("never", false);
 }
+
+// ---------------------------------------------------------------------------
+// The regressions file (revision 189)
+
+fn runRegress(file: []const u8, iterations: u32, seed: u64, shrink: bool) !void {
+    return tardis.check(gpa, rareBug, .{
+        .iterations = iterations,
+        .campaign_seed = seed,
+        .report = false,
+        .shrink = shrink,
+        .regressions = file,
+    });
+}
+
+/// The lines of `text` that hold a token.
+fn tokenLines(text: []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len > 0 and t[0] != '#') n += 1;
+    }
+    return n;
+}
+
+test "regressions: a failure's shrunk token is kept in a text file, run first by every later check, and stays once it passes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    var path_buf: [160]u8 = undefined;
+    const file = try std.fmt.bufPrint(&path_buf, "{s}/kept/rare.txt", .{tmpPath(&tmp, &buf)});
+    fixed = false;
+    defer fixed = false;
+
+    // A passing check keeps nothing and makes no file.
+    fixed = true;
+    try runRegress(file, 50, 1, true);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "kept/rare.txt", .{}));
+    fixed = false;
+
+    try testing.expectError(error.AssertionFailed, runRegress(file, 2000, 1, true));
+    const first = try tmp.dir.readFileAlloc(testing.io, "kept/rare.txt", gpa, .limited(1 << 20));
+    defer gpa.free(first);
+    try testing.expectEqual(@as(usize, 1), tokenLines(first));
+    try testing.expect(std.mem.startsWith(u8, first, "# tardis regressions"));
+    try testing.expect(std.mem.indexOf(u8, first, "linux_ext4:0x") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "# error.AssertionFailed") != null);
+
+    // No iterations of its own: only the kept run, which fails again.
+    try testing.expectError(error.AssertionFailed, runRegress(file, 0, 2, true));
+    const second = try tmp.dir.readFileAlloc(testing.io, "kept/rare.txt", gpa, .limited(1 << 20));
+    defer gpa.free(second);
+    try testing.expectEqualStrings(first, second);
+
+    // Fixed: the kept run passes, and stays for the next time the bug
+    // comes back.
+    fixed = true;
+    try runRegress(file, 0, 3, true);
+    const third = try tmp.dir.readFileAlloc(testing.io, "kept/rare.txt", gpa, .limited(1 << 20));
+    defer gpa.free(third);
+    try testing.expectEqualStrings(first, third);
+    fixed = false;
+    try testing.expectError(error.AssertionFailed, runRegress(file, 0, 4, true));
+
+    // A file that holds only a comment: the failure is added after it.
+    {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "kept/mine.txt", .data = "# mine\n" });
+        var mine_buf: [160]u8 = undefined;
+        const mine = try std.fmt.bufPrint(&mine_buf, "{s}/kept/mine.txt", .{tmpPath(&tmp, &buf)});
+        try testing.expectError(error.AssertionFailed, runRegress(mine, 2000, 1, true));
+        const text = try tmp.dir.readFileAlloc(testing.io, "kept/mine.txt", gpa, .limited(1 << 20));
+        defer gpa.free(text);
+        try testing.expectEqual(@as(usize, 1), tokenLines(text));
+        try testing.expect(std.mem.startsWith(u8, text, "# mine\n"));
+        // The same campaign finds the same run and shrinks it to the
+        // same token as the first file's.
+        try testing.expect(std.mem.endsWith(u8, first, text["# mine\n".len..]));
+    }
+    try tmp.dir.deleteFile(testing.io, "kept/mine.txt");
+
+    // No temporary file is left beside it.
+    var dir = try tmp.dir.openDir(testing.io, "kept", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    var names: usize = 0;
+    while (try it.next(testing.io)) |_| names += 1;
+    try testing.expectEqual(@as(usize, 1), names);
+}
+
+test "regressions: the token kept is the shrunk run's, and the run as found when shrinking is off" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    var path_buf: [160]u8 = undefined;
+    const base = tmpPath(&tmp, &buf);
+
+    // `alwaysFails` draws six numbers and needs none: shrunk, its token
+    // keeps no decision; as found, it keeps them all (`*`).
+    const shrunk = try std.fmt.bufPrint(&path_buf, "{s}/shrunk.txt", .{base});
+    var report: tardis.ShrinkReport = .{};
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, alwaysFails, .{ .iterations = 5, .report = false, .regressions = shrunk, .shrink_report = &report }));
+    const a = try tmp.dir.readFileAlloc(testing.io, "shrunk.txt", gpa, .limited(1 << 20));
+    defer gpa.free(a);
+    try testing.expect(report.shrunk);
+    try testing.expect(std.mem.indexOf(u8, a, report.token()) != null);
+    try testing.expect(std.mem.indexOf(u8, a, ":*") == null);
+    // The line replays by hand as it does from the file.
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, alwaysFails, .{ .replay = report.token(), .report = false }));
+
+    var path_buf2: [160]u8 = undefined;
+    const found = try std.fmt.bufPrint(&path_buf2, "{s}/found.txt", .{base});
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, alwaysFails, .{ .iterations = 5, .report = false, .shrink = false, .regressions = found }));
+    const b = try tmp.dir.readFileAlloc(testing.io, "found.txt", gpa, .limited(1 << 20));
+    defer gpa.free(b);
+    try testing.expectEqual(@as(usize, 1), tokenLines(b));
+    try testing.expect(std.mem.indexOf(u8, b, ":*") != null);
+}
+
+test "regressions: comments, other personas and lines that do not parse are passed over; keep_going keeps every failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    var path_buf: [160]u8 = undefined;
+    const file = try std.fmt.bufPrint(&path_buf, "{s}/hand.txt", .{tmpPath(&tmp, &buf)});
+    fixed = false;
+    defer fixed = false;
+
+    // Written by hand: a comment, a line that is no token, a persona this
+    // check does not run (it would fail: `alwaysFails`-like tokens keep
+    // nothing), and no newline at the end.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "hand.txt", .data = "# by hand\n\nnot a token\nnobody:0x1:\nwindows_ntfs:0x0000000000000001:*  # error.AssertionFailed" });
+    try tardis.check(gpa, alwaysPasses, .{ .iterations = 3, .report = false, .regressions = file });
+    // The same file, for a check that runs that persona: its line runs.
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, alwaysFails, .{ .iterations = 0, .report = false, .personas = &.{.windows_ntfs}, .regressions = file }));
+
+    // Every failure a campaign that keeps going found is kept, after what
+    // was there.
+    var log: tardis.FailureLog = .{};
+    try testing.expectError(error.AssertionFailed, tardis.check(gpa, rareBug, .{ .iterations = 400, .report = false, .keep_going = &log, .regressions = file }));
+    try testing.expect(log.len >= 2);
+    const text = try tmp.dir.readFileAlloc(testing.io, "hand.txt", gpa, .limited(1 << 20));
+    defer gpa.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "# by hand\n\nnot a token\nnobody:0x1:\nwindows_ntfs:0x0000000000000001:*  # error.AssertionFailed\n"));
+    for (log.slice()) |*e| try testing.expect(std.mem.indexOf(u8, text, e.token()) != null);
+    try testing.expect(tokenLines(text) >= 3 + 1);
+}
+
+fn alwaysPasses(env: *Env) !void {
+    _ = try env.fuzz(u8);
+}

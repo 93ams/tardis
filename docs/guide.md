@@ -406,6 +406,8 @@ The simulator injects faults by itself. `Options.faults` is a
 | `datagram_loss_ppm` | 20,000 | a datagram is lost |
 | `datagram_duplicate_ppm` | 5,000 | a datagram is delivered twice |
 | `datagram_corrupt_ppm` | 0 | a datagram arrives changed: a bit flipped, a byte, or a run of up to eight bytes, at a drawn place, its length kept |
+| `no_space_ppm` | 0 | a write to a file fails with `NoSpaceLeft` (`ENOSPC`), nothing written |
+| `fd_quota_ppm` | 0 | opening or creating a file, opening a directory, accepting or connecting fails with `ProcessFdQuotaExceeded` (`EMFILE`) |
 
 So by default a test sees short reads and writes, spurious wake-ups,
 latency, datagram loss and duplication, and lossy power cuts. It does not
@@ -512,6 +514,61 @@ tardis: system-call mode's table of epoll sets (8) is full (the run's, over all 
 
 An injected fault (`faults.oom_ppm`, `faults.io_error_ppm`) is not a
 limit and is not named so.
+
+**The system's own limits.** A disk that is full, a process at its limit
+of open files and a path through too many links are conditions the code
+must handle, not bounds of the simulation. There are three ways to
+make them, from the bluntest to the most exact:
+
+- *A rate.* `faults.no_space_ppm` and `faults.fd_quota_ppm` (the table
+  above) fail a write or an open now and then, in swarm class
+  `resource`. The class is drawn only in a check that sets one of the
+  two, so other checks run the runs they always ran.
+- *A limit that the code runs into.* `env.setResourceLimits` gives the
+  calling task's node a disk of so many 4 KiB pages, so many files, so
+  many files open at once, and so many symbolic links in one path:
+
+  ```zig
+  env.setResourceLimits(.{ .disk_pages = 16, .files = 64, .open_files = 8, .symlink_hops = 2 });
+  ```
+
+  The code then fails where the real one would: the write that fills
+  the disk comes back short or with `NoSpaceLeft`, a delete makes room
+  again, the ninth open on the node is `ProcessFdQuotaExceeded` until
+  something is closed, and a path through three links is `SymLinkLoop`. The disk
+  counts what the files hold now: the pages of every file that has a
+  name or is open, a page two clones share once, a hole not at all, so
+  writing over a file takes no room, a truncation is never refused, and
+  a file deleted while open keeps its pages until it is closed. `files` counts files, directories
+  and links, the root among them (a filesystem out of inodes answers
+  `ENOSPC` too). A create that is refused for want of a descriptor
+  makes no file and truncates none. Each call replaces all four
+  (`.{}` lifts them); a limit below what is in use takes nothing away;
+  the limits stay through a crash of the node and end with the run.
+  Sockets and pipes are not counted among open files. A run that is
+  refused has a `resource limit reached` note in its trace, and is not
+  reported as having reached a limit of the simulation. From
+  [`src/tests/resource_test.zig`](../src/tests/resource_test.zig), a
+  cache that must close its oldest file at `EMFILE`:
+
+  ```zig
+            env.setResourceLimits(.{ .open_files = 2 + (try env.fuzz(u8)) % 8 });
+            var cache: Cache(evict) = .{};
+            defer cache.deinit(env);
+            for (0..12) |i| {
+                const got = cache.get(env, try std.fmt.bufPrint(&name_buf, "f{d}", .{i}));
+                try env.always("every file can be read, however few may be open", if (got) |_| true else |_| false);
+            }
+  ```
+
+- *One operation.* A rule (`env.calls().fail`, experimental) fails one
+  operation of one path with the error: `NoSpaceLeft` for a `.write`,
+  `.create` or `.mkdir`, `ProcessFdQuotaExceeded` or
+  `SystemFdQuotaExceeded` (`ENFILE`) for an `.open` or `.open_dir`,
+  `SymLinkLoop` for an `.open`. `env.injectIoErrorAfter` does the same
+  by count.
+
+In system-call mode the program sees `ENOSPC`, `EMFILE` and `ELOOP`.
 
 ## 5. Crashes and durability
 
@@ -879,6 +936,43 @@ For a nightly job, combine them: `TARDIS_PRESET=nightly`, a new
 runs, and `TARDIS_RESUME=1`. `.github/workflows/campaign.yml` is such a
 job: a night cut off by its time limit leaves its salt for the next,
 which goes on where it stopped.
+
+### The regressions file
+
+The corpus directory is a cache: a job keeps it between runs, and a
+failed run is dropped from it once it passes. `Options.regressions`
+names a text file that is meant to be committed instead:
+
+```zig
+try tardis.check(gpa, body, .{ .regressions = "test/regressions/wal.txt" });
+```
+
+When the check fails, the replay token of the failing run is added to
+the file, the shrunk run's where it was shrunk, with its error:
+
+```
+# tardis regressions: replay tokens of runs that failed, one a line.
+# The check that names this file runs them before its campaign.
+# Commit this file; delete a line to retire it.
+linux_ext4:0xdf6a29a0c9a4b0b1:8f3c1a2e0d  # error.AssertionFailed
+```
+
+Every later check runs the file's tokens before its campaign, and one
+that fails fails the check at once, with its line named and without
+being shrunk again (under `keep_going` too). A token that passes stays, as a regression test
+for the bug it found: a line goes when someone deletes it. Lines that
+are empty or begin with `#` are comments, so a line can be annotated
+by hand; a token of a persona the check does not run is passed over.
+With `keep_going`, every failure the campaign logged is added.
+
+The path is from the working directory, the project's root under
+`zig build test`. A token pins a run by its seed and the decisions
+that matter, so it fails only while the code draws the same decisions
+on the way to the bug: after an edit that adds or removes a draw
+before them it may pass though the bug is back
+([reproducing.md](reproducing.md), "What must match"), which
+`Options.replay_fuzzy` looks around. The file is not read under
+`TARDIS_SEED` or `TARDIS_REPLAY`, which run one run.
 
 ## 9. Reading a failure and replaying it
 

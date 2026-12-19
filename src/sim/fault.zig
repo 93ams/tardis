@@ -19,6 +19,10 @@ pub const FaultClass = enum(u8) {
     net_reset,
     clock_drift,
     datagram_loss,
+    /// `no_space_ppm` and `fd_quota_ppm` (revision 189). Drawn only in a
+    /// check that sets one of them, so that others' runs stay what they
+    /// were.
+    resource,
 };
 
 pub const class_count = @typeInfo(FaultClass).@"enum".field_names.len;
@@ -57,6 +61,18 @@ pub const FaultOptions = struct {
     /// messages). Datagrams only; a stream's bytes are the transport's to
     /// keep whole.
     datagram_corrupt_ppm: Ppm = 0,
+    /// Probability that a write to a file, or a clone into one, fails with
+    /// `NoSpaceLeft` (`ENOSPC`), nothing written, as on a disk that is full (swarm class
+    /// `resource`; revision 189). For a disk that fills as the code
+    /// writes, and has room again when it deletes, see
+    /// `Env.setResourceLimits`.
+    no_space_ppm: Ppm = 0,
+    /// Probability that opening or creating a file, opening a directory
+    /// (`openDir`; not `createDirPathOpen`), accepting a connection or
+    /// connecting fails with
+    /// `ProcessFdQuotaExceeded` (`EMFILE`), as in a process at its limit
+    /// of open files (swarm class `resource`).
+    fd_quota_ppm: Ppm = 0,
 };
 
 pub const Targeted = struct {
@@ -83,7 +99,12 @@ pub const Plan = struct {
 
     /// Draws a swarm mask: each class is disabled independently with p = 1/2.
     pub fn drawSwarm(p: *Plan, d: *decide.Decider) void {
-        for (&p.enabled) |*e| e.* = d.boolean(.swarm);
+        for (&p.enabled, 0..) |*e, i| {
+            // No draw for a class with nothing to turn off: a check that
+            // sets neither rate runs as it did before the class was.
+            if (i == @backingInt(FaultClass.resource) and p.options.no_space_ppm == 0 and p.options.fd_quota_ppm == 0) continue;
+            e.* = d.boolean(.swarm);
+        }
     }
 
     pub fn isEnabled(p: *const Plan, class: FaultClass) bool {
@@ -153,6 +174,21 @@ test "targeted fault fires after N successes" {
     try std.testing.expect(p.takeTargeted(.write) == null);
     try std.testing.expect(p.takeTargeted(.write).? == error.NoSpaceLeft);
     try std.testing.expect(p.takeTargeted(.write) == null);
+}
+
+test "the resource class is drawn only when one of its rates is set" {
+    // With neither set, the swarm draws what it drew before the class
+    // was there: the next draw of the stream is still to come.
+    var a = decide.Decider.init(99);
+    var b = decide.Decider.init(99);
+    var off = Plan.init(.{});
+    var on = Plan.init(.{ .no_space_ppm = 1 });
+    off.drawSwarm(&a);
+    on.drawSwarm(&b);
+    const resource = @backingInt(FaultClass.resource);
+    try std.testing.expectEqualSlices(bool, off.enabled[0..resource], on.enabled[0..resource]);
+    try std.testing.expect(off.enabled[resource]);
+    try std.testing.expectEqual(a.boolean(.swarm), on.enabled[resource]);
 }
 
 test "castError" {

@@ -5,6 +5,49 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 189 (core: the system's resource limits, `ENOSPC`, `EMFILE` and `ELOOP`; a regressions file for `check`)
+
+Four things were asked for. Two were revision 187's and are not done again: `ioctl(FICLONE)` and the hard-link faults (`Env.mountDevice`, `tardis.cloneFile`, the `.hard_link` and `.clone` rule kinds), and schedule coverage for `Io.Group` and `Io.RwLock` (`tardis.sync`, `src/tests/sync_test.zig`). The other two had most of their parts already, and this revision adds what was missing.
+
+**Resource limits.** Before: `NoSpaceLeft` and `ProcessFdQuotaExceeded` came from `Options.limits`, which bound the simulation and are reported as such, or from a rule or `injectIoErrorAfter` at one operation; `SymLinkLoop` from a real loop of 40 links. Missing was a disk that fills as the code writes and a process that runs out of descriptors as it opens, without the run being flagged as having outgrown the simulation.
+
+- **`env.setResourceLimits(.{ .disk_pages, .files, .open_files, .symlink_hops })`** (`vfs.ResourceLimits`, `Sim.setResourceLimits`). The calling task's node gets a disk of so many 4 KiB pages and so many files (`NoSpaceLeft`), so many files and directories open at once (`ProcessFdQuotaExceeded`), and so many symbolic links in one path (`SymLinkLoop`). Each call replaces all four; they stay through a crash and end with the run. Experimental.
+- **What the disk counts.** The pages of every file that has a name or is open, as they are now: a page two clones share once, a hole not at all. So writing over a file takes no room, a delete makes room at once, and a file deleted while open keeps its pages until it is closed. The model's own page pool counts otherwise (a changed page is held twice until synced, a deleted file until the deletion is on disk), which is why the limit is not taken from it: the first version did, and a delete on a full disk gave nothing back.
+- **Not a limit of the simulation.** A refused operation leaves a `resource limit reached` note in the trace, once per kind in a run, and `limits_hit` stays 0.
+- **`faults.no_space_ppm`, `faults.fd_quota_ppm`.** A write fails with `NoSpaceLeft`; an open, a create, an open of a directory, an accept or a connect with `ProcessFdQuotaExceeded`. Swarm class `resource`, drawn only when one of the two is set, so a check that sets neither runs the runs it ran before.
+- **By rule**, as before, now tested: `NoSpaceLeft` on `.write`, `.create` and `.mkdir`; `ProcessFdQuotaExceeded`, `SystemFdQuotaExceeded` and `SymLinkLoop` on opens.
+- **System-call mode** answers `ENOSPC`, `EMFILE` and `ELOOP` for them.
+
+**A bug this found** (`Sim.dirCreateFileRaw`, `dirCreateFileAtomicRaw`). A create that could not get a handle (`Options.limits.vfs.handles_max`, and now `open_files`) had already made the file, or truncated the one that was there, and an atomic create left its temporary file. Linux takes the descriptor number first. Both now ask `Vfs.handlesFree` before they make anything.
+
+**The regressions file** (`Options.regressions`, `Regressions` in `src/root.zig`). Before: a failure was shrunk to a replay token and printed, and `corpus_dir` kept failed runs in a binary file that drops each once it passes: a cache for a job, not something to commit. Now a check can name a text file. A failure adds its token, the shrunk run's, with its error after a `#`; every later check runs the file's tokens before its campaign, and one that fails fails the check with its line named. A token that passes stays, as the regression test of the bug it found. Comments and lines written by hand are kept; `keep_going` adds every failure it logged. Experimental.
+
+**Not done.**
+- The disk limit is the node's, over all its devices (`mountDevice`): no device has a size of its own.
+- Sockets and pipes are not counted among open files; a rule or `fd_quota_ppm` fails those.
+- `no_space_ppm` fails writes only, not creates or `mkdir` (a rule does).
+- No rate for `ELOOP`: a path with no link on it has no reason to fail so.
+- A regression token is run as written: it is not shrunk again, and after an edit that moves its decisions it may pass (`replay_fuzzy` looks nearby).
+- `Options.regressions` has no environment variable and no default name.
+
+**Review.** A fresh reviewer read the change and found these, all fixed:
+- a regressions file that was there but could not be read (too large, locked by another test program) was replaced by one holding only the new token. It is now left alone, and its lines are not run;
+- a failure of guided exploration kept without shrinking lost the decisions it had been given, so its line ran another run, which passed. The line now has them;
+- a limit reached in `Options.setup` left its trace note in the snapshot of a warm start but not the fact that it was noted, so a warm run and a cold one of the same seed could trace differently. Such a setup is no longer started warm, as one that reached a limit of the simulation is not;
+- over its limit (a limit lowered, or a power loss that brought a deleted file back), a disk refused to write over a file's own synced page while it let an unsynced one through, and refused a truncation that had to clear the end of a page. A file's own page is now never refused, and a truncation never asks;
+- a user's `ShrinkReport` left from an earlier check could give its token to this one's line. The report is cleared before the campaign of a check that has a regressions file;
+- `Env.setResourceLimits`' comment still described the first version's counting;
+- tests that proved nothing: the trace comparison for the unset rates compared two equal options (now a test of the swarm's draws in `fault.zig`); the atomic create was refused with no handle free, where the new check was not needed (now with one free and a directory to make); the system-call test's disk was over its limit from the start.
+
+Left as they are, and said in the comments: a regression line that fails ends the check there under `keep_going` too, and its run counts for `sometimes`, as a kept corpus run does; `open_files` is the node's, over all its tasks and programs, not one process's; two test programs that fail at once and add to one file may lose one of the two lines; `fd_quota_ppm` does not reach `createDirPathOpen`. The reviewer found nothing wrong in the page counting, the paths that take pages or inodes without asking (crash recovery only, which must not ask), the draws of runs that set no rate, or the file's parsing.
+
+**Tested.**
+- `src/tests/resource_test.zig`: the disk fills, refuses, and has room after a delete, on all six personas; overwrites, holes, a disk over its limit, a file held open, a link's target, clones; the limits through a power loss; files, directories and links at the file limit; opens at the open-file limit, with a refused create making and truncating nothing; a cache that gives up at `EMFILE` is found and one that closes its oldest file passes; links on the way; two nodes; both rates, in some runs and not others, and every time with the swarm off; each error by rule. `src/sim/fault.zig`: with neither rate set the swarm draws what it drew before.
+- `src/tests/corpus_test.zig`: a failure makes the file and one line; the line runs first and fails again without being added twice; fixed, it passes and stays; the token is the shrunk run's, or the run as found with shrinking off; comments, an unknown persona, another persona and a line that is no token are passed over; `keep_going` adds every failure after what was there.
+- `src/tests/sysmode_test.zig`: `ENOSPC`, `EMFILE` and `ELOOP` from the limits.
+
+**Verified** on the final sources. Windows: `zig build test` and `zig build test -Dsec` pass. Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries of `test`, `test-sec`, `test-cpp` and `test-edges`, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: 769 passed and 4 skipped plain, 754 passed and 19 skipped with `-Dsec`, none failed. `zig fmt --check` is clean. Not run: release builds, and the SQLite, CPython and Rust steps.
+
 ## Revision 188 (core: files seeded before the code under test starts; plan4.md R1's `seedOnce`)
 
 A test often needs a file to be there when the code starts: a configuration, a database from an earlier version. Written in the body with `env.dir`, it goes through the faults, it is counted by expectations and recordings, and a power loss can take it away. Now:

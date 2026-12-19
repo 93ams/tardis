@@ -168,3 +168,7 @@ Free to change in any release, and marked "Experimental
   `tardis_sec`, declared sinks (`markTainted`, `labelsOf`, `isSecret`,
   `isTainted`, `checkSink`, `checkSinkFor`, `SinkWriter`, `Labels`,
   `DeclaredSink`) and `CheckedMutex` and `CheckedRwLock`.
+- what revision 189 added: the system's resource limits
+  (`Env.setResourceLimits`, `ResourceLimits`, `faults.no_space_ppm`,
+  `faults.fd_quota_ppm`) and the regressions file
+  (`Options.regressions`).
