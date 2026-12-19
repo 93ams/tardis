@@ -1254,12 +1254,16 @@ pub const Env = struct {
     /// that waits to be accepted is nobody's), both ends of a pipe to a
     /// child. `open_files` is the node's, over all its tasks and
     /// programs. A device mounted with a size of its own
-    /// (`DeviceOptions.disk_pages`) is not part of `disk_pages`; its
-    /// files are among `files`. In system-call mode the program sees
-    /// `ENOSPC`, `EMFILE` and `ELOOP`; there a socket counts from when
-    /// it is bound or connected, so `EMFILE` comes from `bind`, `listen`
-    /// or `connect` and not from `socket`, where Linux gives it, and
-    /// pipes, event and timer descriptors do not count.
+    /// (`DeviceOptions.disk_pages`) is not part of `disk_pages`, and one
+    /// with a number of files of its own (`DeviceOptions.files`) is not
+    /// part of `files`. In system-call mode the program sees `ENOSPC`,
+    /// `EMFILE` and `ELOOP`, and every descriptor counts from the call
+    /// that makes it (revision 191): a socket from `socket` or `accept`
+    /// (so `bind`, `listen` and `connect` are never refused for it), a
+    /// pipe's two ends, a socket pair's, an event, a timer or an epoll
+    /// descriptor, a Unix-domain socket. A duplicate (`dup`, a
+    /// descriptor on its way in a message) is not one more, where
+    /// Linux counts every number.
     ///
     /// ```zig
     /// env.setResourceLimits(.{ .disk_pages = 16, .open_files = 8 });

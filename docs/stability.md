@@ -175,3 +175,6 @@ Free to change in any release, and marked "Experimental
 - what revision 190 added: a mounted device's own size
   (`DeviceOptions.disk_pages`), and sockets and pipes counted among
   `ResourceLimits.open_files`.
+- what revision 191 added: a mounted device's own number of files
+  (`DeviceOptions.files`), and system-call mode's descriptors counted
+  among `ResourceLimits.open_files` from the call that makes them.

@@ -7775,3 +7775,109 @@ test "system-call mode: resource limits answer ENOSPC, EMFILE and ELOOP" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, resourceCalls, .{ .iterations = 10, .mode = .syscalls, .faults = .{ .io_error_ppm = 0 } });
 }
+
+// Revision 191: every descriptor counts from the call that makes it.
+fn descriptorCalls(env: *Env) !void {
+    env.setResourceLimits(.{ .open_files = 2 });
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    const client = try ok(sys(.socket, 2, 1, 0, 0));
+    // Two are open: nothing of any kind may be made, and nothing is left
+    // half made.
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(errOf(.MFILE), sys(.socket, 2, 1, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.socket, 2, 2, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.socket, 1, 1, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.socketpair, 1, 1, 0, @intFromPtr(&fds)));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.timerfd_create, 1, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.epoll_create1, 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), openAt(cwd, "f", o_creat | o_rdwr));
+    // A socket that has its descriptor is not one more when it is bound,
+    // listens or connects; nor is a duplicate.
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7100);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 8, 0, 0));
+    const copy = try ok(sys(.dup, client, 0, 0, 0));
+    close(copy);
+    _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    // The connection waits, nobody's: an `accept` at the limit leaves it
+    // there, and takes it once there is room.
+    try testing.expectEqual(errOf(.MFILE), sys(.accept, listener, 0, 0, 0));
+    env.setResourceLimits(.{ .open_files = 3 });
+    const conn = try ok(sys(.accept, listener, 0, 0, 0));
+    // At the limit with nothing queued, a non-blocking accept is refused
+    // for the limit first, as Linux's is.
+    try testing.expectEqual(errOf(.MFILE), sys6(.accept4, listener, 0, 0, 0o4000, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.socket, 2, 2, 0, 0));
+    // A datagram socket bound by its first send is still one.
+    close(conn);
+    const dgram = try ok(sys(.socket, 2, 2, 0, 0));
+    _ = try ok(sys6(.sendto, dgram, @intFromPtr("x"), 1, 0, @intFromPtr(&at), @sizeOf(SockaddrIn)));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    close(dgram);
+    // One free: a pipe needs two, and its first end is given back.
+    try testing.expectEqual(errOf(.MFILE), sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    const event = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.timerfd_create, 1, 0, 0, 0));
+    close(event);
+    close(client);
+    // Two free: a pipe's two ends, each one until its last number closes.
+    _ = try ok(sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    const again = try ok(sys(.dup, @intCast(fds[0]), 0, 0, 0));
+    close(@intCast(fds[0]));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    close(again);
+    const timer = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    close(timer);
+    close(@intCast(fds[1]));
+    close(listener);
+    // All closed: three may be made again.
+    env.setResourceLimits(.{ .open_files = 3 });
+    const a = try ok(sys(.epoll_create1, 0, 0, 0, 0));
+    _ = try ok(sys(.socketpair, 1, 1, 0, @intFromPtr(&fds)));
+    try testing.expectEqual(errOf(.MFILE), sys(.socket, 1, 1, 0, 0));
+    close(a);
+    close(@intCast(fds[0]));
+    close(@intCast(fds[1]));
+    env.setResourceLimits(.{});
+}
+
+test "system-call mode: sockets, pipes, event, timer and epoll descriptors count against open_files from the call that makes them" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, descriptorCalls, .{ .iterations = 10, .mode = .syscalls, .faults = .{ .io_error_ppm = 0 } });
+}
+
+// A connect that waits while another task opens the last descriptor still
+// completes: its socket was counted at `socket`.
+fn opensLast(env: *Env, out: *isize) void {
+    _ = env;
+    out.* = sys(.eventfd2, 0, 0, 0, 0);
+}
+
+fn descriptorWaits(env: *Env) !void {
+    const listener = try ok(sys(.socket, 2, 1, 0, 0));
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7101);
+    _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    _ = try ok(sys(.listen, listener, 8, 0, 0));
+    const client = try ok(sys(.socket, 2, 1, 0, 0));
+    env.setResourceLimits(.{ .open_files = 3 });
+    var event: isize = 0;
+    var other = try env.io.concurrent(opensLast, .{ env, &event });
+    _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+    other.await(env.io);
+    // Three open, whichever came first; a fourth is refused.
+    _ = try ok(event);
+    try testing.expectEqual(errOf(.MFILE), sys(.socket, 2, 1, 0, 0));
+    close(@intCast(event));
+    close(client);
+    close(listener);
+    env.setResourceLimits(.{});
+}
+
+test "system-call mode: a connect is never refused for the limit of open files, whatever the node opens while it waits" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, descriptorWaits, .{ .iterations = 50, .mode = .syscalls, .faults = .{ .io_error_ppm = 0 } });
+}

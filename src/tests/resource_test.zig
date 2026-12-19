@@ -431,10 +431,18 @@ test "faults: no_space_ppm fails writes with NoSpaceLeft and fd_quota_ppm fails 
             var again = try env.dir.createFile(io, "f", .{ .truncate = false });
             again.close(io);
             try env.dir.createDirPath(io, "d");
-            // Nor does opening, reading, renaming or deleting.
+            // A rename to a name that is not there needs room for the
+            // name, and leaves the file where it was (revision 191); one
+            // over a name that is there needs none, and a source that is
+            // not there is that, not a full disk.
+            try testing.expectError(error.NoSpaceLeft, env.dir.rename("f", env.dir, "d/f", io));
+            try testing.expectError(error.NoSpaceLeft, env.dir.renamePreserve("f", env.dir, "d/f", io));
+            try testing.expectError(error.FileNotFound, env.dir.statFile(io, "d/f", .{}));
+            try testing.expectError(error.FileNotFound, env.dir.rename("none", env.dir, "d/none", io));
+            try env.dir.rename("f", env.dir, "d/kept", io);
+            // Nor does opening, reading or deleting.
             var buf: [4]u8 = undefined;
             try testing.expectEqual(@as(usize, 0), (try env.dir.readFile(io, "d/kept", &buf)).len);
-            try env.dir.rename("f", env.dir, "d/f", io);
             try env.dir.deleteFile(io, "d/kept");
             var d = try env.dir.openDir(io, "d", .{});
             d.close(io);
@@ -657,4 +665,42 @@ fn deviceSize(env: *Env) !void {
 
 test "resources: a mounted device with a size fills by itself, apart from the node's disk" {
     try tardis.check(gpa, deviceSize, .{ .iterations = 12, .faults = no_faults });
+}
+
+fn deviceFiles(env: *Env) !void {
+    const io = env.io;
+    try env.mountDevice("mnt/few", .{ .files = 2 });
+    try env.mountDevice("mnt/plain", .{});
+    // The root, `mnt` and the plain device's root are three of the
+    // node's five; the root of a device that counts its own is counted
+    // nowhere.
+    env.setResourceLimits(.{ .files = 5 });
+    // The device holds two, of any kind, its root not among them.
+    try fill(env, "mnt/few/a", 1);
+    try env.dir.createDir(io, "mnt/few/d", .default_dir);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/few/b", 1));
+    try testing.expectError(error.NoSpaceLeft, env.dir.createDir(io, "mnt/few/d/e", .default_dir));
+    try testing.expectError(error.NoSpaceLeft, env.dir.symLink(io, "a", "mnt/few/l", .{}));
+    // A hard link is a name, not a file.
+    try env.dir.hardLink("mnt/few/a", env.dir, "mnt/few/a2", io, .{});
+    // They are not the node's: it has room for two, on the root or on a
+    // device with no number of its own.
+    try fill(env, "r", 1);
+    try fill(env, "mnt/plain/p", 1);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "r2", 1));
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/plain/q", 1));
+    // A delete makes room where the file was, and nowhere else.
+    try env.dir.deleteDir(io, "mnt/few/d");
+    try testing.expectError(error.NoSpaceLeft, fill(env, "r2", 1));
+    try fill(env, "mnt/few/b", 1);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/few/c", 1));
+    // With no limit on the node the device keeps its own.
+    env.setResourceLimits(.{});
+    try fill(env, "r2", 1);
+    try testing.expectError(error.NoSpaceLeft, fill(env, "mnt/few/c", 1));
+    try testing.expectEqual(@as(u32, 0), env.sim.limits_hit);
+}
+
+test "resources: a mounted device with a number of files of its own runs out by itself" {
+    try tardis.check(gpa, deviceFiles, .{ .iterations = 12, .faults = no_faults });
 }

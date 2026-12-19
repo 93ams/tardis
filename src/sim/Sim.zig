@@ -268,6 +268,14 @@ const Task = struct {
     /// (revision 177). The task's own, since such an operation may wait
     /// and let others run.
     rules_quiet: u8 = 0,
+    /// Above 0 while this task's system call acts on a socket that has a
+    /// descriptor already (`sysnet.zig`, revision 191): the simulated
+    /// socket made for it is not one more (`descriptorsFree`).
+    fd_held: u8 = 0,
+    /// That call's connection is made, and its descriptor still says "no
+    /// socket yet" while the SYN-ACK is on its way: the two are counted
+    /// once (`vfsOthersThunk`).
+    fd_made: bool = false,
     /// Draws each rule made for its chance in this task (revision 178).
     rule_draws: [rules_mod.rules_max]u32 = @splat(0),
     /// This task's stream send or receive under way, alone (`operate`), for
@@ -1017,6 +1025,8 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.daemon = false;
     t.harness = false;
     t.rules_quiet = 0;
+    t.fd_held = 0;
+    t.fd_made = false;
     t.rule_draws = @splat(0);
     t.net_short_op = null;
     t.expect_pending = 0;
@@ -3150,15 +3160,16 @@ fn vfsLimitThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.LimitKind
 /// An operation was refused by a limit the test set: noted in the trace
 /// the first time in a run, for whoever reads it, and nothing more (it is
 /// the system's limit, not the simulation's).
-fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.ResourceKind, max: u64) void {
+fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.ResourceKind, max: u64, device: u8) void {
     const s: *Sim = @ptrCast(@alignCast(ctx));
-    const bit = @as(u8, 1) << @backingInt(kind);
+    // One note a run for each kind, and one more for a device's own limit.
+    const bit = @as(u8, 1) << (@as(u3, @backingInt(kind)) + @as(u3, if (device != 0) 4 else 0));
     if (s.resources_noted & bit != 0) return;
     s.resources_noted |= bit;
     const node: NodeId = for (s.nodes, 0..) |*n, i| {
         if (&n.vfs == v) break @intCast(i);
     } else 0;
-    s.trace.record(s.now_ns, s.current, .note, node, @backingInt(kind), max, "resource limit reached");
+    s.trace.record(s.now_ns, s.current, .note, node, @backingInt(kind), max, if (device != 0) "device limit reached" else "resource limit reached");
 }
 
 /// What a node has open besides files and directories: its sockets (one
@@ -3169,7 +3180,35 @@ fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) u32 {
     const node: NodeId = for (s.nodes, 0..) |*n, i| {
         if (&n.vfs == v) break @intCast(i);
     } else return 0;
-    return s.net.openCountOn(node) + s.pipes.openEndsOn(node);
+    // System-call mode's own: a socket nothing has bound or connected
+    // yet, a pipe, a socket pair, an event, a timer or an epoll
+    // descriptor, a Unix-domain socket, a `/proc` file.
+    // (Its tables are the thread's, and keep what an earlier run in that
+    // mode left: asked only in a run of the mode.)
+    var n = s.net.openCountOn(node) + s.pipes.openEndsOn(node);
+    if (s.config.emulate_syscalls) n += sysnet.freshOn(node) + sysfd.openOn(node);
+    for (s.tasks) |*t| {
+        if (t.state != .runnable and t.state != .blocked) continue;
+        if (t.node == node and t.fd_made) n -|= 1;
+    }
+    return n;
+}
+
+/// System-call mode (`sysnet.zig`): the running task's call acts on a
+/// socket that has its descriptor, from here until `fdHold(false)`.
+pub fn fdHold(s: *Sim, on: bool) void {
+    const t = &s.tasks[s.current];
+    if (on) {
+        t.fd_held += 1;
+    } else {
+        t.fd_held -= 1;
+        if (t.fd_held == 0) t.fd_made = false;
+    }
+}
+
+/// ... and its descriptor now names the connection made for it.
+pub fn fdSettled(s: *Sim) void {
+    s.tasks[s.current].fd_made = false;
 }
 
 /// Whether the test's limit of open files lets the running task's node
@@ -3177,6 +3216,9 @@ fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) u32 {
 /// socket or a pipe is made. The error is the operation's own for a
 /// process at its limit, or `SystemResources` where it has none.
 fn descriptorsFree(s: *Sim, comptime E: type, count: u32) ?E {
+    // A socket of system-call mode was counted when `socket` or `accept`
+    // took its descriptor.
+    if (s.tasks[s.current].fd_held != 0) return null;
     s.vfs.openFilesFree(count) catch {
         if (comptime fault.hasError(E, "ProcessFdQuotaExceeded")) return @field(E, "ProcessFdQuotaExceeded");
         return @field(E, "SystemResources");
@@ -4622,6 +4664,11 @@ fn dirRenameRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, n
     s.syncClock();
     if (s.rulesAtPaths(E, .rename, old_dir, old_sub_path, .{ new_dir, new_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    // A rename to a name that is not there needs room for it in the
+    // directory (the source is looked up first, as Linux does).
+    if (s.config.faults.no_space_ppm != 0 and s.pathNamesSomething(old_dir, old_sub_path)) {
+        if (s.noSpace(E, new_dir, new_sub_path, .metadata)) |e| return e;
+    }
     // The source is opened first; a held file renamed over refuses access.
     // (Only once the source is open: one that is not there fails as that.)
     if (s.heldByAnother(E, old_dir, old_sub_path, true, false, error.FileBusy)) |e| return e;
@@ -4681,6 +4728,11 @@ fn dirRenamePreserveRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []con
     s.syncClock();
     if (s.rulesAtPaths(E, .rename, old_dir, old_sub_path, .{ new_dir, new_sub_path })) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    // A rename to a name that is not there needs room for it in the
+    // directory (the source is looked up first, as Linux does).
+    if (s.config.faults.no_space_ppm != 0 and s.pathNamesSomething(old_dir, old_sub_path)) {
+        if (s.noSpace(E, new_dir, new_sub_path, .metadata)) |e| return e;
+    }
     if (s.heldByAnother(E, old_dir, old_sub_path, true, false, error.FileBusy)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
@@ -5474,7 +5526,9 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
         },
         error.SystemResources => return error.SystemResources,
     };
-    if (from) |b| s.net.releaseBound(b);
+    if (from) |b| s.net.releaseBound(b) else if (s.tasks[s.current].fd_held != 0) {
+        s.tasks[s.current].fd_made = true;
+    }
     const loopback = a.bytes[0] == 127;
     s.net.sockets[c].loopback = loopback;
     s.net.sockets[s.net.sockets[c].peer].loopback = loopback;

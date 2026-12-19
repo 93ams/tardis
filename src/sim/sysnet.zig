@@ -266,6 +266,17 @@ pub fn dropNode(node: ?u16) void {
     }
 }
 
+/// The sockets of `node` that have no simulated socket yet (from
+/// `socket`, or taken by an `accept` that waits): descriptors the
+/// simulated network does not count.
+pub fn freshOn(node: u16) u32 {
+    var n: u32 = 0;
+    for (&slots) |*slot| {
+        if (slot.kind == .fresh and slot.node == node) n += 1;
+    }
+    return n;
+}
+
 pub fn isSocketFd(fd: i32) bool {
     return fd >= fd_base and fd < fd_base + slots_max + aliases_max;
 }
@@ -304,6 +315,9 @@ fn slotOf(fd: i32) ?*Slot {
 
 /// Takes a free slot for the current node.
 fn take(s: *Sim, kind: Kind, mode: Mode) ?usize {
+    // The test's limit of open files (`ResourceLimits.open_files`): a
+    // socket is a descriptor from here, as Linux's is from `socket`.
+    s.vfs.openFilesFree(1) catch return null;
     for (&slots, 0..) |*slot, i| {
         if (slot.kind != .free) continue;
         next_gen +%= 1;
@@ -419,6 +433,10 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     const fd: i32 = @bitCast(@as(u32, @truncate(a[0])));
     if (number == 41) return socket(s, @truncate(a[0]), @truncate(a[1]), @truncate(a[2]));
     const slot = slotOf(fd) orelse return if (isSocketFd(fd)) fail(.BADF) else null;
+    // Whatever simulated socket this call makes is for a descriptor that
+    // is counted already.
+    s.fdHold(true);
+    defer s.fdHold(false);
     return switch (number) {
         49 => bind(s, slot, a[1], a[2]),
         50 => listen(s, slot, a[1]),
@@ -544,9 +562,13 @@ fn listen(s: *Sim, slot: *Slot, backlog: u64) u64 {
 fn accept(s: *Sim, slot: *Slot, addr_ptr: u64, len_ptr: u64, flags: u32) ?u64 {
     if (slot.mode == .dgram) return fail(.OPNOTSUPP);
     if (slot.kind != .listening) return fail(.INVAL);
+    // Linux takes the new descriptor's number before it looks for a
+    // connection: at the limit of open files `EMFILE` comes at once.
+    s.vfs.openFilesFree(1) catch return fail(.MFILE);
     if (slot.nonblock and !s.listenerReady(slot.handle)) return fail(.AGAIN);
     if (sysfd.deadlineOf(s, slot.recv_timeout)) |d| if (waitReady(s, slot, d, listenerReady)) |e| return fail(e);
-    // Taken before the wait: another task's `socket` must not take it.
+    // Taken before the wait for a connection (after one for
+    // `SO_RCVTIMEO`): another task's `socket` must not take it.
     const fresh = take(s, .fresh, .stream) orelse return fail(.MFILE);
     const fresh_gen = slots[fresh].gen;
     const local = slot.local;
@@ -735,6 +757,8 @@ fn ownSlot(c: *const Connector) ?*Slot {
 fn connector(context: *const anyopaque) void {
     const c: *const Connector = @ptrCast(@alignCast(context));
     const s = Sim.activeOrNull() orelse return;
+    s.fdHold(true);
+    defer s.fdHold(false);
     while (true) {
         _ = ownSlot(c) orelse return;
         if (wayOpen(s, c.address)) break;
@@ -797,6 +821,7 @@ fn waitConnecting(s: *Sim, slot: *Slot, deadline: ?u64) ?E {
 /// connection, or the attempt's failure recorded as Linux leaves it.
 fn settle(s: *Sim, slot: *Slot, address: ionet.IpAddress, result: ionet.IpAddress.ConnectError!ionet.Socket, nonblock: bool, sndtimeo_at: ?u64) u64 {
     const io = s.io();
+    s.fdSettled();
     const sock = result catch |err| {
         const after_port = err == error.ConnectionRefused or err == error.Timeout or err == error.ConnectionTimedOut;
         // Out of `SO_SNDTIMEO`: Linux returns `EINPROGRESS` and goes

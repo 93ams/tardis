@@ -63,10 +63,12 @@ pub const FaultOptions = struct {
     datagram_corrupt_ppm: Ppm = 0,
     /// Probability that a write to a file, a clone into one, or making a
     /// name that is not there (a file, a directory, a symbolic or hard
-    /// link; an atomic create always) fails with
-    /// `NoSpaceLeft` (`ENOSPC`), nothing written or made, as on a disk
-    /// that is full (swarm class `resource`; revision 189, names since
-    /// 190). Not a rename or a delete. For a disk that fills as the code
+    /// link; an atomic create always; a rename of something that is
+    /// there to a name that is not) fails with
+    /// `NoSpaceLeft` (`ENOSPC`), nothing written, made or moved, as on a
+    /// disk that is full (swarm class `resource`; revision 189, names
+    /// since 190, renames since 191; an atomic create put in place under
+    /// a new name is a rename, and draws again there). Not a delete. For a disk that fills as the code
     /// writes, and has room again when it deletes, see
     /// `Env.setResourceLimits`.
     no_space_ppm: Ppm = 0,

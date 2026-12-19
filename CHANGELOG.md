@@ -5,6 +5,37 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 191 (core: what revision 190 left: system-call mode's descriptors counted where Linux counts them, a device's own number of files, the rate at renames)
+
+Revision 190 listed what it did not do. Three of those are done here.
+
+- **System-call mode counts every descriptor from the call that makes it** (`sysnet.take`, `sysfd.take`, `sysnet.freshOn`, `sysfd.openOn`, `Task.fd_held`). Against `ResourceLimits.open_files`: a socket from `socket` or `accept`, the two ends of a pipe or a socket pair, an event, a timer or an epoll descriptor, a Unix-domain socket, a `/proc` file. `EMFILE` comes from those calls, as on Linux, and never from `bind`, `listen` or `connect`: a socket that has its descriptor is not counted again when its simulated socket is made, nor refused for what the node's other tasks opened while it connected. An `accept` at the limit answers `EMFILE` before it looks for a connection. A call that needs two (`pipe`, `socketpair`) with room for one makes none.
+- **A device's own number of files** (`DeviceOptions.files`). `env.mountDevice("mnt/usb", .{ .files = 100 })`: the device's files, directories and links are counted against it and not against the node's `files`; its root is counted nowhere. Experimental.
+- **A device's refusal has its own note.** `device limit reached` in the trace, once a run for each kind, beside the node's `resource limit reached`.
+- **`faults.no_space_ppm` at a rename** of something that is there to a name that is not: the directory has no room for the name, and nothing is moved.
+
+**Changed behaviour.** A check in system-call mode that sets `open_files` has more counted, and `EMFILE` at other calls. A check that sets `no_space_ppm` draws at renames now (an atomic create put in place under a new name is one), so its runs are not the runs of revision 190. A device with a size that refuses writes `device limit reached` where it wrote `resource limit reached`. A check that sets no rate and no limit draws and traces what it did.
+
+**Not done.**
+- A duplicate (`dup`, a descriptor on its way in a message) is not one more, in either mode; Linux counts every number.
+- `open_files` is still the node's, over all its tasks and programs.
+- No rate for a delete out of space; no rate for `ELOOP`.
+- A regression token is still run as written, not shrunk again; `Options.regressions` has no environment variable (one file for every check would run each check's tokens in the others).
+- The regressions lock's remaining race (revision 190).
+
+**Review** (a fresh reviewer, on the diff). Fixed:
+- system-call mode's tables are the thread's and are cleared only when a run of that mode begins, so a later plain check on the same thread with `open_files` set would have counted what an earlier run left open. They are counted only in a run of the mode;
+- a non-blocking `accept` at the limit with nothing queued answered `EAGAIN`, where Linux takes the number first: the limit is asked first;
+- `renamePreserve` at the rate was not tested.
+
+Left as they are: a task spared by its node's crash while its connection's last packet was on its way leaves the node counted one short until the call returns; `descriptorWaits` reaches the window it is for only in some schedules (50 runs); a rename's `NoSpaceLeft` at the rate comes before the errors of a destination that cannot be made (a parent that is not there, another device), as a create's does.
+
+**Tests.**
+- `src/tests/sysmode_test.zig`: every kind of descriptor refused at the limit and nothing left half made; `bind`, `listen`, `connect` and an implicit bind at the limit; a refused `accept`, blocking and not, with the connection kept; a pipe with room for one end; a duplicate's end counted until its last number closes; a connect that waits while another task opens the last descriptor.
+- `src/tests/resource_test.zig`: a device with two files of its own beside a node with its own number; a rename at the rate, to a new name, over a name, and of nothing.
+
+**Verified** on the final sources. Windows: `zig build test` and `zig build test -Dsec` pass. Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries of `test`, `test-sec`, `test-cpp` and `test-edges`, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: 777 passed and 4 skipped plain, 762 passed and 19 skipped with `-Dsec`, none failed. `zig fmt --check` is clean. Not run: release builds, and the SQLite, CPython and Rust steps.
+
 ## Revision 190 (core: what revision 189 left: sockets and pipes among open files, a device's own size, the rates at creates, a regressions file two programs can add to)
 
 Revision 189 listed what it did not do. Four of those are done here.

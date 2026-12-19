@@ -406,7 +406,7 @@ The simulator injects faults by itself. `Options.faults` is a
 | `datagram_loss_ppm` | 20,000 | a datagram is lost |
 | `datagram_duplicate_ppm` | 5,000 | a datagram is delivered twice |
 | `datagram_corrupt_ppm` | 0 | a datagram arrives changed: a bit flipped, a byte, or a run of up to eight bytes, at a drawn place, its length kept |
-| `no_space_ppm` | 0 | a write to a file, or making a file, a directory or a link whose name is not there yet, fails with `NoSpaceLeft` (`ENOSPC`), nothing written or made |
+| `no_space_ppm` | 0 | a write to a file, making a file, a directory or a link whose name is not there yet, or a rename to such a name, fails with `NoSpaceLeft` (`ENOSPC`), nothing written, made or moved |
 | `fd_quota_ppm` | 0 | opening or creating a file, opening a directory (`createDirPathOpen` too, once its directories are made), accepting or connecting fails with `ProcessFdQuotaExceeded` (`EMFILE`) |
 
 So by default a test sees short reads and writes, spurious wake-ups,
@@ -551,9 +551,11 @@ make them, from the bluntest to the most exact:
   connection queued, as Linux does, so a server that closes something
   and accepts again loses no client. A device mounted with
   `env.mountDevice("mnt/usb", .{ .disk_pages = 4 })` has a size of its
-  own, and fills and empties apart from the node's disk (its files
-  still count among the node's `files`). A run that is
-  refused has a `resource limit reached` note in its trace, and is not
+  own, and fills and empties apart from the node's disk; with
+  `.files = 100` it has a number of files of its own too, its root not
+  among them. A run that is
+  refused has a `resource limit reached` note in its trace (`device
+  limit reached` for a device's own), and is not
   reported as having reached a limit of the simulation. From
   [`src/tests/resource_test.zig`](../src/tests/resource_test.zig), a
   cache that must close its oldest file at `EMFILE`:
@@ -575,7 +577,12 @@ make them, from the bluntest to the most exact:
   `SymLinkLoop` for an `.open`. `env.injectIoErrorAfter` does the same
   by count.
 
-In system-call mode the program sees `ENOSPC`, `EMFILE` and `ELOOP`.
+In system-call mode the program sees `ENOSPC`, `EMFILE` and `ELOOP`,
+and every descriptor counts from the call that makes it: `socket`,
+`accept`, `pipe`, `socketpair`, `eventfd`, `timerfd_create` and
+`epoll_create` fail with `EMFILE` at the limit, and `bind`, `listen` and
+`connect` never do. A duplicate is not one more (Linux counts every
+number).
 
 ## 5. Crashes and durability
 

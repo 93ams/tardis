@@ -191,8 +191,9 @@ pub const ResourceKind = enum { disk_pages, files, open_files, symlink_hops };
 /// Told when an operation fails on a resource limit the test set.
 pub const ResourceHook = struct {
     ctx: *anyopaque,
-    /// `max`: the limit that refused.
-    f: *const fn (ctx: *anyopaque, v: *const Vfs, kind: ResourceKind, max: u64) void,
+    /// `max`: the limit that refused. `device`: the device whose own
+    /// limit it is (`DeviceOptions`), 0 for the node's.
+    f: *const fn (ctx: *anyopaque, v: *const Vfs, kind: ResourceKind, max: u64, device: u8) void,
     /// What the node has open that is not a file or a directory, counted
     /// with them against `ResourceLimits.open_files`.
     others: ?*const fn (ctx: *anyopaque, v: *const Vfs) u32 = null,
@@ -243,6 +244,11 @@ pub const DeviceOptions = struct {
     /// with a size fills by itself. Null: its files are counted with the
     /// root's, against the node's limit.
     disk_pages: ?u32 = null,
+    /// Files, directories and symbolic links the device may hold, its
+    /// root not among them, counted as `ResourceLimits.files` counts and
+    /// apart from it. Null: counted with the root's, against the node's
+    /// limit.
+    files: ?u32 = null,
 };
 
 const Device = struct {
@@ -555,8 +561,14 @@ pub const Vfs = struct {
     }
 
     /// An operation is refused by a limit the test set.
-    fn refused(v: *const Vfs, kind: ResourceKind, max: u64) void {
-        if (v.resource_hook) |h| h.f(h.ctx, v, kind, max);
+    fn refused(v: *const Vfs, kind: ResourceKind, max: u64, device: u8) void {
+        if (v.resource_hook) |h| h.f(h.ctx, v, kind, max, device);
+    }
+
+    /// Where a device's files are counted (`DeviceOptions.files`): on
+    /// itself when it has a number of its own, otherwise 0, the node.
+    fn filesOf(v: *const Vfs, device: u8) u8 {
+        return if (device != 0 and v.devices[device].options.files != null) device else 0;
     }
 
     /// The disk a device's files are counted on: its own when it has a
@@ -615,7 +627,7 @@ pub const Vfs = struct {
             if (v.curSlots(i)[idx] != 0 and v.diskPagesUsed(disk, i, idx) < used) return false;
         }
         if (used < max) return false;
-        v.refused(.disk_pages, max);
+        v.refused(.disk_pages, max, disk);
         return true;
     }
 
@@ -883,7 +895,7 @@ pub const Vfs = struct {
     fn devicesEql(v: *const Vfs, sn: *const Snapshot) bool {
         if (v.devices_len != sn.devices_len) return false;
         for (v.devices[0..v.devices_len], sn.devices[0..sn.devices_len]) |a, b| {
-            if (a.root != b.root or a.options.hard_links != b.options.hard_links or a.options.reflinks != b.options.reflinks or a.options.disk_pages != b.options.disk_pages) return false;
+            if (a.root != b.root or a.options.hard_links != b.options.hard_links or a.options.reflinks != b.options.reflinks or a.options.disk_pages != b.options.disk_pages or a.options.files != b.options.files) return false;
         }
         return true;
     }
@@ -945,12 +957,19 @@ pub const Vfs = struct {
     // ------------------------------------------------------------------
     // Inodes
 
-    fn inodeAlloc(v: *Vfs, kind: Kind) Error!InodeId {
-        if (v.resources.files) |max| {
+    /// `device`: the one the new inode will be on.
+    fn inodeAlloc(v: *Vfs, kind: Kind, device: u8) Error!InodeId {
+        const on = v.filesOf(device);
+        if (if (on != 0) v.devices[on].options.files else v.resources.files) |max| {
             var live: u32 = 0;
-            for (0..v.inode_hwm) |ino| live += @intFromBool(v.inUse(ino));
+            for (0..v.inode_hwm) |ino| {
+                if (!v.inUse(ino) or v.filesOf(v.inodes[ino].device) != on) continue;
+                // A device's root is not one of its files.
+                if (on != 0 and v.devices[on].root == ino) continue;
+                live += 1;
+            }
             if (live >= max) {
-                v.refused(.files, max);
+                v.refused(.files, max, on);
                 return error.NoSpaceLeft;
             }
         }
@@ -1189,7 +1208,7 @@ pub const Vfs = struct {
             }
             hops += 1;
             if (v.resources.symlink_hops) |max| if (hops > max) {
-                v.refused(.symlink_hops, max);
+                v.refused(.symlink_hops, max, 0);
                 return error.SymLinkLoop;
             };
             if (hops > symlink_hops_max) return error.SymLinkLoop;
@@ -1438,7 +1457,7 @@ pub const Vfs = struct {
 
     fn link(v: *Vfs, parent: InodeId, name: []const u8, kind: Kind) Error!InodeId {
         const slot = try v.freeDentrySlot();
-        const ino = try v.inodeAlloc(kind);
+        const ino = try v.inodeAlloc(kind, v.inodes[parent].device);
         v.inodes[ino].parent = parent;
         v.inodes[ino].device = v.inodes[parent].device;
         v.addDentry(slot, parent, name, ino);
@@ -1983,7 +2002,7 @@ pub const Vfs = struct {
             open += f(h.ctx, v);
         };
         if (open + count > max) {
-            v.refused(.open_files, max);
+            v.refused(.open_files, max, 0);
             return error.ProcessFdQuotaExceeded;
         }
     }

@@ -552,6 +552,22 @@ pub fn dropNode(node: ?u16) void {
     };
 }
 
+/// What `node` has open here, for the test's limit of open files: one for
+/// each open file description, however many descriptors name it (a
+/// duplicate, a descriptor on its way in a message), as the simulator
+/// counts a file once.
+pub fn openOn(node: u16) u32 {
+    var n: u32 = 0;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .free or slot.node != node) continue;
+        const first = for (slots[0..i]) |*other| {
+            if (other.kind != .free and other.node == node and other.description == slot.description) break false;
+        } else true;
+        n += @intFromBool(first);
+    }
+    return n;
+}
+
 pub fn isFd(fd: i32) bool {
     return fd >= fd_base and fd < fd_base + slots_max;
 }
@@ -571,6 +587,13 @@ fn fdOf(index: usize) i32 {
 }
 
 fn take(s: *Sim, kind: Kind) ?usize {
+    // The test's limit of open files (`ResourceLimits.open_files`).
+    s.vfs.openFilesFree(1) catch return null;
+    return takeAny(s, kind);
+}
+
+/// ... and for a duplicate, which is not one more (`openOn`).
+fn takeAny(s: *Sim, kind: Kind) ?usize {
     for (&slots, 0..) |*slot, i| {
         if (slot.kind != .free) continue;
         next_gen +%= 1;
@@ -2126,7 +2149,7 @@ fn fstat(slot: *const Slot, out_ptr: u64) u64 {
 /// `dup`: another descriptor for what `slot` is one for.
 fn duplicate(s: *Sim, slot: *Slot) u64 {
     const from = slot.*;
-    const i = take(s, from.kind) orelse return fail(.MFILE);
+    const i = takeAny(s, from.kind) orelse return fail(.MFILE);
     slots[i].nonblock = from.nonblock;
     slots[i].semaphore = from.semaphore;
     slots[i].object = from.object;
