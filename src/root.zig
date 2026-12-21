@@ -5347,6 +5347,7 @@ test {
     _ = @import("tests/fs_test.zig");
     _ = @import("tests/rules_test.zig");
     _ = @import("tests/seed_test.zig");
+    _ = @import("tests/crashlin_test.zig");
     _ = @import("tests/resource_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");

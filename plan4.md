@@ -36,6 +36,8 @@ Two meanings: the user's model of their software (M1–M3), and the simulator's 
 
 ### M1. Crash refinement
 
+**Done** in revision 193, except the recorder from the simulator (the last bullet). `History.crash(node)` and the model's `fn crash(state, node, i) ?State` (an index in place of an iterator); `History.invokeOn` for the node; `History.indefinite` for an operation that returned without saying whether it took effect, which a failed `fsync` is not: that one stays pending, as the fourth bullet says. There is no `History.sync`: a sync is an operation of the model (`lin.Log`'s `sync`), which moves its durable frontier.
+
 After a crash, the recovered state must be one the model allows, given what was acknowledged. The first draft's "unknown outcome for operations in flight" is not enough (review):
 
 - **Branching successors.** `step` returns one state; a crash has several allowed successors. `lin.zig` gains an optional `fn crash(state, node) Iterator(State)` and a search frame that branches on it.

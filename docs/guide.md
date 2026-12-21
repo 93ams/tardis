@@ -1055,6 +1055,24 @@ ready-made models. A model of your own is a type with `State`, `Input`
 and `Output`, and `init`, `step` and `hash` functions; the comment at the
 top of `src/check/lin.zig` gives the contract.
 
+#### Across crashes
+
+To check a store across a power loss, record the crash in the history
+(`history.crash(node)`, just before `env.crashAndReboot` or
+`env.crashNode`) and give the model a `crash` function. It returns the
+`i`-th state a crash may leave (`i` = 0, 1, ...) and null after the last
+one, and the checker tries each. `lin.Log` is a ready-made one for a log
+that acknowledges before its data is durable: a crash keeps what was
+synced plus any prefix of the rest. Operations still pending on the node
+that crashed are cut off: they took effect before the crash or never.
+Record the node with `history.invokeOn(node, client, input)`. An
+operation whose `write` or `fsync` failed should be left pending, not
+`failed`, because its data may still reach the disk. The test in
+[`src/tests/crashlin_test.zig`](../src/tests/crashlin_test.zig) checks
+a log this way. A model with `crash` cannot have `partition`: the whole
+history is checked at once (revision 193; experimental,
+[stability.md](stability.md)).
+
 ### Serializability: `tardis.elle`
 
 Each transaction records what it read and wrote, and the checker looks

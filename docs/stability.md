@@ -181,3 +181,7 @@ Free to change in any release, and marked "Experimental
 - what revision 192 added: every number of a descriptor in system-call
   mode counted among `ResourceLimits.open_files` (`dup`, `F_DUPFD`,
   `dup2`, a descriptor received in a message).
+- what revision 193 added: crashes in linearizability histories
+  (`lin.History.crash`, `History.invokeOn`, `History.indefinite`,
+  `Status.indefinite`, `History.Crash`, `Op.node`,
+  `Violation.stuck_crash`, a model's `crash`) and the `lin.Log` model.

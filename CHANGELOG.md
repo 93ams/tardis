@@ -5,6 +5,39 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 193 (core: crash refinement in the linearizability checker; plan4.md M1)
+
+A history can now say where a node crashed, and the check asks whether what the store showed after the crash is a state the model allows a crash to leave.
+
+- **Crashes with several outcomes** (`lin.History.crash(node)`, the model's optional `fn crash(state, node, i) ?State`). A crash is placed like an operation that must be placed, between everything recorded before it and everything after; the search tries each state the model's `crash` gives, `i` = 0, 1, ... until null, and remembers configurations as before (the set of items placed plus the state, compared exactly). A model may not declare both `crash` and `partition`; `History` does not compile for one, since one key may keep a later write while another loses an earlier one.
+- **Who was cut off.** `History.invokeOn(node, client, input)` says which node an operation runs on (`invoke` is node 0). A crash of that node cuts off its pending operations: they took effect before the crash or never, and answering one afterwards trips an assertion. Pending operations on other nodes stay open.
+- **`History.indefinite(id)`**: an operation that returned without saying whether it took effect, and that cannot take effect later. The search leaves such an operation out, or places it before its return. A failed `write` or `fsync` is not one, since its data may still reach the disk: such an operation is left pending, and a crash of its node then cuts it off (plan4.md M1: "an error is not 'did not happen'").
+- **Prefix durability** (`lin.Log`). This is a ready-made model of an append-only log that acknowledges before its data is durable: `sync` makes every entry durable, and a crash keeps the durable entries plus any prefix of the rest. A `read` reports the count and `Log.digest` of the entries. It holds at most 32 entries.
+- **`Violation.stuck_crash`** names the crash when no state it may leave fits. `deepest` now counts items placed or left out, crashes included.
+- **Found in passing:** the check that a model's `State` holds no pointer (revision 175) did not compile in Zig 0.17 for a `State` that is a struct or a union: it used `fields` where 0.17 has `field_types`. No model until now had one.
+- **Not done here:** histories stamped from the simulator's own events, and the check that the recorded order agrees with the trace (plan4.md M1's last bullet). Those are for a later revision.
+
+Evidence:
+- Unit tests in `src/check/lin.zig`:
+  - a crash keeps the synced entries and any prefix of the rest, never a later entry without an earlier one;
+  - what a crash kept stays kept, and two crashes compose;
+  - a crash with no state left is the one reported;
+  - an operation cut off by its node's crash cannot appear after a read that missed it, while one on a node that survived can;
+  - an indefinite operation took effect before its return or never;
+  - a failed sync may or may not have made the entries durable;
+  - eighteen concurrent appends across three crashes stay within budget.
+- `src/tests/crashlin_test.zig` runs a store that appends one checksummed 512-byte record per sector, syncs and reads, under power loss on `linux_ext4`, `linux_xfs` and `posix_strict`, with 2% injected write and sync errors (after an error the store restarts and the operation stays pending).
+  - The store that cuts its file at the first bad record passes 100 iterations. It also reaches the witness that an unsynced entry survived a crash.
+  - The store that skips a bad record and reads on is found not linearizable within 200 iterations: a torn sector loses a record in the middle and keeps a later one.
+- The fresh review found no soundness defect. It compared the checker with a brute-force one (every subset of the optional operations, every order real time allows, every crash state) on 260,000 random histories of up to 11 items, with two nodes, cut-off operations and indefinite operations; they agreed on every one. Its findings, all fixed:
+  - the docs had a failed `fsync` as indefinite, which a model whose crash keeps exactly the durable state would misjudge;
+  - `stuck` could name item 0 or a shallower branch;
+  - the witness held when every surviving entry was synced;
+  - the test never ran the error branches;
+  - the `partition` rule was enforced only where a crash was recorded;
+  - two doc errors.
+- Checks: Windows `zig build test` 88/88 steps (643 tests passed, 140 skipped); Linux (WSL2, static musl, Debug) 86/86 runs (43 test binaries, with and without the system-call trap); the same with `-Dsec`, 86/86; `zig fmt --check` clean. Not run: release builds, the Rust crate, SQLite, CPython.
+
 ## Revision 192 (core: what revision 191 left: every number of a descriptor counted, and the regressions lock given up by one waiter)
 
 Revision 191 listed what it did not do. Two of those are done here.
