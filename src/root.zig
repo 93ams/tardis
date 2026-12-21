@@ -3425,12 +3425,9 @@ const Regressions = struct {
     /// one.
     ///
     /// A lock whose number has not changed for five seconds was left by
-    /// a check that was killed: it is removed, once, and the wait goes
-    /// on. One that changes hands is in use, however long the queue.
-    /// (Two waiters that give the same dead holder up in the same
-    /// instant can still both go on: the second removes the first's new
-    /// lock. That needs a killed check and two failures within the time
-    /// of one read.)
+    /// a check that was killed: it is given up (`breakLock`) and the
+    /// wait goes on, twice at most. One that changes hands is in use,
+    /// however long the queue.
     fn lock(r: Regressions, path: []const u8) bool {
         const cwd = std.Io.Dir.cwd();
         var raw: [8]u8 = undefined;
@@ -3439,7 +3436,8 @@ const Regressions = struct {
         var seen: [16]u8 = @splat(0);
         var tries: u32 = 0;
         var denied: u32 = 0;
-        var took_over = false;
+        var gave_up: u32 = 0;
+        var breaker: ?[16]u8 = null;
         while (true) {
             if (cwd.createFile(r.io, path, .{ .exclusive = true })) |f| {
                 f.writePositionalAll(r.io, &mine, 0) catch {};
@@ -3458,19 +3456,63 @@ const Regressions = struct {
             }
             const holder = r.lockHolder(path);
             if (tries == 0 or !std.mem.eql(u8, &seen, &holder)) {
+                // Another holder: the lock is in use, and given up anew.
+                if (tries != 0) gave_up = 0;
                 seen = holder;
                 tries = 0;
             }
             tries += 1;
             if (tries >= lock_tries) {
-                if (took_over) return false;
-                took_over = true;
-                cwd.deleteFile(r.io, path) catch {};
+                gave_up += 1;
+                if (gave_up > 2) return false;
+                if (r.breakLock(path, seen, &mine, &breaker)) return true;
                 tries = 0;
                 continue;
             }
             r.io.sleep(.fromMilliseconds(lock_wait_ms), .awake) catch return false;
         }
+    }
+
+    /// Gives up a lock whose holder, `seen`, has not changed for five
+    /// seconds, and takes it: true when it is now `mine`. Only the maker
+    /// of `<lock>.break` (made as the lock is) may, so two waiters that
+    /// give the same dead holder up at once cannot both go on, the second
+    /// removing the first's new lock. Under it the number is read again,
+    /// twice 50 ms apart (a lock just made has no number for the moment
+    /// its maker takes to write it), and the new lock is made before it
+    /// is let go.
+    ///
+    /// A `.break` left by a check killed while it held one has the same
+    /// number at the next attempt, five seconds on (`breaker`): it is
+    /// removed and the lock given up at once. (Two waiters that remove the same dead `.break` at once
+    /// can still both go on: that needs two killed checks.)
+    fn breakLock(r: Regressions, path: []const u8, seen: [16]u8, mine: *const [16]u8, breaker: *?[16]u8) bool {
+        const cwd = std.Io.Dir.cwd();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const brk = std.fmt.bufPrint(&buf, "{s}.break", .{path}) catch return false;
+        const f = cwd.createFile(r.io, brk, .{ .exclusive = true }) catch |err| {
+            if (err != error.PathAlreadyExists) return false;
+            const other = r.lockHolder(brk);
+            if (breaker.*) |b| if (std.mem.eql(u8, &b, &other)) {
+                cwd.deleteFile(r.io, brk) catch {};
+                breaker.* = null;
+                // Tried again at once: a `.break` there now is somebody's.
+                return r.breakLock(path, seen, mine, breaker);
+            };
+            breaker.* = other;
+            return false;
+        };
+        f.writePositionalAll(r.io, mine, 0) catch {};
+        f.close(r.io);
+        defer cwd.deleteFile(r.io, brk) catch {};
+        if (!std.mem.eql(u8, &r.lockHolder(path), &seen)) return false;
+        r.io.sleep(.fromMilliseconds(50), .awake) catch return false;
+        if (!std.mem.eql(u8, &r.lockHolder(path), &seen)) return false;
+        cwd.deleteFile(r.io, path) catch {};
+        const l = cwd.createFile(r.io, path, .{ .exclusive = true }) catch return false;
+        l.writePositionalAll(r.io, mine, 0) catch {};
+        l.close(r.io);
+        return true;
     }
 
     /// The number in the lock file; zeroes when it has none yet or
@@ -3833,6 +3875,56 @@ test "regressions: programs that add to one file at once lose no line, and a loc
     defer gpa.free(after);
     try std.testing.expect(std.mem.indexOf(u8, after, "error.Late") != null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "shared.txt.lock", .{}));
+}
+
+test "regressions: a dead lock is given up by one waiter only, and a dead break is removed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var path_buf: [200]u8 = undefined;
+    const lock_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/r.txt.lock", .{&tmp.sub_path});
+    const r: Regressions = .{ .io = io, .path = "unused", .report = false };
+    const dead: [16]u8 = "0123456789abcdef".*;
+
+    // Two waiters give the same dead holder up at once: one takes the
+    // lock, and the other does not remove it.
+    for (0..20) |_| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "r.txt.lock", .data = &dead });
+        const Breaker = struct {
+            fn run(reg: Regressions, path: []const u8, id: u8, won: *std.atomic.Value(u32)) void {
+                var mine: [16]u8 = @splat('a' + id);
+                var breaker: ?[16]u8 = null;
+                if (reg.breakLock(path, dead, &mine, &breaker)) _ = won.fetchAdd(1, .seq_cst);
+            }
+        };
+        var won: std.atomic.Value(u32) = .init(0);
+        var threads: [2]std.Thread = undefined;
+        for (&threads, 0..) |*t, id| t.* = try std.Thread.spawn(.{}, Breaker.run, .{ r, lock_path, @as(u8, @intCast(id)), &won });
+        for (threads) |t| t.join();
+        // A waiter that found the break taken leaves it to the other.
+        try std.testing.expectEqual(@as(u32, 1), won.load(.seq_cst));
+        const holder = r.lockHolder(lock_path);
+        try std.testing.expect(std.mem.eql(u8, &holder, &@as([16]u8, @splat('a'))) or std.mem.eql(u8, &holder, &@as([16]u8, @splat('b'))));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "r.txt.lock.break", .{}));
+        try tmp.dir.deleteFile(io, "r.txt.lock");
+    }
+
+    // A lock that changed hands meanwhile is left as it is.
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.txt.lock", .data = "fedcba9876543210" });
+    var mine: [16]u8 = @splat('m');
+    var breaker: ?[16]u8 = null;
+    try std.testing.expect(!r.breakLock(lock_path, dead, &mine, &breaker));
+    try std.testing.expect(std.mem.eql(u8, &r.lockHolder(lock_path), "fedcba9876543210"));
+
+    // A break left by a killed check: seen once, then, the same at the
+    // next attempt, removed, and the lock taken.
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.txt.lock", .data = &dead });
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.txt.lock.break", .data = "9999999999999999" });
+    try std.testing.expect(!r.breakLock(lock_path, dead, &mine, &breaker));
+    _ = try tmp.dir.statFile(io, "r.txt.lock.break", .{});
+    try std.testing.expect(r.breakLock(lock_path, dead, &mine, &breaker));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "r.txt.lock.break", .{}));
+    try std.testing.expect(std.mem.eql(u8, &r.lockHolder(lock_path), &mine));
 }
 
 test "FoundRuns keeps the lowest runs in order, whatever the arrival order" {

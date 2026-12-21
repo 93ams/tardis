@@ -3186,7 +3186,9 @@ fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) u32 {
     // (Its tables are the thread's, and keep what an earlier run in that
     // mode left: asked only in a run of the mode.)
     var n = s.net.openCountOn(node) + s.pipes.openEndsOn(node);
-    if (s.config.emulate_syscalls) n += sysnet.freshOn(node) + sysfd.openOn(node);
+    // A duplicate's number is one more, as Linux counts every number.
+    if (s.config.emulate_syscalls) n += sysnet.freshOn(node) + sysfd.openOn(node) +
+        sysemu.extraNumbersOn(s, node) + sysnet.extraNumbersOn(node) + sysfd.extraNumbersOn(node);
     for (s.tasks) |*t| {
         if (t.state != .runnable and t.state != .blocked) continue;
         if (t.node == node and t.fd_made) n -|= 1;

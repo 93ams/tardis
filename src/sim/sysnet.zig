@@ -147,6 +147,7 @@ const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const net_mod = @import("../model/net.zig");
 const sysfd = @import("sysfd.zig");
+const sysemu = @import("sysemu.zig");
 
 const E = linux.E;
 
@@ -273,6 +274,22 @@ pub fn freshOn(node: u16) u32 {
     var n: u32 = 0;
     for (&slots) |*slot| {
         if (slot.kind == .fresh and slot.node == node) n += 1;
+    }
+    return n;
+}
+
+/// The numbers past the first that name one of `node`'s sockets
+/// (`sysemu.extraNumbersOn`): `dup`, and one received in a message.
+pub fn extraNumbersOn(node: u16) u32 {
+    var n: u32 = 0;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .free or slot.node != node or !aliased(i)) continue;
+        var numbers: u32 = @intFromBool(!slot.primary_closed and sysemu.hasNumber(node, @intCast(fdOf(i))));
+        for (aliases, 0..) |alias, j| {
+            if (alias == null or alias.? != i) continue;
+            numbers += @intFromBool(sysemu.hasNumber(node, @intCast(fdOf(slots_max + j))));
+        }
+        n += @max(numbers, 1) - 1;
     }
     return n;
 }

@@ -553,9 +553,9 @@ pub fn dropNode(node: ?u16) void {
 }
 
 /// What `node` has open here, for the test's limit of open files: one for
-/// each open file description, however many descriptors name it (a
-/// duplicate, a descriptor on its way in a message), as the simulator
-/// counts a file once.
+/// each open file description, however many descriptors name it, as the
+/// simulator counts a file once; the numbers past the first are
+/// `extraNumbersOn`'s.
 pub fn openOn(node: u16) u32 {
     var n: u32 = 0;
     for (&slots, 0..) |*slot, i| {
@@ -564,6 +564,31 @@ pub fn openOn(node: u16) u32 {
             if (other.kind != .free and other.node == node and other.description == slot.description) break false;
         } else true;
         n += @intFromBool(first);
+    }
+    return n;
+}
+
+/// The numbers past the first that name one of `node`'s open file
+/// descriptions here (`sysemu.extraNumbersOn`): `dup`, and one received
+/// in a message. One on its way has no number.
+pub fn extraNumbersOn(node: u16) u32 {
+    var n: u32 = 0;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .free or slot.node != node) continue;
+        const first = for (slots[0..i]) |*other| {
+            if (other.kind != .free and other.node == node and other.description == slot.description) break false;
+        } else true;
+        if (!first) continue;
+        const shared = for (slots[i + 1 ..]) |*o| {
+            if (o.kind != .free and o.node == node and o.description == slot.description) break true;
+        } else false;
+        if (!shared) continue;
+        var numbers: u32 = 0;
+        for (slots[i..], i..) |*o, j| {
+            if (o.kind == .free or o.node != node or o.description != slot.description) continue;
+            numbers += @intFromBool(sysemu.hasNumber(node, fdOf(j)));
+        }
+        n += @max(numbers, 1) - 1;
     }
     return n;
 }
@@ -592,7 +617,7 @@ fn take(s: *Sim, kind: Kind) ?usize {
     return takeAny(s, kind);
 }
 
-/// ... and for a duplicate, which is not one more (`openOn`).
+/// ... and for a duplicate, for which `sysemu.zig` asks the limit.
 fn takeAny(s: *Sim, kind: Kind) ?usize {
     for (&slots, 0..) |*slot, i| {
         if (slot.kind != .free) continue;

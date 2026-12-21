@@ -5,6 +5,37 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 192 (core: what revision 191 left: every number of a descriptor counted, and the regressions lock given up by one waiter)
+
+Revision 191 listed what it did not do. Two of those are done here.
+
+- **Every number counts** (`sysemu.hasNumber`, `extraNumbersOn` in `sysemu.zig`, `sysnet.zig` and `sysfd.zig`). In system-call mode a descriptor's second number is one more against `ResourceLimits.open_files`, as Linux counts every number: `dup` and `fcntl`'s `F_DUPFD` and `F_DUPFD_CLOEXEC` fail with `EMFILE` at the limit, after `EBADF` for a source that is not open; a descriptor received in a message at the limit is closed and `MSG_CTRUNC` set, as Linux's `scm_detach_fds`; `dup2` and `dup3` over an open number are never refused, and to a free number at the limit answer `EBADF`, as Linux's past `RLIMIT_NOFILE`. A file, a socket or a pipe end whose own number was closed is counted once for each duplicate that keeps it. A descriptor on its way in a message has no number and is not counted while its sender keeps one.
+- **A dead lock is given up by one waiter** (`Regressions.breakLock`). A waiter that finds the lock's number unchanged for five seconds first makes `<file>.lock.break` (an exclusive create), reads the number again twice 50 ms apart, and removes the lock and makes its own before it lets the break go. Two waiters that give the same dead holder up at once no longer both go on. A break with the same number at the next attempt, five seconds on, was left by a killed check: it is removed and the lock given up at once. A wait that sees the lock change hands starts its count of attempts again.
+
+**Changed behaviour.** A check in system-call mode that sets `open_files` and duplicates or passes descriptors has more counted, and `EMFILE` at `dup` and `F_DUPFD`, `EBADF` at `dup2` to a free number, and descriptors closed at `recvmsg`, where it had none. A check that sets no limit runs as before.
+
+**Not done.**
+- A descriptor in flight whose sender has closed its own number is still counted once, where Linux counts nothing; a `recvmsg` of it at the limit is refused.
+- `F_DUPFD` with a minimum past the limit answers `EMFILE` (or succeeds), where Linux answers `EINVAL`: the simulator's numbers are not bounded by the limit.
+- `open_files` is still the node's, over all its tasks and programs.
+- No rate for a delete out of space; no rate for `ELOOP`.
+- A regression token is still run as written, not shrunk again; `Options.regressions` has no environment variable.
+- Two waiters that remove the same dead `.break` at once can still both go on (two killed checks); a waiter that deletes a dead `.break` by name can remove one made in the microseconds since it read it.
+
+**Review** (a fresh reviewer, on the diff). Fixed:
+- a dead `.break` was removed at the second attempt and the wait ended at the third, so the lock was never taken through it: the lock is given up at once after the removal;
+- the count scanned every process table's 1,024 entries for each pipe, pair or event descriptor on the node: only descriptions with a second descriptor are scanned, and only up to the highest number given;
+- `dup2` to a free number at the limit made one more than the limit;
+- the count of attempts was never started again when the lock changed hands.
+
+Left as they are, and said above: a descriptor in flight after its sender's close; `F_DUPFD`'s minimum.
+
+**Tests.**
+- `src/tests/sysmode_test.zig`: `dup`, `F_DUPFD` and `F_DUPFD_CLOEXEC` of a file, a socket and a pair at the limit; `dup2` and `dup3` over an open number and to a free one; duplicates that keep a closed number's file, one each; a descriptor in flight not counted, refused at `recvmsg` at the limit and counted once received; a pipe's ends with a duplicate and a `dup2`.
+- `src/root.zig`: two waiters that give the same dead lock up at once, twenty times, one taking it; a lock that changed hands left alone; a dead `.break` removed and the lock taken.
+
+**Verified** on the final sources. Windows: `zig build test` and `zig build test -Dsec` pass. Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries of `test`, `test-sec`, `test-cpp` and `test-edges`, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: 779 passed and 4 skipped plain, 764 passed and 19 skipped with `-Dsec`, none failed. `zig fmt --check` is clean. Not run: release builds, and the SQLite, CPython and Rust steps.
+
 ## Revision 191 (core: what revision 190 left: system-call mode's descriptors counted where Linux counts them, a device's own number of files, the rate at renames)
 
 Revision 190 listed what it did not do. Three of those are done here.

@@ -178,3 +178,6 @@ Free to change in any release, and marked "Experimental
 - what revision 191 added: a mounted device's own number of files
   (`DeviceOptions.files`), and system-call mode's descriptors counted
   among `ResourceLimits.open_files` from the call that makes them.
+- what revision 192 added: every number of a descriptor in system-call
+  mode counted among `ResourceLimits.open_files` (`dup`, `F_DUPFD`,
+  `dup2`, a descriptor received in a message).

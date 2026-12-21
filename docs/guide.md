@@ -581,8 +581,11 @@ In system-call mode the program sees `ENOSPC`, `EMFILE` and `ELOOP`,
 and every descriptor counts from the call that makes it: `socket`,
 `accept`, `pipe`, `socketpair`, `eventfd`, `timerfd_create` and
 `epoll_create` fail with `EMFILE` at the limit, and `bind`, `listen` and
-`connect` never do. A duplicate is not one more (Linux counts every
-number).
+`connect` never do. Every number is one, as Linux counts them: `dup`
+and `fcntl`'s `F_DUPFD` fail with `EMFILE` at the limit, a descriptor
+received in a message is closed (`MSG_CTRUNC`), and `dup2` and `dup3`
+over an open number are never refused. A descriptor on its way in a
+message has no number and is not counted while its sender keeps one.
 
 ## 5. Crashes and durability
 
@@ -981,7 +984,8 @@ With `keep_going`, every failure the campaign logged is added. Test
 programs that fail at the same time and name the same file add their
 lines one after the other, under a lock file beside it
 (`<file>.lock`, there for the time of one write; do not commit it, and
-one left by a check that was killed is removed after five seconds).
+one left by a check that was killed is given up after five seconds, by
+one waiter, under `<file>.lock.break`).
 
 The path is from the working directory, the project's root under
 `zig build test`. A token pins a run by its seed and the decisions

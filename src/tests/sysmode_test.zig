@@ -7794,12 +7794,11 @@ fn descriptorCalls(env: *Env) !void {
     try testing.expectEqual(errOf(.MFILE), sys(.epoll_create1, 0, 0, 0, 0));
     try testing.expectEqual(errOf(.MFILE), openAt(cwd, "f", o_creat | o_rdwr));
     // A socket that has its descriptor is not one more when it is bound,
-    // listens or connects; nor is a duplicate.
+    // listens or connects. A duplicate is (revision 192).
     const at = sockaddr(.{ 127, 0, 0, 1 }, 7100);
     _ = try ok(sys(.bind, listener, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
     _ = try ok(sys(.listen, listener, 8, 0, 0));
-    const copy = try ok(sys(.dup, client, 0, 0, 0));
-    close(copy);
+    try testing.expectEqual(errOf(.MFILE), sys(.dup, client, 0, 0, 0));
     _ = try ok(sys(.connect, client, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
     try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
     // The connection waits, nobody's: an `accept` at the limit leaves it
@@ -7823,17 +7822,27 @@ fn descriptorCalls(env: *Env) !void {
     try testing.expectEqual(errOf(.MFILE), sys(.timerfd_create, 1, 0, 0, 0));
     close(event);
     close(client);
-    // Two free: a pipe's two ends, each one until its last number closes.
-    _ = try ok(sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
-    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
-    const again = try ok(sys(.dup, @intCast(fds[0]), 0, 0, 0));
-    close(@intCast(fds[0]));
-    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
-    close(again);
-    const timer = try ok(sys(.timerfd_create, 1, 0, 0, 0));
-    close(timer);
-    close(@intCast(fds[1]));
     close(listener);
+    // A pipe's two ends and a duplicate: three numbers.
+    _ = try ok(sys(.pipe2, @intFromPtr(&fds), 0, 0, 0));
+    const again = try ok(sys(.dup, @intCast(fds[0]), 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.fcntl, @intCast(fds[1]), 0, 0, 0));
+    // `dup2` over an open number is never refused for the limit.
+    try testing.expectEqual(@as(isize, @intCast(again)), sys(.dup2, @intCast(fds[1]), again, 0, 0));
+    // The read end's last number closes: one is free.
+    close(@intCast(fds[0]));
+    const timer = try ok(sys(.timerfd_create, 1, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    close(timer);
+    // The write end is one until its last number closes.
+    close(@intCast(fds[1]));
+    const one = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    const two = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    close(one);
+    close(two);
+    close(again);
     // All closed: three may be made again.
     env.setResourceLimits(.{ .open_files = 3 });
     const a = try ok(sys(.epoll_create1, 0, 0, 0, 0));
@@ -7848,6 +7857,63 @@ fn descriptorCalls(env: *Env) !void {
 test "system-call mode: sockets, pipes, event, timer and epoll descriptors count against open_files from the call that makes them" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, descriptorCalls, .{ .iterations = 10, .mode = .syscalls, .faults = .{ .io_error_ppm = 0 } });
+}
+
+// Revision 192: every number is one more, as Linux counts them.
+fn duplicateCalls(env: *Env) !void {
+    const file = try ok(openAt(cwd, "f", o_creat | o_rdwr));
+    const sock = try ok(sys(.socket, 2, 1, 0, 0));
+    const pair = try socketPair(0);
+    env.setResourceLimits(.{ .open_files = 6 });
+    const f2 = try ok(sys(.dup, file, 0, 0, 0));
+    const s2 = try ok(sys(.fcntl, sock, 1030, 0, 0)); // F_DUPFD_CLOEXEC
+    // Six numbers: a duplicate of any kind is refused.
+    try testing.expectEqual(errOf(.MFILE), sys(.dup, file, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.fcntl, file, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.dup, sock, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.dup, pair[0], 0, 0, 0));
+    // `dup2` over an open number is not: `s2` names the file now. To a
+    // free one it is `EBADF`, as Linux's past its limit.
+    try testing.expectEqual(@as(isize, @intCast(s2)), sys(.dup2, file, s2, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.dup2, file, 500, 0, 0));
+    try testing.expectEqual(errOf(.BADF), sys(.dup3, file, 500, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    // The file's own number closes: its duplicates keep it, one each.
+    close(file);
+    const e = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    close(e);
+    close(f2);
+    close(s2);
+    // Three open. A descriptor on its way in a message has no number and
+    // is not counted; received, it is one more.
+    env.setResourceLimits(.{ .open_files = 4 });
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "x", &.{@intCast(sock)}));
+    const held = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    // At the limit the received descriptor is closed, `MSG_CTRUNC`.
+    var r = recvFds(pair[1], 24);
+    try testing.expectEqual(@as(isize, 1), r.n);
+    try testing.expect(r.flags & 8 != 0);
+    try testing.expectEqual(@as(usize, 0), r.controllen);
+    close(held);
+    try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "y", &.{@intCast(sock)}));
+    r = recvFds(pair[1], 24);
+    try testing.expectEqual(@as(isize, 1), r.n);
+    try testing.expect(r.flags & 8 == 0);
+    const got: usize = @intCast(r.control.fds[0]);
+    try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+    close(got);
+    const last = try ok(sys(.eventfd2, 0, 0, 0, 0));
+    close(last);
+    close(sock);
+    close(pair[0]);
+    close(pair[1]);
+    env.setResourceLimits(.{});
+}
+
+test "system-call mode: every number of a descriptor counts against open_files, as Linux's" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, duplicateCalls, .{ .iterations = 10, .mode = .syscalls, .faults = .{ .io_error_ppm = 0 } });
 }
 
 // A connect that waits while another task opens the last descriptor still

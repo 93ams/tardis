@@ -502,11 +502,56 @@ pub fn passDescriptor(s: *Sim, n: i32) Passed {
     return .{ .fd = @bitCast(@as(u32, @truncate(rc))) };
 }
 
-/// ... given a number when it is received (null: none free, `EMFILE`),
+/// ... given a number when it is received (null: none free, `EMFILE`,
+/// or the test's limit of open files reached),
 pub fn receiveDescriptor(s: *Sim, internal: i32) ?u32 {
+    s.vfs.openFilesFree(1) catch return null;
     const n = freeNumber(s, 0) orelse return null;
     setNumber(s, n, .{ .internal = internal });
     return @intCast(n);
+}
+
+/// Whether a number of one of `node`'s processes names `internal`: a
+/// descriptor the program holds, and not one on its way in a message,
+/// which has no number.
+pub fn hasNumber(node: u16, internal: i32) bool {
+    const base = @as(usize, node) * Sim.procs_per_node;
+    for (tables[base..][0..Sim.procs_per_node]) |slot| {
+        const t = slot orelse continue;
+        // None open past `high` (`newRun`, `crashed` lower it).
+        for (t.entries[0 .. @as(usize, t.high) + 1]) |*e| {
+            if (e.gen == t.gen and !e.closed and e.internal == internal) return true;
+        }
+    }
+    return false;
+}
+
+/// The numbers past the first that name one of `node`'s files, for the
+/// test's limit of open files (`ResourceLimits.open_files`): the file
+/// system counts the file once, and Linux counts every number (`dup`,
+/// `F_DUPFD`, `dup2`, one received in a message). One on its way in a
+/// message has no number and is not one more while its sender keeps
+/// one; once the sender has closed its own, it is still counted once,
+/// where Linux counts nothing (and a `recvmsg` at the limit is refused
+/// it).
+pub fn extraNumbersOn(s: *Sim, node: u16) u32 {
+    var n: u32 = 0;
+    for (&dups, 0..) |*d, i| {
+        if (!d.used or d.node != node or !d.live(s)) continue;
+        // The handle's first live duplicate counts its numbers.
+        const first = for (dups[0..i]) |*o| {
+            if (o.used and o.node == node and o.value == d.value and o.live(s)) break false;
+        } else true;
+        if (!first) continue;
+        // Its own number; an orphan's is closed (`orphans`).
+        var numbers: u32 = @intFromBool(hasNumber(node, @bitCast(d.value | fd_bit)));
+        for (dups[i..], i..) |*o, j| {
+            if (!o.used or o.node != node or o.value != d.value or !o.live(s)) continue;
+            numbers += @intFromBool(hasNumber(node, dup_base + @as(i32, @intCast(j))));
+        }
+        n += @max(numbers, 1) - 1;
+    }
+    return n;
 }
 
 /// ... and closed if it never is.
@@ -644,6 +689,11 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         if (!room) {
             return fail(.MFILE);
         }
+        // A duplicate is one more open file (`extraNumbersOn`); every
+        // other call that makes one asks the limit itself. (`dup2` and
+        // `dup3` do not: Linux's refuse a number past the limit, `EBADF`,
+        // never `EMFILE`.)
+        if (number == 32 or number == 72) s.vfs.openFilesFree(1) catch return fail(.MFILE);
     }
     const rc = inner(s, number, &b) orelse {
         // On a standard descriptor the program put another in place of:
@@ -718,6 +768,9 @@ fn dup2(s: *Sim, old_arg: u64, new_arg: u64, flags: u32, three: bool) ?u64 {
     }
     if (new >= numbers_max) return fail(.BADF);
     if (new == stderr_number) return null;
+    // A free number at the test's limit of open files: Linux's is past
+    // `RLIMIT_NOFILE` then, every one below it taken, and `EBADF`.
+    if (lookup(s, @intCast(new)) != .internal) s.vfs.openFilesFree(1) catch return fail(.BADF);
     const internal = switch (look) {
         .internal => |x| x,
         .closed => return fail(.BADF),
