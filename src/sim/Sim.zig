@@ -2428,6 +2428,11 @@ fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void
     sysnet.dropNode(node);
     sysfd.dropNode(node);
     systhread.dropNode(node);
+    // A task spared in the middle of a `connect`: the socket it made is
+    // gone, and there is nothing to count once for it.
+    for (s.tasks) |*t| if (t.node == node) {
+        t.fd_made = false;
+    };
     s.nodes[node].heap.checkQuarantine();
     // The body lives on through a crash of its own node (`crashAt`, or
     // `crashNode` of it): its blocks share the heap with the dropped
@@ -3175,7 +3180,7 @@ fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.Resour
 /// What a node has open besides files and directories: its sockets (one
 /// not yet accepted is nobody's descriptor) and its ends of pipes. They
 /// count against `ResourceLimits.open_files` (revision 190).
-fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) u32 {
+fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) i64 {
     const s: *Sim = @ptrCast(@alignCast(ctx));
     const node: NodeId = for (s.nodes, 0..) |*n, i| {
         if (&n.vfs == v) break @intCast(i);
@@ -3185,13 +3190,14 @@ fn vfsOthersThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs) u32 {
     // descriptor, a Unix-domain socket, a `/proc` file.
     // (Its tables are the thread's, and keep what an earlier run in that
     // mode left: asked only in a run of the mode.)
-    var n = s.net.openCountOn(node) + s.pipes.openEndsOn(node);
-    // A duplicate's number is one more, as Linux counts every number.
+    var n: i64 = s.net.openCountOn(node) + s.pipes.openEndsOn(node);
+    // A duplicate's number is one more, as Linux counts every number, and
+    // what is only in a message on its way is one less.
     if (s.config.emulate_syscalls) n += sysnet.freshOn(node) + sysfd.openOn(node) +
         sysemu.extraNumbersOn(s, node) + sysnet.extraNumbersOn(node) + sysfd.extraNumbersOn(node);
     for (s.tasks) |*t| {
         if (t.state != .runnable and t.state != .blocked) continue;
-        if (t.node == node and t.fd_made) n -|= 1;
+        if (t.node == node and t.fd_made) n -= 1;
     }
     return n;
 }

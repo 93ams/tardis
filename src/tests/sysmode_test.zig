@@ -7906,6 +7906,43 @@ fn duplicateCalls(env: *Env) !void {
     const last = try ok(sys(.eventfd2, 0, 0, 0, 0));
     close(last);
     close(sock);
+    // Revision 195: a message on its way is all that keeps a file, a
+    // socket and a pipe end: none is anyone's open file, and three may be
+    // opened in their place. The pair is two.
+    env.setResourceLimits(.{ .open_files = 5 });
+    var ends: [2]i32 = undefined;
+    for (0..2) |round| {
+        const f = try ok(openAt(cwd, "f", o_rdwr));
+        const u = try ok(sys(.socket, 2, 2, 0, 0));
+        const e3 = try ok(sys(.eventfd2, 7, 0, 0, 0));
+        try testing.expectEqual(@as(isize, 1), sendFds(pair[0], "z", &.{ @intCast(f), @intCast(u), @intCast(e3) }));
+        try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+        close(f);
+        close(u);
+        close(e3);
+        _ = try ok(sys(.pipe2, @intFromPtr(&ends), 0, 0, 0));
+        const more = try ok(sys(.eventfd2, 0, 0, 0, 0));
+        try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+        close(more);
+        if (round == 0) {
+            // Room for one of the three: the others are closed.
+            r = recvFds(pair[1], 32);
+            try testing.expect(r.flags & 8 != 0);
+            try testing.expectEqual(@as(usize, 20), r.control.len);
+            close(@intCast(r.control.fds[0]));
+            close(@intCast(ends[0]));
+            close(@intCast(ends[1]));
+        } else {
+            // Room for all three, received at the limit exactly.
+            close(@intCast(ends[0]));
+            close(@intCast(ends[1]));
+            r = recvFds(pair[1], 32);
+            try testing.expect(r.flags & 8 == 0);
+            try testing.expectEqual(@as(usize, 28), r.control.len);
+            try testing.expectEqual(errOf(.MFILE), sys(.eventfd2, 0, 0, 0, 0));
+            for (r.control.fds[0..3]) |fd| close(@intCast(fd));
+        }
+    }
     close(pair[0]);
     close(pair[1]);
     env.setResourceLimits(.{});

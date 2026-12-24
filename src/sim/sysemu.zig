@@ -526,16 +526,24 @@ pub fn hasNumber(node: u16, internal: i32) bool {
     return false;
 }
 
+/// What an open file, a socket or a pipe end that is counted once adds to
+/// that, with `numbers` numbers: the numbers past the first. One with
+/// none is the test's own, or a call's that has not given it one yet, and
+/// stays counted, unless a message on its way (`in_flight`) is all that
+/// keeps it: then it is not the node's open file at all.
+pub fn extraOf(numbers: u32, in_flight: bool) i64 {
+    if (numbers == 0 and !in_flight) return 0;
+    return @as(i64, numbers) - 1;
+}
+
 /// The numbers past the first that name one of `node`'s files, for the
 /// test's limit of open files (`ResourceLimits.open_files`): the file
 /// system counts the file once, and Linux counts every number (`dup`,
 /// `F_DUPFD`, `dup2`, one received in a message). One on its way in a
-/// message has no number and is not one more while its sender keeps
-/// one; once the sender has closed its own, it is still counted once,
-/// where Linux counts nothing (and a `recvmsg` at the limit is refused
-/// it).
-pub fn extraNumbersOn(s: *Sim, node: u16) u32 {
-    var n: u32 = 0;
+/// message has no number and is not counted; when it is all that is
+/// left of the file, the file is not either (one less: `extraOf`).
+pub fn extraNumbersOn(s: *Sim, node: u16) i64 {
+    var n: i64 = 0;
     for (&dups, 0..) |*d, i| {
         if (!d.used or d.node != node or !d.live(s)) continue;
         // The handle's first live duplicate counts its numbers.
@@ -545,11 +553,14 @@ pub fn extraNumbersOn(s: *Sim, node: u16) u32 {
         if (!first) continue;
         // Its own number; an orphan's is closed (`orphans`).
         var numbers: u32 = @intFromBool(hasNumber(node, @bitCast(d.value | fd_bit)));
+        var in_flight = false;
         for (dups[i..], i..) |*o, j| {
             if (!o.used or o.node != node or o.value != d.value or !o.live(s)) continue;
-            numbers += @intFromBool(hasNumber(node, dup_base + @as(i32, @intCast(j))));
+            const fd = dup_base + @as(i32, @intCast(j));
+            numbers += @intFromBool(hasNumber(node, fd));
+            in_flight = in_flight or sysfd.inFlight(fd);
         }
-        n += @max(numbers, 1) - 1;
+        n += extraOf(numbers, in_flight);
     }
     return n;
 }

@@ -261,6 +261,8 @@ const Rights = struct {
     /// read can reach it, whoever else writes meanwhile.
     attached: bool = false,
     fds: [rights_fds_max]i32 = undefined,
+    /// The one `dropRights` is closing, taken out of `fds`.
+    closing: ?i32 = null,
 
     fn live(r: *const Rights) bool {
         return r.used and pipes[r.pipe].used and pipes[r.pipe].serial == r.serial;
@@ -287,13 +289,21 @@ fn rightsIn(index: usize, from: u64, to: u64) ?*Rights {
 
 /// Closes a message's descriptors, never received.
 fn dropRights(s: *Sim, r: *Rights) void {
-    const n = r.count;
-    var fds: [rights_fds_max]i32 = undefined;
-    @memcpy(fds[0..n], r.fds[0..n]);
-    // Free first: a descriptor closed here may be a pair end whose own
-    // messages are dropped in turn.
-    r.* = .{};
-    for (fds[0..n]) |fd| sysemu.dropDescriptor(s, fd);
+    const id = r.id;
+    // No read reaches it from here.
+    r.attached = false;
+    // Each is taken out before it is closed: a close may let another task
+    // run, and may be a pair end's, whose own messages are dropped in
+    // turn, this one among them. Those not yet closed stay in flight, so
+    // they are nobody's open files meanwhile (`sysemu.extraOf`).
+    while (r.used and r.id == id and r.count > 0) {
+        const fd = r.fds[0];
+        r.count -= 1;
+        std.mem.copyForwards(i32, r.fds[0..r.count], r.fds[1 .. r.count + 1]);
+        r.closing = fd;
+        sysemu.dropDescriptor(s, fd);
+    }
+    if (r.used and r.id == id) r.* = .{};
 }
 
 /// A pipe no one reads any more (its reading end closed, as Linux purges
@@ -327,9 +337,11 @@ fn unreachable_(index: usize) bool {
     return any;
 }
 
-fn inFlight(fd: i32) bool {
+/// Whether a message on its way holds `fd`.
+pub fn inFlight(fd: i32) bool {
     for (&rights) |*r| {
         if (!r.used) continue;
+        if (r.closing) |x| if (x == fd) return true;
         for (r.fds[0..r.count]) |x| if (x == fd) return true;
     }
     return false;
@@ -571,8 +583,8 @@ pub fn openOn(node: u16) u32 {
 /// The numbers past the first that name one of `node`'s open file
 /// descriptions here (`sysemu.extraNumbersOn`): `dup`, and one received
 /// in a message. One on its way has no number.
-pub fn extraNumbersOn(node: u16) u32 {
-    var n: u32 = 0;
+pub fn extraNumbersOn(node: u16) i64 {
+    var n: i64 = 0;
     for (&slots, 0..) |*slot, i| {
         if (slot.kind == .free or slot.node != node) continue;
         const first = for (slots[0..i]) |*other| {
@@ -582,13 +594,16 @@ pub fn extraNumbersOn(node: u16) u32 {
         const shared = for (slots[i + 1 ..]) |*o| {
             if (o.kind != .free and o.node == node and o.description == slot.description) break true;
         } else false;
-        if (!shared) continue;
+        // One descriptor is one number, unless it is in a message.
+        if (!shared and !inFlight(fdOf(i))) continue;
         var numbers: u32 = 0;
+        var in_flight = false;
         for (slots[i..], i..) |*o, j| {
             if (o.kind == .free or o.node != node or o.description != slot.description) continue;
             numbers += @intFromBool(sysemu.hasNumber(node, fdOf(j)));
+            in_flight = in_flight or inFlight(fdOf(j));
         }
-        n += @max(numbers, 1) - 1;
+        n += sysemu.extraOf(numbers, in_flight);
     }
     return n;
 }
@@ -1228,16 +1243,19 @@ fn writeAttached(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool,
 /// `MSG_CTRUNC` set; with no number free, those not yet given are closed
 /// and `MSG_CTRUNC` set too.
 fn giveRights(s: *Sim, r: *Rights, msg: *align(1) sysnet.Msghdr) void {
-    var held = r.*;
-    r.* = .{};
     const room: u64 = if (msg.control == 0 or msg.controllen < cmsghdr_bytes) 0 else (msg.controllen - cmsghdr_bytes) / 4;
     var given: u16 = 0;
-    while (given < held.count and given < room) : (given += 1) {
-        const n = sysemu.receiveDescriptor(s, held.fds[given]) orelse break;
+    // The message keeps them until each has its number: what is still in
+    // it does not count against the limit asked for the next.
+    while (given < r.count and given < room) : (given += 1) {
+        const n = sysemu.receiveDescriptor(s, r.fds[given]) orelse break;
         @as(*align(1) i32, @ptrFromInt(msg.control + cmsghdr_bytes + 4 * @as(u64, given))).* = @intCast(n);
     }
-    for (held.fds[given..held.count]) |fd| sysemu.dropDescriptor(s, fd);
-    if (given < held.count) msg.flags |= msg_ctrunc;
+    const left = r.count - given;
+    std.mem.copyForwards(i32, r.fds[0..left], r.fds[given..r.count]);
+    r.count = left;
+    dropRights(s, r);
+    if (left > 0) msg.flags |= msg_ctrunc;
     if (given == 0) {
         msg.controllen = 0;
         return;
@@ -1247,7 +1265,6 @@ fn giveRights(s: *Sim, r: *Rights, msg: *align(1) sysnet.Msghdr) void {
     @as(*align(1) i32, @ptrFromInt(msg.control + 8)).* = sol_socket;
     @as(*align(1) i32, @ptrFromInt(msg.control + 12)).* = scm_rights;
     msg.controllen = @min(cmsgAlign(cmsg_len), msg.controllen);
-    held.count = 0;
 }
 
 /// A pair's `recvmsg` without `MSG_WAITALL`: `readv`'s rule (no wait

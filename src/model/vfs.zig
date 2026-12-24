@@ -196,7 +196,9 @@ pub const ResourceHook = struct {
     f: *const fn (ctx: *anyopaque, v: *const Vfs, kind: ResourceKind, max: u64, device: u8) void,
     /// What the node has open that is not a file or a directory, counted
     /// with them against `ResourceLimits.open_files`.
-    others: ?*const fn (ctx: *anyopaque, v: *const Vfs) u32 = null,
+    /// Below zero when handles of this filesystem are nobody's open
+    /// file (one that is only in a message on its way).
+    others: ?*const fn (ctx: *anyopaque, v: *const Vfs) i64 = null,
 };
 
 pub const Error = error{
@@ -1996,7 +1998,7 @@ pub const Vfs = struct {
     /// `handlesFree`, and by whoever makes a socket or a pipe.
     pub fn openFilesFree(v: *const Vfs, count: u32) Error!void {
         const max = v.resources.open_files orelse return;
-        var open: u64 = 0;
+        var open: i64 = 0;
         for (v.handles) |*h| open += @intFromBool(h.used);
         if (v.resource_hook) |h| if (h.others) |f| {
             open += f(h.ctx, v);

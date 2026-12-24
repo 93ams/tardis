@@ -585,7 +585,8 @@ and every descriptor counts from the call that makes it: `socket`,
 and `fcntl`'s `F_DUPFD` fail with `EMFILE` at the limit, a descriptor
 received in a message is closed (`MSG_CTRUNC`), and `dup2` and `dup3`
 over an open number are never refused. A descriptor on its way in a
-message has no number and is not counted while its sender keeps one.
+message has no number and is not counted, whether or not its sender
+keeps one.
 
 ## 5. Crashes and durability
 

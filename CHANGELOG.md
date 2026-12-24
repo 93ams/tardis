@@ -5,6 +5,27 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 195 (core: descriptors in flight counted as Linux counts them)
+
+Revision 192 left a descriptor in a message counted once after its sender closed its own number.
+
+- **What only a message keeps open is nobody's open file** (`sysemu.extraOf`, `extraNumbersOn`, `ResourceHook.others`, now signed). In system-call mode a file, a socket, a pipe end or any other descriptor sent with `SCM_RIGHTS` and closed by its sender does not count against `ResourceLimits.open_files` until it is received.
+- **A message's descriptors are received one by one at the limit** (`sysfd.giveRights`): those there is room for are given, the rest closed and `MSG_CTRUNC` set. A message dropped unread counts nothing while its descriptors are closed (`dropRights`).
+- **A crash in the middle of a `connect`** no longer leaves its node counted one short until the call returns (revision 191 left it).
+
+**Changed behaviour.** Only a check in system-call mode that sets `open_files` and passes descriptors, or crashes a node that is connecting: it has fewer refused in the first case, and one more in the second.
+
+**Not done.**
+- While a `sendmsg` with several descriptors is still copying them, one whose number another task closes in that moment counts once until the message is sent.
+- `F_DUPFD` with a minimum past the limit does not answer `EINVAL`; `open_files` is the node's, over all its programs.
+- No rate for a delete out of space or for `ELOOP`: Linux's filesystems do not fail so at random.
+
+**Review** (a fresh reviewer, on the diff). Fixed: a dropped message's descriptors counted again while they were closed one after another; the count could fall below zero after a crash in a `connect`; a comment in `root.zig` still said a duplicate is not counted. The first two have no test of their own.
+
+**Tests.** `src/tests/sysmode_test.zig`: a file, a socket and an event descriptor that only a message keeps, three others opened in their place at the limit; the message received with room for one of the three, and with room for all.
+
+**Verified** on the final sources. Windows: `zig build test` and `zig build test -Dsec` pass (the second on its second run: in the first the compiler could not read a file of its own standard library). Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: 789 passed and 4 skipped plain, 774 passed and 19 skipped with `-Dsec`, none failed. `zig fmt --check` is clean. Not run: release builds, and the SQLite, CPython and Rust steps.
+
 ## Revision 193 (core: crash refinement in the linearizability checker; plan4.md M1)
 
 A history can now say where a node crashed, and the check asks whether what the store showed after the crash is a state the model allows a crash to leave.

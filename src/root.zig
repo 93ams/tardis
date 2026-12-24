@@ -1261,9 +1261,9 @@ pub const Env = struct {
     /// that makes it (revision 191): a socket from `socket` or `accept`
     /// (so `bind`, `listen` and `connect` are never refused for it), a
     /// pipe's two ends, a socket pair's, an event, a timer or an epoll
-    /// descriptor, a Unix-domain socket. A duplicate (`dup`, a
-    /// descriptor on its way in a message) is not one more, where
-    /// Linux counts every number.
+    /// descriptor, a Unix-domain socket. Every number is one, a
+    /// duplicate's too (`dup`, revision 192), and a descriptor on its
+    /// way in a message has none, as on Linux.
     ///
     /// ```zig
     /// env.setResourceLimits(.{ .disk_pages = 16, .open_files = 8 });
