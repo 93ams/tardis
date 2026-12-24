@@ -185,3 +185,7 @@ Free to change in any release, and marked "Experimental
   (`lin.History.crash`, `History.invokeOn`, `History.indefinite`,
   `Status.indefinite`, `History.Crash`, `Op.node`,
   `Violation.stuck_crash`, a model's `crash`) and the `lin.Log` model.
+- what revision 194 added: linearizability histories recorded through
+  the simulator (`Env.linRecorder`, `lin.History.initRecorded`,
+  `lin.Recorder`, `lin.Event`, `lin.Stamp`, `Op.call_ns`, `Op.ret_ns`,
+  a model's `hashInput` and `hashOutput`, `error.HistoryMisrecorded`).

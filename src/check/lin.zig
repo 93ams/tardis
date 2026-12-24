@@ -6,6 +6,21 @@
 //! respects real time (an operation that returned before another was
 //! invoked comes first) and is a legal sequential execution of a model.
 //!
+//! In a simulated test, record through the simulator
+//! (`History.initRecorded(gpa, env.linRecorder())`; revision 194): each
+//! event is then also an event of the run. `tardis.exhaustive`'s `reduce`
+//! never swaps two steps across one, and its `merge` tells two states apart
+//! by the histories recorded so far. A history in test memory alone is
+//! shared memory the simulator does not see: `reduce` can then run one
+//! order of two operations on different nodes and never the other, and
+//! `merge` compares states without it.
+//! `check` also refuses a recorded history whose events did not come from
+//! the run being checked, in the order the run made them: one kept from an
+//! earlier run or iteration, filled by two runs, or recorded once its
+//! simulator was gone. Whether the test recorded each call and return at
+//! the right moment (not early, not late) is still the test's to get
+//! right.
+//!
 //! The search is Wing & Gong's algorithm with Lowe's memoization: an
 //! iterative depth-first search over a doubly linked list of call/return
 //! entries, with an explicit stack and a cache of
@@ -43,6 +58,25 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const decide = @import("../sim/decide.zig");
 
+/// Which event of a history (`Recorder`). Revision 194. Experimental
+/// (docs/stability.md).
+pub const Event = enum(u8) { invoke, ok, failed, indefinite, crash, check };
+
+/// Where an event fell in the run that recorded it: the run (unique in the
+/// process), the event's place in the run's trace, the task and the
+/// virtual time. `run` 0: no run could record it (the simulator was
+/// gone, or it was another thread's). Revision 194. Experimental
+/// (docs/stability.md).
+pub const Stamp = struct { run: u64, seq: u64, task: u32, ns: u64 };
+
+/// Records a history's events as events of a simulated run
+/// (`Env.linRecorder`). `content` hashes what the event carries.
+/// Revision 194. Experimental (docs/stability.md).
+pub const Recorder = struct {
+    ctx: *anyopaque,
+    stamp: *const fn (ctx: *anyopaque, event: Event, id: u64, content: u64) Stamp,
+};
+
 /// Limits for `check`.
 pub const Options = struct {
     /// Search steps per partition before giving up with `.unknown`.
@@ -70,10 +104,14 @@ pub fn History(comptime M: type) type {
         /// `output` is null unless `status` is `.ok`, and `ret` is the maximum
         /// `u64` while `status` is `.pending` or `.failed`. `node` is the node the operation
         /// ran on (revision 193; 0 unless given to `invokeOn`): a crash of
-        /// that node cuts it off.
+        /// that node cuts it off. `call_ns` and `ret_ns` are the virtual
+        /// times of the call and of the return when the history is recorded
+        /// through the simulator, else 0 (revision 194).
         pub const Op = struct {
             client: u32,
             node: u32 = 0,
+            call_ns: u64 = 0,
+            ret_ns: u64 = 0,
             input: M.Input,
             output: ?M.Output,
             call: u64,
@@ -94,11 +132,62 @@ pub fn History(comptime M: type) type {
         ops: std.ArrayList(Op),
         crashes: std.ArrayList(Crash) = .empty,
         clock: u64,
+        recorder: ?Recorder = null,
+        /// Hashes of inputs and outputs, for the recorder; set by
+        /// `initRecorded`, so a model whose types `std.hash.autoHash`
+        /// cannot hash still compiles when nothing is recorded.
+        hash_input: ?*const fn (M.Input) u64 = null,
+        hash_output: ?*const fn (M.Output) u64 = null,
+        /// The run the first recorded event came from.
+        run: ?u64 = null,
+        last_seq: u64 = 0,
+        /// An event came from another run, or out of the run's order.
+        misrecorded: bool = false,
 
         /// An empty history. `gpa` is kept and used by `invoke` to grow the
         /// operation list; release it with `deinit`.
         pub fn init(gpa: Allocator) Self {
             return .{ .gpa = gpa, .ops = .empty, .crashes = .empty, .clock = 0 };
+        }
+
+        /// An empty history whose events are also recorded through the
+        /// simulator (`Env.linRecorder()`): see the file header. The
+        /// model's `Input` and `Output` are hashed by what they hold,
+        /// through every pointer (`std.hash.autoHashStrat(.DeepRecursive)`),
+        /// so they must hold no cycle, float or untagged union; a model
+        /// can give `fn hashInput(Input) u64` and `fn hashOutput(Output)
+        /// u64` instead. The hash must not depend on addresses, or runs
+        /// stop repeating. Revision 194. Experimental (docs/stability.md).
+        pub fn initRecorded(gpa: Allocator, recorder: Recorder) Self {
+            var h = init(gpa);
+            h.recorder = recorder;
+            h.hash_input = if (@hasDecl(M, "hashInput")) &M.hashInput else &hashOf(M.Input);
+            h.hash_output = if (@hasDecl(M, "hashOutput")) &M.hashOutput else &hashOf(M.Output);
+            return h;
+        }
+
+        fn hashOf(comptime T: type) fn (T) u64 {
+            return struct {
+                fn f(v: T) u64 {
+                    var w = std.hash.Wyhash.init(0x6c696e);
+                    std.hash.autoHashStrat(&w, v, .DeepRecursive);
+                    return w.final();
+                }
+            }.f;
+        }
+
+        /// Records `event` through the recorder, if any; returns the
+        /// virtual time, or 0.
+        fn stamp(h: *Self, event: Event, id: u64, content: u64) u64 {
+            const r = h.recorder orelse return 0;
+            const st = r.stamp(r.ctx, event, id, content);
+            if (st.run == 0) {
+                h.misrecorded = true;
+            } else if (h.run) |run| {
+                if (st.run != run or st.seq <= h.last_seq) h.misrecorded = true;
+            } else h.run = st.run;
+            h.last_seq = st.seq;
+            return st.ns;
         }
 
         /// Frees the operation list. The history must not be used afterwards.
@@ -118,9 +207,13 @@ pub fn History(comptime M: type) type {
         /// operation id. A `crash` of `node` while the operation is pending
         /// cuts it off. Revision 193. Experimental (docs/stability.md).
         pub fn invokeOn(h: *Self, node: u32, client: u32, input: M.Input) !usize {
+            try h.ops.ensureUnusedCapacity(h.gpa, 1);
             h.clock += 1;
-            try h.ops.append(h.gpa, .{ .client = client, .node = node, .input = input, .output = null, .call = h.clock, .ret = std.math.maxInt(u64), .status = .pending });
-            return h.ops.items.len - 1;
+            const id = h.ops.items.len;
+            const content = if (h.hash_input) |f| decide.mix(f(input), @as(u64, client) << 32 | node) else 0;
+            const ns = h.stamp(.invoke, id, content);
+            h.ops.appendAssumeCapacity(.{ .client = client, .node = node, .call_ns = ns, .input = input, .output = null, .call = h.clock, .ret = std.math.maxInt(u64), .status = .pending });
+            return id;
         }
 
         /// Records that operation `id` completed with `output`.
@@ -128,6 +221,7 @@ pub fn History(comptime M: type) type {
             const op = &h.ops.items[id];
             assert(op.status == .pending);
             h.clock += 1;
+            op.ret_ns = h.stamp(.ok, id, if (h.hash_output) |f| f(output) else 0);
             op.output = output;
             op.ret = h.clock;
             op.status = .ok;
@@ -142,6 +236,7 @@ pub fn History(comptime M: type) type {
         pub fn failed(h: *Self, id: usize) void {
             const op = &h.ops.items[id];
             assert(op.status == .pending);
+            op.ret_ns = h.stamp(.failed, id, 0);
             op.status = .failed;
         }
 
@@ -157,6 +252,7 @@ pub fn History(comptime M: type) type {
             const op = &h.ops.items[id];
             assert(op.status == .pending);
             h.clock += 1;
+            op.ret_ns = h.stamp(.indefinite, id, 0);
             op.ret = h.clock;
             op.status = .indefinite;
         }
@@ -172,9 +268,11 @@ pub fn History(comptime M: type) type {
             if (comptime !@hasDecl(M, "crash")) @compileError("lin: History.crash needs a model with fn crash(state: State, node: u32, i: u32) ?State");
             try h.crashes.ensureUnusedCapacity(h.gpa, 1);
             h.clock += 1;
+            const ns = h.stamp(.crash, h.crashes.items.len, node);
             for (h.ops.items) |*op| {
                 if (op.status != .pending or op.node != node) continue;
                 op.ret = h.clock;
+                op.ret_ns = ns;
                 op.status = .indefinite;
             }
             h.clock += 1;
@@ -252,8 +350,15 @@ const Item = struct {
     index: usize,
 };
 
-/// Checks `h`. Allocates scratch memory from `gpa` only.
+/// Checks `h`. Allocates scratch memory from `gpa` only. A history
+/// recorded through the simulator must come from the run that checks it,
+/// in the run's order: else `error.HistoryMisrecorded` (revision 194), as
+/// for one kept from an earlier run or iteration, or filled by two runs.
 pub fn check(gpa: Allocator, comptime M: type, h: *const History(M), options: Options) !Result {
+    if (h.recorder) |r| {
+        const st = r.stamp(r.ctx, .check, h.ops.items.len, h.crashes.items.len);
+        if (h.misrecorded or st.run == 0 or (h.run != null and st.run != h.run.?)) return error.HistoryMisrecorded;
+    }
     const ops = h.ops.items;
     const crashes = h.crashes.items;
     // `History.crash` does not compile for a partitioned model.

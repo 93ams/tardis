@@ -36,7 +36,7 @@ Two meanings: the user's model of their software (M1–M3), and the simulator's 
 
 ### M1. Crash refinement
 
-**Done** in revision 193, except the recorder from the simulator (the last bullet). `History.crash(node)` and the model's `fn crash(state, node, i) ?State` (an index in place of an iterator); `History.invokeOn` for the node; `History.indefinite` for an operation that returned without saying whether it took effect, which a failed `fsync` is not: that one stays pending, as the fourth bullet says. There is no `History.sync`: a sync is an operation of the model (`lin.Log`'s `sync`), which moves its durable frontier.
+**Done** in revisions 193 and 194. Revision 194 did the recorder from the simulator (the last bullet) as `History.initRecorded(gpa, env.linRecorder())`: each event is an event of the run, which `reduce` and `merge` see, and `check` refuses a history whose events did not come from the run that checks it, in its order. Whether each call and return was recorded at the right moment is not checked. `History.crash(node)` and the model's `fn crash(state, node, i) ?State` (an index in place of an iterator); `History.invokeOn` for the node; `History.indefinite` for an operation that returned without saying whether it took effect, which a failed `fsync` is not: that one stays pending, as the fourth bullet says. There is no `History.sync`: a sync is an operation of the model (`lin.Log`'s `sync`), which moves its durable frontier.
 
 After a crash, the recovered state must be one the model allows, given what was acknowledged. The first draft's "unknown outcome for operations in flight" is not enough (review):
 

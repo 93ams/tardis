@@ -366,6 +366,9 @@ const PendingStore = struct { addr: usize, bits: u64, size: u8 };
 
 threadlocal var tls_sim: ?*Sim = null;
 
+/// Runs begun in this process, by every simulator (`run_serial`).
+var runs_begun: std.atomic.Value(u64) = .init(0);
+
 /// `gpa_given`, its calls made untrapped (`syscalls.untrappedAllocator`,
 /// revision 169).
 gpa: Allocator,
@@ -555,6 +558,10 @@ control: TaskId,
 
 persona: Persona,
 seed: u64,
+/// Which run this is, unique in the process (`beginRun`): a
+/// linearizability history recorded through the simulator is stamped
+/// with it (`recordHistory`), so one kept from another run is told apart.
+run_serial: u64,
 /// The first runs of a `check` that root.zig's `reportFailure` reported
 /// (several with `keep_going`): what a campaign's corpus keeps
 /// (`Options.corpus_dir`).
@@ -749,6 +756,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.control = 0;
     s.persona = .linux_ext4;
     s.seed = 0;
+    s.run_serial = 0;
     s.boot_count = 0;
     s.crash_count = 0;
     return s;
@@ -805,6 +813,7 @@ fn fromUserdata(userdata: ?*anyopaque) *Sim {
 
 pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     tls_sim = s;
+    s.run_serial = runs_begun.fetchAdd(1, .monotonic) + 1;
     s.crash_at = null;
     s.limits_hit = 0;
     s.resources_noted = 0;
@@ -1622,6 +1631,19 @@ fn beginStep(s: *Sim, next: TaskId) void {
         .global = global,
     };
     l.len += 1;
+}
+
+/// Where an event of a linearizability history fell (`recordHistory`).
+pub const HistoryStamp = struct { run: u64, seq: u64, task: u32, ns: u64 };
+
+/// An event of a linearizability history (`lin.History` given
+/// `Env.linRecorder`; plan4.md M1, revision 194): a trace note that may
+/// matter to every node, so `ExhaustiveOptions.reduce` never moves a step
+/// across it and `merge` tells two states apart by the histories recorded.
+/// `kind` and `id` say which event, `content` hashes what it carries.
+pub fn recordHistory(s: *Sim, kind: u8, id: u64, content: u64) HistoryStamp {
+    s.record(.note, kind, id, content, "lin history");
+    return .{ .run = s.run_serial, .seq = s.trace.count, .task = s.current, .ns = s.now_ns };
 }
 
 fn record(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {

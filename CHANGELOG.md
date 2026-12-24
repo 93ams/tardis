@@ -26,6 +26,50 @@ Revision 192 left a descriptor in a message counted once after its sender closed
 
 **Verified** on the final sources. Windows: `zig build test` and `zig build test -Dsec` pass (the second on its second run: in the first the compiler could not read a file of its own standard library). Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: 789 passed and 4 skipped plain, 774 passed and 19 skipped with `-Dsec`, none failed. `zig fmt --check` is clean. Not run: release builds, and the SQLite, CPython and Rust steps.
 
+## Revision 194 (core: linearizability histories recorded through the simulator; the rest of plan4.md M1)
+
+Before this, a linearizability history lived in test memory only. Memory that tasks on different nodes share without the simulator seeing it breaks the assumption of `exhaustive`'s partial-order reduction and state merging. So with `reduce`, the search could run one order of two operations on different nodes and never the other. plan4.md M2 makes "proved" depend on this.
+
+- **`lin.History(M).initRecorded(gpa, env.linRecorder())`** records each event (invoke, ok, failed, indefinite, crash) as an event of the run as well. That is a trace note that may matter to every node (`Sim.recordHistory`).
+  - `reduce` never moves a step that records one across another step.
+  - `merge` compares states with the history recorded so far folded in.
+  - The trace, so the determinism check and replay, covers the history.
+  - The model's `Input` and `Output` are hashed by what they hold, through every pointer (`std.hash.autoHashStrat(.DeepRecursive)`), or by the model's own `hashInput` and `hashOutput`.
+  - `Op.call_ns` and `Op.ret_ns` carry the virtual times.
+- **`error.HistoryMisrecorded`** from `lin.check`, for a recorded history whose events did not all come from the run that checks it, in the run's order. That covers:
+  - one kept from an earlier run or iteration;
+  - one filled by two runs;
+  - one recorded or checked once its simulator was gone (each run has a serial unique in the process, `Sim.run_serial`).
+- **Not checked:** whether the test records each call and return at the right moment, not early and not late. plan4.md M1's last bullet asked for "a check that the recorded order agrees with the trace". What is checked is that the history's events are events of the run, in its order. Where they sit against the operation's own I/O is still the test's to get right.
+- **Docs:** `ExhaustiveOptions.reduce` and `merge` say which histories they see.
+
+Evidence (`src/tests/linrec_test.zig`):
+- Two clients on different nodes write their own keys three times each. Every way the six writes can interleave in real time was counted, across all the executions of a search:
+  - the full search: 8 orders, 16 executions;
+  - recorded, with `reduce`: 8 orders, 9 executions (3 pruned, from steps that record nothing);
+  - recorded, with `merge`: 8 orders, 9 executions;
+  - in test memory alone, with `reduce`: 4 orders, 5 executions.
+
+  Merging alone lost no order in test memory either, in that workload or with one or two writes each. So nothing shows `merge` missing one, and the docs claim only that it compares states without the in-memory history.
+- A history kept across iterations is refused with `error.HistoryMisrecorded`, and so is one checked after its simulator was destroyed.
+- An input holding slices of freshly allocated strings repeats under the determinism check; with the one-level `.Deep` hash the check fails (mutation checked).
+- Events carry their virtual times, and runs repeat under the determinism check.
+- The fresh review found no soundness defect. It confirmed these points by reading the code:
+  - every event a body can record falls inside an open step;
+  - merging tells differing recorded histories apart;
+  - `trace.count` is reset only at a run's start;
+  - `runs_begun` is distinct across workers;
+  - `hashOf` is compiled only for recorded histories.
+
+  Its findings, all fixed:
+  - inner pointers were hashed by address, so runs did not repeat;
+  - a history used after its simulator was destroyed wrote into freed memory;
+  - the first race test passed without the change, and was removed;
+  - the docs claimed more for `merge` than was shown;
+  - the docs said more than the order check checks;
+  - CHANGELOG, stability and plan entries were missing.
+- Checks: Windows `zig build test` 88/88 steps (646 tests passed, 140 skipped; the first run lost one example's compile to Zig's transient "Unexpected" file load, and the rerun passed); Linux (WSL2, static musl, Debug) 86/86 runs (43 test binaries, with and without the system-call trap); the same with `-Dsec`, 86/86; `zig fmt --check` clean. Not run: release builds, the Rust crate, SQLite, CPython.
+
 ## Revision 193 (core: crash refinement in the linearizability checker; plan4.md M1)
 
 A history can now say where a node crashed, and the check asks whether what the store showed after the crash is a state the model allows a crash to leave.

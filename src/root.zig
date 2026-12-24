@@ -1196,6 +1196,27 @@ pub const Env = struct {
         env.sim.crashAndReboot(mode);
     }
 
+    /// Records a linearizability history through the simulator:
+    /// `lin.History(M).initRecorded(gpa, env.linRecorder())`. Each of its
+    /// events is then an event of the run (a trace note that may matter
+    /// to every node), so `ExhaustiveOptions.reduce` and `merge` stay sound
+    /// for the history's real-time order, and `lin.check` refuses a history
+    /// that another run filled (plan4.md M1, revision 194). Give the
+    /// history an allocator that outlives the run's crashes, such as the
+    /// test's, not `env.allocator`. Experimental (docs/stability.md).
+    pub fn linRecorder(env: *Env) lin.Recorder {
+        return .{ .ctx = env.sim, .stamp = linStamp };
+    }
+
+    fn linStamp(ctx: *anyopaque, event: lin.Event, id: u64, content: u64) lin.Stamp {
+        // Not this thread's simulator (destroyed, or another thread's):
+        // nothing to record into, and the history is refused.
+        if (Sim.activeOrNull() != @as(*Sim, @ptrCast(@alignCast(ctx)))) return .{ .run = 0, .seq = 0, .task = 0, .ns = 0 };
+        const s: *Sim = @ptrCast(@alignCast(ctx));
+        const st = s.recordHistory(@backingInt(event), id, content);
+        return .{ .run = st.run, .seq = st.seq, .task = st.task, .ns = st.ns };
+    }
+
     /// Rules on the operations the code under test makes, in both modes
     /// (`sim/rules.zig`; plan4.md R1, revision 177). Experimental
     /// (docs/stability.md).
@@ -4708,8 +4729,11 @@ pub const ExhaustiveOptions = struct {
     /// else that reaches beyond its node (streams, spawns, crashes, links,
     /// futexes, clock steps count as reaching every node). This assumes
     /// that tasks on different nodes share no memory except through the
-    /// simulator. With a security layer attached no step commutes, so
-    /// nothing is pruned.
+    /// simulator. An oracle's history in test memory is such memory: one
+    /// recorded through the simulator (`Env.linRecorder`, revision 194)
+    /// makes every step that records an event dependent with every other.
+    /// With a security layer attached no step commutes, so nothing is
+    /// pruned.
     reduce: bool = false,
     /// State merging: an execution that reaches, before a scheduling
     /// choice, a state another execution reached with as many decisions
@@ -4718,7 +4742,9 @@ pub const ExhaustiveOptions = struct {
     /// by what each node and each datagram inbox has seen (`Sim.History`),
     /// so two executions merge when they did the same things in another
     /// order. Same assumption as `reduce`, which it goes beyond (not only
-    /// adjacent steps); with a security layer attached nothing merges. Experimental (docs/stability.md).
+    /// adjacent steps): a history recorded through `Env.linRecorder` is
+    /// part of the state compared, one in test memory is not. With a
+    /// security layer attached nothing merges. Experimental (docs/stability.md).
     merge: bool = false,
     persona: Persona = .linux_ext4,
     seed: u64 = 0,
@@ -5348,6 +5374,7 @@ test {
     _ = @import("tests/rules_test.zig");
     _ = @import("tests/seed_test.zig");
     _ = @import("tests/crashlin_test.zig");
+    _ = @import("tests/linrec_test.zig");
     _ = @import("tests/resource_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");

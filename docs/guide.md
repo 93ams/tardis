@@ -1074,6 +1074,25 @@ a log this way. A model with `crash` cannot have `partition`: the whole
 history is checked at once (revision 193; experimental,
 [stability.md](stability.md)).
 
+#### Recorded through the simulator
+
+Tasks on different nodes that share a history in test memory share memory
+the simulator does not see. With `tardis.exhaustive`'s `reduce`, two
+operations on different nodes may then be run in one order only. Record
+the history through the simulator instead:
+
+```zig
+var history = lin.History(lin.Kv).initRecorded(gpa, env.linRecorder());
+```
+
+Each event is then an event of the run: `reduce` never reorders steps
+across one, `merge` compares states with the history so far, and
+`lin.check` refuses (`error.HistoryMisrecorded`) a history kept from an
+earlier run or iteration, or used once its run is over. Inputs and
+outputs are hashed by what they hold, so they must hold no float, cycle
+or untagged union, unless the model gives `hashInput` and `hashOutput`
+(revision 194; experimental, [stability.md](stability.md)).
+
 ### Serializability: `tardis.elle`
 
 Each transaction records what it read and wrote, and the checker looks
