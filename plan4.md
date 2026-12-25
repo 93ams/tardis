@@ -81,6 +81,8 @@ A run's history exported through a user-written mapping (hidden variables includ
 
 ## P. Directed exploration
 
+**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Not done: edges (P0.1 and their attribution and frontier), pairs (P0.3), crash points (P0.4), P3, persistence and source lines (P5), and hashing attribution into the digest.
+
 Goal: drive runs toward targets not yet reached, and report each target as reached or open. "Unreachable within the bound" is claimed only by `exhaustive` (review: a window of one run is not a proof of anything; other prefixes, schedules and draws can still reach it).
 
 ### P0. Targets, each in an exact table

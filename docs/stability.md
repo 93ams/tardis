@@ -194,3 +194,6 @@ Free to change in any release, and marked "Experimental
   search (`ExhaustiveOptions.preemptions_max` and `faults_max`,
   `ExhaustiveResult.preemption_bounded`, `fault_bounded`, `truncated`
   and `unenumerated_classes`) and `Options.latency_classes`.
+- what revision 197 added: directed exploration (`Explore.directed`,
+  `Options.targets_report`, `TargetsReport`, `Target`, `TargetStatus`,
+  `TargetOutcome`) and a domain entry's `path`.

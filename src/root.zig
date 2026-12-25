@@ -37,6 +37,13 @@ pub const trace = @import("sim/trace.zig");
 pub const shrink = @import("search/shrink.zig");
 /// Guided exploration. Internal: not covered by docs/stability.md.
 pub const explore = @import("search/explore.zig");
+const directed = @import("search/directed.zig");
+/// What `Options.explore = .directed` reached (`Options.targets_report`).
+/// Experimental (docs/stability.md).
+pub const TargetsReport = directed.Report;
+pub const Target = directed.Listed;
+pub const TargetStatus = directed.Status;
+pub const TargetOutcome = directed.Outcome;
 const persist = @import("search/persist.zig");
 const crash = @import("sim/crash.zig");
 const alloc_mod = @import("sim/alloc.zig");
@@ -523,6 +530,9 @@ pub const Options = struct {
     /// Corpus entries kept by guided exploration.
     corpus_max: u32 = 256,
     explore_report: ?*ExploreReport = null,
+    /// Filled by a check with `explore = .directed`: the targets, reached
+    /// and open (revision 197). Experimental (docs/stability.md).
+    targets_report: ?*TargetsReport = null,
     /// A directory where a campaign keeps what it learned for the next
     /// one (`search/persist.zig`): the runs that failed, which the next
     /// campaign runs first and drops once they pass, and with
@@ -2149,7 +2159,7 @@ fn campaignFromEnv(gpa: Allocator, o: *Options) void {
         defer gpa.free(text);
         if (std.meta.stringToEnum(Explore, std.mem.trim(u8, text, " \t\r\n"))) |e| {
             o.explore = e;
-        } else std.debug.print("tardis: ignoring TARDIS_EXPLORE=\"{s}\" (random or guided)\n", .{text});
+        } else std.debug.print("tardis: ignoring TARDIS_EXPLORE=\"{s}\" (random, guided or directed)\n", .{text});
     } else |_| {}
 }
 
@@ -2256,7 +2266,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     const iteration = campaign_iteration orelse 0;
     if (s.config.prime) primeRun(s, body, persona);
     if (s.config.emulate_syscalls) startOneThread();
-    if (s.call_recorder) |rec| rec.live = !rec.stopped;
+    if (s.call_recorder) |rec| rec.live = !rec.stopped or rec.directed;
     s.beginRun(s.setup_seed orelse seed, persona);
     s.iteration = iteration;
     var env = Env.init(s, iteration);
@@ -2335,7 +2345,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
         // A run made again (to compare, or to warm up) is not counted
         // twice; a run that failed is not counted, and ends the recording.
         const passed = if (result) |_| true else |_| false;
-        rec.endRun(passed and !s.rerun);
+        rec.endRun(passed and !s.rerun and !rec.stopped);
         if (!passed and !s.rerun) rec.stopped = true;
         rec.live = false;
     };
@@ -3151,6 +3161,19 @@ pub const Explore = enum {
     /// Runs that reach new coverage join a corpus; half the iterations
     /// mutate a corpus entry instead of using a fresh seed (see explore.zig).
     guided,
+    /// Each operation's site (its kind, node, and path, or peer node or
+    /// port for a network operation) with each outcome is a target. A fault the simulator drew inside an operation
+    /// and did not take is an open target, and a later iteration replays
+    /// that run with the fault taken; the faults the code then meets while
+    /// it handles that one are targets too, a level deeper each time. An
+    /// iteration with no open target left starts from a fresh seed; a run
+    /// that failed offers no targets; a run forces at most 16 keys. One
+    /// worker, no fork, no warm start; a corpus is not kept. The targets
+    /// are printed at the end, and given in `Options.targets_report`
+    /// (revision 197). Only what the fault rates in `Options.faults` and
+    /// the test's own rules can draw is reached this way: a rate of 0
+    /// draws nothing. Experimental (docs/stability.md).
+    directed,
 };
 
 /// Filled by `check` when `explore == .guided` (for tests and tooling).
@@ -3163,6 +3186,42 @@ pub const ExploreReport = struct {
     tokens: u32 = 0,
     /// Iteration (0-based) at which the campaign failed, if it did.
     failed_at: ?u32 = null,
+};
+
+/// `Options.explore = .directed`: the targets, with the logs a run fills.
+const Targets = struct {
+    directed: directed.Directed,
+    draws: []decide.Domain,
+    ops: []directed.Op,
+
+    const draws_max = 1 << 16;
+    const ops_max = 1 << 14;
+
+    fn init(gpa: Allocator, options: Options) !Targets {
+        var d: directed.Directed = try .init(gpa, options.personas.len);
+        errdefer d.deinit();
+        const draws = try gpa.alloc(decide.Domain, draws_max);
+        errdefer gpa.free(draws);
+        return .{ .directed = d, .draws = draws, .ops = try gpa.alloc(directed.Op, ops_max) };
+    }
+
+    fn deinit(t: *Targets, gpa: Allocator) void {
+        gpa.free(t.ops);
+        gpa.free(t.draws);
+        t.directed.deinit();
+    }
+
+    fn report(t: *const Targets, s: *Sim, options: Options) void {
+        if (options.targets_report == null and !s.config.report) return;
+        var local: TargetsReport = undefined;
+        const r = options.targets_report orelse &local;
+        t.directed.fill(r, s.call_recorder.?);
+        if (!s.config.report) return;
+        var out: std.Io.Writer.Allocating = .init(s.gpa);
+        defer out.deinit();
+        r.write(&out.writer) catch return;
+        std.debug.print("{s}", .{out.written()});
+    }
 };
 
 const Guided = struct {
@@ -3226,10 +3285,11 @@ pub fn check(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Op
     }
     // Recorded on one simulator, every run from its start.
     const record_path = o.record_calls orelse recordCallsFromEnv();
-    const recorder: ?*rules.Recorder = if (record_path != null) try gpa.create(rules.Recorder) else null;
+    // Directed exploration's sites are the recorder's groups.
+    const recorder: ?*rules.Recorder = if (record_path != null or o.explore == .directed) try gpa.create(rules.Recorder) else null;
     defer if (recorder) |r| gpa.destroy(r);
     if (recorder) |r| {
-        r.* = .{};
+        r.* = .{ .directed = o.explore == .directed };
         o.workers = 1;
         o.fork = false;
         o.warm_restore = false;
@@ -3244,7 +3304,7 @@ pub fn check(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Op
     var shrunk: ShrinkReport = .{};
     if (o.shrink_report == null) o.shrink_report = &shrunk;
     const result = checkOn(gpa, s, body, o, caller);
-    if (recorder) |r| writeRecordedCalls(gpa, s, r, record_path.?);
+    if (record_path) |p| writeRecordedCalls(gpa, s, recorder.?, p);
     if (options.interleave_report) |r| r.* = .{ .several = s.runs_several, .interleaved = s.runs_interleaved };
     if (options.warm_report) |r| r.* = .{
         .restores = s.warm.restores,
@@ -3629,10 +3689,17 @@ fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opt
     } else {
         var guided: ?Guided = if (options.explore == .guided) try Guided.init(gpa, options, keep) else null;
         defer if (guided) |*g| g.deinit(gpa, options, keep);
+        var targets: ?Targets = if (options.explore == .directed and s.call_recorder != null) try .init(gpa, options) else null;
+        defer if (targets) |*t| t.deinit(gpa);
+        s.targets = if (targets) |*t| &t.directed else null;
+        defer {
+            s.targets = null;
+            if (targets) |*t| t.report(s, options);
+        }
         // On one worker, in this process, and not under the security layer
         // (whose evidence counts the runs of this process as the whole
         // campaign's): a campaign kept may go on where it stopped.
-        const one = options.workers <= 1 and !fork_server and s.sec == null;
+        const one = options.workers <= 1 and !fork_server and s.sec == null and options.explore != .directed;
         const first: u32 = if (keep) |k| (if (one) k.start(options) else 0) else 0;
         resumed = first > 0;
         if (keep) |k| k.at = first;
@@ -3707,6 +3774,22 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
             var child: explore.Entry = undefined;
             var forced: []const decide.Forced = &.{};
             var rec = decide.Recorder.init(&.{});
+            var run_iteration = iteration;
+            const aim: ?*Targets = if (s.targets) |d| @fieldParentPtr("directed", d) else null;
+            var draw_log: decide.DomainLog = undefined;
+            var op_log: directed.OpLog = undefined;
+            if (aim) |a| {
+                if (try a.directed.next(@intCast(pi))) |plan| {
+                    seed = plan.seed;
+                    forced = plan.forced;
+                    // The parent's iteration, as the parent ran.
+                    run_iteration = plan.iteration;
+                }
+                draw_log = .init(a.draws);
+                op_log = .init(a.ops);
+                s.domain_log = &draw_log;
+                s.op_log = &op_log;
+            }
             if (guided) |g| {
                 if (g.corpus.pickParent(@intCast(pi))) |parent| {
                     g.corpus.mutate(parent, &child);
@@ -3720,16 +3803,22 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
             }
             const overlay: decide.Overlay = .{ .forced = forced };
             s.overlay = if (forced.len > 0) &overlay else null;
-            const out = runOnce(s, body, seed, persona, iteration, options.leak_check);
+            const out = runOnce(s, body, seed, persona, run_iteration, options.leak_check);
             s.coverage = null;
             s.recorder = null;
+            if (aim) |a| {
+                s.domain_log = null;
+                s.op_log = null;
+                const failed = if (out.result) |_| false else |_| true;
+                try a.directed.observe(@intCast(pi), seed, run_iteration, forced, op_log.slice(), draw_log.slice(), op_log.overflowed, failed);
+            }
             out.result catch |err| {
                 s.overlay = null;
                 if (options.keep_going) |log| {
-                    logFailure(gpa, s, body, log, iteration, seed, persona, forced, err, options);
+                    logFailure(gpa, s, body, log, run_iteration, seed, persona, forced, err, options);
                     continue;
                 }
-                reportFailure(s, err, iteration, options.iterations, seed, persona, forced);
+                reportFailure(s, err, run_iteration, options.iterations, seed, persona, forced);
                 shrinkAndReport(gpa, s, body, seed, persona, forced, err, options);
                 if (guided) |g| g.report(options, iteration);
                 return err;
@@ -3749,7 +3838,7 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                 }
                 if (rerun_ring.len > 0) s.trace.ring = rerun_ring;
                 s.rerun = true;
-                const again = runOnce(s, body, seed, persona, iteration, options.leak_check);
+                const again = runOnce(s, body, seed, persona, run_iteration, options.leak_check);
                 s.rerun = false;
                 const second_trace = s.trace;
                 s.trace = first_trace;
@@ -5942,6 +6031,8 @@ test {
     _ = @import("tests/crashlin_test.zig");
     _ = @import("tests/linrec_test.zig");
     _ = @import("tests/verify_test.zig");
+    _ = @import("tests/directed_test.zig");
+    _ = @import("search/directed.zig");
     _ = @import("tests/resource_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");

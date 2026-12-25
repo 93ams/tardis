@@ -954,6 +954,43 @@ test run. `Options.corpus_max` (256) bounds the corpus, and
 `Options.explore_report` receives what the campaign reached. `fork`
 applies to random exploration only.
 
+### Directed exploration
+
+A fault at a low rate is rarely met, and a fault in the code that
+handles it more rarely still. With `.explore = .directed` each
+operation's site (its kind, node, and path or network peer) with each
+outcome is a target: it succeeded, it met a fault of some class, or it failed with
+another error. Every fault the simulator drew inside an operation and did
+not take is an open target, and the next iteration replays that run with
+the fault taken. The faults the code then meets while it handles it are
+targets too, so each flip goes a level deeper. With nothing open, an
+iteration starts from a fresh seed. From
+[`src/tests/directed_test.zig`](../src/tests/directed_test.zig):
+
+```zig
+/// Writes a record to its log. When that fails it writes the record to a
+/// spare log instead, and when that fails too, the record is lost.
+fn spareLog(env: *Env) !void { ... }
+
+// I/O errors at 1 in a million: forty random runs pass, forty directed
+// ones find the loss after three flips.
+var report: tardis.TargetsReport = .{};
+try std.testing.expectError(error.Lost, tardis.check(gpa, spareLog, .{
+    .iterations = 40,
+    .faults = .{ .io_error_ppm = 1 },
+    .explore = .directed,
+    .targets_report = &report,
+}));
+```
+
+`report` lists each target as reached, open (a run that could reach it
+is known, and the iterations ran out) or not reached (three flips did not
+reach it). With `report` on, the check prints a summary and the open
+targets at the end. Only what a rate in `.faults` or a rule's
+`chance_ppm` can draw is a target: set the rates of the faults you want
+explored above 0. Directed exploration runs one worker without forking,
+and keeps no corpus.
+
 ### Keeping the corpus
 
 A campaign starts from nothing unless it is given a directory. With

@@ -36,6 +36,44 @@ System-call mode's own objects had no differential test: files and IPv4 sockets 
 
 **Verified** on the final sources. Windows: the full suite, plain and with `-Dsec`. Linux 6.18 (WSL): all 43 test binaries, built plain and with `-Dsec`, each run with and without the system-call trap: 815 and 800 tests passed, none failed. Not run: release builds, and the SQLite, CPython and Rust programs.
 
+## Revision 197 (core: directed exploration of the simulator's faults; plan4.md P0 to P2 and P5)
+
+A fault that a rate draws once in a million is met once in a million runs, and a fault in the code that handles it once in a million million. Guided exploration keeps runs that reach new coverage, but it has no notion of which fault an operation could have met and did not.
+
+- **`Options.explore = .directed`** (or `TARDIS_EXPLORE=directed`).
+  - Each operation's site is a target with each of its outcomes. A site is its kind, node, and the path or peer it names, as `Options.record_calls` groups them. A network operation's site is its peer node or port. An outcome is: it succeeded; it met a fault of a class (`DrawClass`: I/O error, short transfer, no space, lost datagram, a rule's chance, ...); or it failed with an error no fault gave.
+  - Every fault the simulator drew inside an operation and did not take is an open target. The fault is a keyed draw, so the key that reaches the target is known from the run that drew it (P1): no search is needed to attribute it.
+  - A later iteration replays that run with the key forced taken, keeping every key the run had forced. A fault met while the code handles that one is then a target of its own, a level deeper.
+  - A flip that does not reach its target is tried again from the next run that offers it, three times, and then filed as not reached. A run that failed offers nothing: its children would fail the same way, and with `keep_going` each would be logged again.
+  - A directed run forces at most 16 keys, as many as a failure's token and the regressions file keep.
+  - An iteration with no open target left starts from a fresh seed. One worker, no fork, no warm start.
+- **`Options.targets_report`** (`TargetsReport`) lists the targets, open first, with how many were reached, open, and not reached, and how many runs flipped a decision. A check with `report` on prints a summary line and the open targets at the end.
+
+Evidence, in `src/tests/directed_test.zig`:
+- A log write that fails over to a spare log, which loses the record when its own write fails too, with I/O errors at 1 in a million. Forty random iterations pass. Forty directed ones fail with `error.Lost` after three flips (the log's write, its sync, then the spare's write with the log's fault kept), and the failure replays from its shrunk token.
+- With the loss handled, all 8 targets are reached in 3 flips and 37 fresh runs, none open; the same campaign gives the same targets.
+- With 2 iterations the two targets left are reported open and listed first.
+- A datagram lost in a send is a target of the send.
+- A rule's `chance_ppm` failure is reached: the operation a rule fails is noted for its site, though a recording does not count it.
+- With `keep_going`, the loss above is logged once.
+- A receive with a timeout goes through a batch, whose draws are the batch's: it is left out and counted in `dropped`, and the streaming write after it is credited to the write.
+- With 70,000 draws between two writes, the first is reached and the second is left out and counted in `dropped`, not reported as failing with an error no fault gave.
+
+**Fixed during review:** the two new fields of the simulator were not set when it was made, which crashed every `record_calls` check; a recording with `record_calls` stopped directed exploration after the first failure; a failure found by a flip was reported with the loop's iteration, not the one it ran with.
+
+**Changed behaviour.** None for checks without `.directed`: their seeds and runs are unchanged. Decisions in the domain log now carry the drawing task's path. With `record_calls` and `.directed` together, the recording counts the runs before the first failure, as without `.directed`.
+
+**Not done** (plan4.md P):
+- Edges (P0.1, P1's `trace-pc-guard`, P2's frontier) and pairs (P0.3).
+- Crash point × survival class (P0.4): a crash point is still one countdown.
+- Outcome classes (P3).
+- Persistence of targets across checks, and source lines in the report (P5). A site has no call site yet, as in R4.
+- Attribution hashed into the run's digest (P1): the determinism re-run does not attribute.
+- Only faults that a rate in `Options.faults` or a rule's `chance_ppm` can draw are targets. A rate of 0 draws nothing to flip.
+- An operation of a batch (`receiveTimeout`, `Io.Batch`) is left out: its draws cannot be told from the batch's others.
+
+**Verified** on the final sources, on top of revision 198. Windows: the full suite, plain (675 passed, 144 skipped) and with `-Dsec` (662 passed, 157 skipped). Linux 6.18 (WSL): all 43 test binaries, built plain and with `-Dsec`, each run with and without the system-call trap, none failed. Not run: release builds, and the SQLite, CPython and Rust programs.
+
 ## Revision 196 (core: verdicts with bounded preemptions; plan4.md M2 and P4)
 
 `exhaustive` said whether a search was complete, and left the reader to work out what that proves. A preemption point at every simulated operation also filled `depth_max` before anything interesting happened.

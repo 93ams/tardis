@@ -28,6 +28,7 @@ const fuzz = @import("../search/fuzz.zig");
 const net_mod = @import("../model/net.zig");
 const pipe_mod = @import("../model/pipe.zig");
 const explore = @import("../search/explore.zig");
+const directed = @import("../search/directed.zig");
 const persist = @import("../search/persist.zig");
 const seam = @import("sec_seam.zig");
 const syscalls = @import("syscalls.zig");
@@ -396,6 +397,11 @@ holds: rules_mod.Holds = .{},
 /// Counts the operations of a check's runs (`Options.record_calls`,
 /// revision 184); the caller's.
 call_recorder: ?*rules_mod.Recorder = null,
+/// Directed exploration (`Options.explore = .directed`, revision 197):
+/// each operation of the run with its site, its error and its draws.
+op_log: ?*directed.OpLog = null,
+/// ... and what goes for the targets, between runs.
+targets: ?*directed.Directed = null,
 /// The file read or write the short rules may act on next
 /// (`rulesFailHandle`, `shortLen`; revision 178).
 rule_short: ?rules_mod.Table.Op = null,
@@ -615,6 +621,8 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.strays = .{};
     s.holds = .{};
     s.call_recorder = null;
+    s.op_log = null;
+    s.targets = null;
     s.rule_short = null;
     s.expect_broken = null;
     assert(config.nodes >= 1 and config.nodes <= net_mod.nodes_limit);
@@ -3425,7 +3433,10 @@ fn rulesAtPaths(s: *Sim, comptime E: type, kind: rules_mod.Kind, dir: Dir, sub: 
     op.path = s.rulePathInto(&buf, dir, sub);
     if (other) |o| op.path2 = s.rulePathInto(&buf2, o[0], o[1]);
     if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
-    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| {
+        s.noteFailed(op);
+        return s.ruleFail(E, kind, a.fail);
+    }
     s.expectPend(op);
     return null;
 }
@@ -3444,7 +3455,10 @@ fn rulesFailHandle(s: *Sim, comptime E: type, kind: rules_mod.Kind, h: *const vf
     var op = s.ruleOp(kind) orelse return null;
     op.handle_bits = h.rules;
     op.rec = h.rec;
-    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| {
+        s.noteFailed(op);
+        return s.ruleFail(E, kind, a.fail);
+    }
     s.expectPend(op);
     // A short transfer: kept for the read or write that follows with no
     // step between, which counts it against the short rules when it asks
@@ -3509,7 +3523,11 @@ fn rulesAtNet(s: *Sim, comptime E: type, kind: rules_mod.Kind, peer_node: ?u8, p
     op.peer_node = peer_node;
     op.port = port;
     if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(kind, a.delay_ns);
-    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, kind, a.fail);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| {
+        // A send or a receive is logged when it ends (`logNetOp`).
+        if (pend) s.noteFailed(op);
+        return s.ruleFail(E, kind, a.fail);
+    }
     if (pend) s.expectPend(op);
     return null;
 }
@@ -3519,7 +3537,10 @@ fn rulesAtLookup(s: *Sim, comptime E: type, name: []const u8) ?E {
     op.path = name;
     op.fold = true;
     if (s.rules.take(op, .delay_ns, s.ruleDraw())) |a| s.ruleDelay(.lookup, a.delay_ns);
-    if (s.rules.take(op, .fail, s.ruleDraw())) |a| return s.ruleFail(E, .lookup, a.fail);
+    if (s.rules.take(op, .fail, s.ruleDraw())) |a| {
+        s.noteFailed(op);
+        return s.ruleFail(E, .lookup, a.fail);
+    }
     s.expectPend(op);
     return null;
 }
@@ -3749,12 +3770,21 @@ inline fn expectAround(s: *Sim, comptime f: anytype, args: anytype) @typeInfo(@T
     const saved_rec = s.tasks[s.current].rec_pending;
     s.tasks[s.current].expect_pending = 0;
     s.tasks[s.current].rec_pending = rules_mod.Recorder.nothing;
+    const from = s.drawsSoFar();
     const r = @call(.auto, f, args);
     const t = &s.tasks[s.current];
     const bits = t.expect_pending;
     const group = t.rec_pending;
     t.expect_pending = saved;
     t.rec_pending = saved_rec;
+    if (s.op_log != null) if (s.call_recorder.?.site(group)) |site| {
+        var code: u16 = 0;
+        if (r) |_| {} else |err| {
+            const end = comptime fault.hasError(@TypeOf(err), "EndOfStream");
+            if (!end or err != error.EndOfStream) code = @intFromError(err);
+        }
+        s.logOp(site, code, from, true);
+    };
     if (bits != 0 or group[0] != rules_mod.Recorder.none or group[1] != rules_mod.Recorder.none) {
         var succeeded = true;
         if (r) |_| {} else |err| {
@@ -3804,6 +3834,7 @@ pub fn expectRelease(s: *Sim, saved: Held, keep: bool) void {
 /// matches if it succeeded.
 fn expectOperation(s: *Sim, operation: Io.Operation, result: Io.Operation.Result) void {
     if (s.rules.expects == 0 and s.recording() == null) return;
+
     const kind: rules_mod.Kind, const peer: Peer = switch (operation) {
         .net_read => |op| blk: {
             _ = result.net_read catch return;
@@ -3838,6 +3869,48 @@ fn expectOperation(s: *Sim, operation: Io.Operation, result: Io.Operation.Result
     const bits = if (s.rules.expects == 0) 0 else s.rules.expectBits(o);
     if (bits == 0) return;
     if (t.expect_held) t.expect_pending |= bits else s.expectCommit(bits);
+}
+
+/// Keyed draws of the run so far (0 when they are not logged).
+fn drawsSoFar(s: *const Sim) u32 {
+    return if (s.domain_log) |l| @intCast(l.len) else 0;
+}
+
+/// Directed exploration: an operation of the running task at `site` ended
+/// with `err` (0: it succeeded), its draws those since `from`; `whole`:
+/// they are its own (not a batch's).
+fn logOp(s: *Sim, site: u16, err: u16, from: u32, whole: bool) void {
+    const l = s.op_log orelse return;
+    const cut = !whole or if (s.domain_log) |d| d.overflowed else true;
+    l.add(.{ .site = site, .err = err, .from = from, .to = s.drawsSoFar(), .path = s.tasks[s.current].keys.path, .cut = cut });
+}
+
+/// An operation a rule is about to fail: noted for its site alone (a
+/// recording does not count it), so that directed exploration sees it.
+fn noteFailed(s: *Sim, op: rules_mod.Table.Op) void {
+    if (s.op_log == null) return;
+    const r = s.recording() orelse return;
+    s.tasks[s.current].rec_pending = r.noteUncounted(op);
+}
+
+/// Directed exploration: a send or a receive ended, however it ended.
+/// `whole`: the draws since `from` are its own.
+fn logNetOp(s: *Sim, operation: Io.Operation, result: Io.Operation.Result, from: u32, whole: bool) void {
+    if (s.op_log == null) return;
+    const r = s.recording() orelse return;
+    const kind: rules_mod.Kind, const peer: Peer, const err: ?anyerror = switch (operation) {
+        .net_read => |op| .{ .recv, s.streamPeer(op.socket_handle), if (result.net_read) |_| null else |e| e },
+        .net_write => |op| .{ .send, s.streamPeer(op.socket_handle), if (result.net_write) |_| null else |e| e },
+        .net_receive => |op| .{ .recv, .{ .node = null, .port = if (s.dgramSlot(op.socket_handle)) |slot| s.net.sockets[slot].local_port else null }, result.net_receive[0] },
+        // Some messages went out before an error: it sent.
+        .net_send => |op| .{ .send, s.datagramPeer(op.socket_handle, op.messages), if (result.net_send[1] > 0) null else result.net_send[0] },
+        else => return,
+    };
+    var o = s.ruleOpFor(kind, false) orelse return;
+    o.peer_node = peer.node;
+    o.port = peer.port;
+    const site = r.site(r.noteUncounted(o)) orelse return;
+    s.logOp(site, if (err) |e| @intFromError(e) else 0, from, whole);
 }
 
 /// Common prologue for operations that may be canceled.
@@ -5775,10 +5848,15 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
     try s.cancelPoint();
     // A short rule's operation ends with this one, however it ends.
     defer s.tasks[s.current].net_short_op = null;
-    if (s.preOperate(operation, true)) |r| return r;
+    const from = s.drawsSoFar();
+    if (s.preOperate(operation, true)) |r| {
+        s.logNetOp(operation, r, from, true);
+        return r;
+    }
     while (true) {
         if (s.stepOperate(operation)) |r| {
             s.expectOperation(operation, r);
+            s.logNetOp(operation, r, from, true);
             return r;
         }
         try s.netWait(null);
@@ -5799,6 +5877,9 @@ fn batchRun(s: *Sim, b: *Io.Batch, deadline: ?u64) (Io.Cancelable || Io.Timeout.
             const pre = if (first) s.preOperate(op, false) else null;
             if (pre orelse s.stepOperate(op)) |result| {
                 if (pre == null) s.expectOperation(op, result);
+                // Its draws are among the batch's others': left out, and
+                // counted as such.
+                s.logNetOp(op, result, s.drawsSoFar(), false);
                 // Unlink from `submitted`, append to `completed`.
                 if (prev == .none) b.submitted.head = next else b.storage[prev.toIndex()].submission.node.next = next;
                 if (b.submitted.tail == idx) b.submitted.tail = prev;

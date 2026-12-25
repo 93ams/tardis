@@ -508,6 +508,10 @@ pub const Recorder = struct {
     live: bool = false,
     /// A run failed: nothing more is recorded.
     stopped: bool = false,
+    /// Directed exploration's sites come from it: groups are noted in every
+    /// run, a failed one's too, though only those of runs before a failure
+    /// are counted.
+    directed: bool = false,
 
     fn isNet(k: Kind) bool {
         return switch (k) {
@@ -575,6 +579,25 @@ pub const Recorder = struct {
             if (!same(p, p2, op.fold)) second = r.group(op.kind, op.node, null, null, p2, op.fold);
         }
         return .{ first, second };
+    }
+
+    /// The groups of `op`, made if need be, not counted as tried: for
+    /// directed exploration's sites, of an operation a rule failed or of a
+    /// send or receive however it ended.
+    pub fn noteUncounted(r: *Recorder, op: Table.Op) Pair {
+        const pair = r.note(op);
+        for (pair) |g| {
+            if (g < r.len) r.groups[g].tried -= 1;
+        }
+        return pair;
+    }
+
+    /// The site of an operation with these groups: for a network one the
+    /// narrow group (its peer or port) when there is one; null for none.
+    pub fn site(r: *const Recorder, pair: Pair) ?u16 {
+        if (pair[0] >= r.len) return null;
+        if (isNet(r.groups[pair[0]].kind) and pair[1] < r.len) return pair[1];
+        return pair[0];
     }
 
     /// An operation `note` gave `pair` for succeeded.

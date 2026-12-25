@@ -195,6 +195,10 @@ Two other entry points:
   it shows: proved within its bounds, disproved with a replay token, or
   what was left out ([guide](docs/guide.md#verdicts)). For small
   configurations; experimental.
+- `.explore = .directed` goes for every fault an operation could have met
+  and did not, by replaying the run with that fault taken, and reports
+  which were reached ([guide](docs/guide.md#directed-exploration));
+  experimental.
 
 ## Choosing a mode
 

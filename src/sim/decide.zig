@@ -295,6 +295,8 @@ pub const Domain = struct {
     outcome: u64 = 0,
     class: DrawClass = .fault_other,
     stream: Stream = .fault,
+    /// The drawing task's spawn path (`KeyContext.path`).
+    path: u64 = 0,
 
     /// A yes-or-no fault: what `ExhaustiveOptions.faults_max` counts.
     pub fn isFault(d: Domain) bool {
@@ -430,6 +432,7 @@ pub const Decider = struct {
             .outcome = outcome,
             .class = class orelse .of(kind, stream),
             .stream = stream,
+            .path = d.ctx.?.path,
         });
     }
 
