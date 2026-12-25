@@ -77,6 +77,7 @@ A run's history exported through a user-written mapping (hidden variables includ
 - **Direction.** A proof needs the model to allow at least what the real system can do (over-approximate); a disproof needs the counterexample to be possible on the real system. `docs/power-cut.md` already records the model promising more durability than ext4 gives (revisions 96, 98): the direction that makes proofs unsound. Each persona rule is tagged with its evidence and its direction; a verdict cites the rules it used, and a rule without evidence is named as such.
 - **Crash fidelity.** `diff_fs_test` runs without faults and says nothing about crashes. Extend the dm-flakey measurements (which run on WSL2, kernel 6.18; power-cut.md:99) and, if `dmsetup targets` lists `log-writes`, record block writes and replay cut points at flush and FUA, as CrashMonkey does; above a loop device it cuts only at those points (power-cut.md:298), which is stated. A disproof can be replayed on dm-flakey as confirmation.
 - **Emulator objects.** Differential tests against the kernel for pipes, eventfd, timerfd, epoll, futexes and `SCM_RIGHTS`, which have none.
+  **Done** in revision 198 for one thread and non-blocking descriptors (`src/tests/sysfd_diff_test.zig`): 100,000 random sequences of 48 calls agree. Not compared: calls that wait, and a futex another thread waits on.
 
 ## P. Directed exploration
 

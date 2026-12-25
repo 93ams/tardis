@@ -1150,8 +1150,8 @@ const mmsghdr_bytes = 64;
 /// message in turn, its length into `msg_len`. How many were done, or the
 /// error of the first. As on Linux: a later message's error ends the call
 /// with the count; `sendmmsg` loses it, `recvmmsg` keeps it for the
-/// socket's next call on an IPv4 socket (`sysnet.keepErrorOf`; a pair's
-/// is lost); `MSG_WAITFORONE` stops waiting after the first message;
+/// socket's next call (`keepErrorOf`), and on a pair begins with one kept,
+/// before any data; `MSG_WAITFORONE` stops waiting after the first message;
 /// `recvmmsg`'s timeout is looked at only after each message (the first
 /// can wait forever), on the node's monotonic clock, and what is left of
 /// it is written back. Not emulated: a message the single call would not
@@ -1172,6 +1172,7 @@ fn messages(s: *Sim, number: u64, a: *const [6]u64, fd: i32) ?u64 {
     }
     const count = @min(@as(u32, @truncate(a[2])), messages_max);
     if (count > 0 and a[1] == 0) return fail(.FAULT);
+    if (receiving and pair) if (sysfd.takeErrorOf(fd)) |e| return e;
     var done: u32 = 0;
     while (done < count) {
         const header = a[1] + @as(u64, done) * mmsghdr_bytes;
@@ -1180,7 +1181,7 @@ fn messages(s: *Sim, number: u64, a: *const [6]u64, fd: i32) ?u64 {
         const rc = (if (pair) sysfd.emulate(s, call, &one) else sysnet.emulate(s, call, &one)) orelse return null;
         if (@as(i64, @bitCast(rc)) < 0) {
             if (done == 0) return rc;
-            if (receiving and !pair) sysnet.keepErrorOf(fd, rc);
+            if (receiving) if (pair) sysfd.keepErrorOf(fd, rc) else sysnet.keepErrorOf(fd, rc);
             break;
         }
         @as(*align(1) u32, @ptrFromInt(header + 56)).* = @truncate(rc);
@@ -3072,8 +3073,17 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
     // As Linux: the real-time clock is for a wait only, and that is
     // looked at before anything else.
     if (op & futex_clock_realtime != 0 and cmd != 0 and cmd != 9 and cmd != 11 and cmd != 13) return fail(.NOSYS);
-    if (a[0] % 4 != 0) return fail(.INVAL);
     const val: u32 = @truncate(a[2]);
+    // What Linux looks at before the address: a bitset of nothing, and a
+    // count below zero of what to wake or move.
+    if ((cmd == 9 or cmd == 10) and @as(u32, @truncate(a[5])) == 0) return fail(.INVAL);
+    if ((cmd == 3 or cmd == 4) and (@as(i32, @bitCast(val)) < 0 or @as(i32, @bitCast(@as(u32, @truncate(a[3])))) < 0)) return fail(.INVAL);
+    if (a[0] % 4 != 0) {
+        // UNLOCK_PI reads the word, and says whose it is, first.
+        if (cmd == 7 and @as(*align(1) const u32, @ptrFromInt(a[0])).* & futex_tid_mask != @as(u32, @bitCast(piTid(s)))) return fail(.PERM);
+        return fail(.INVAL);
+    }
+    if ((cmd == 3 or cmd == 4) and a[4] % 4 != 0) return fail(.INVAL);
     if (a[0] == 0) return switch (cmd) {
         0, 9, 4 => fail(.FAULT), // the kernel reads the word: it faults
         1, 10, 3 => 0, // a private wake looks for waiters and finds none
@@ -3088,7 +3098,6 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
     const ptr: *const u32 = @ptrFromInt(a[0]);
     return switch (cmd) {
         0, 9 => { // FUTEX_WAIT, FUTEX_WAIT_BITSET
-            if (cmd == 9 and @as(u32, @truncate(a[5])) == 0) return fail(.INVAL);
             // WAIT: a relative time on the monotonic clock. WAIT_BITSET:
             // an absolute one, on the real clock if asked.
             const clock: Io.Clock = if (cmd == 9 and op & futex_clock_realtime != 0) .real else .awake;
@@ -3119,7 +3128,7 @@ fn futex(s: *Sim, a: *const [6]u64) ?u64 {
         3, 4 => { // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE
             if (cmd == 4 and @atomicLoad(u32, ptr, .seq_cst) != @as(u32, @truncate(a[5]))) return fail(.AGAIN);
             // The waiters it would move to the second address are woken.
-            const more: u32 = @truncate(@min(a[3], std.math.maxInt(u32)));
+            const more: u32 = @truncate(a[3]);
             return futexWake(s, ptr, val +| more);
         },
         else => null,

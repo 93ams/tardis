@@ -13,9 +13,11 @@
 //! real one.
 //!
 //! Emulated:
-//! - `pipe`, `pipe2` (`O_NONBLOCK`, `O_CLOEXEC`): 64 KiB, as Linux's. A
-//!   write of up to 4096 bytes is all or nothing; a larger one may be
-//!   short when non-blocking. A read of an empty pipe with no writer
+//! - `pipe`, `pipe2` (`O_NONBLOCK`, `O_CLOEXEC`): 16 buffers of 4096
+//!   bytes, as Linux's (revision 198): small writes that do not fit in a
+//!   page together fill it before it holds 64 KiB. A write of up to 4096
+//!   bytes is all or nothing; a larger one may be short when
+//!   non-blocking. A read of an empty pipe with no writer
 //!   returns 0; a write with no reader fails with `EPIPE` (no `SIGPIPE`:
 //!   signals are not modelled).
 //! - `eventfd`, `eventfd2` (`EFD_SEMAPHORE`, `EFD_NONBLOCK`,
@@ -31,7 +33,7 @@
 //!   when that clock reaches it; `TFD_TIMER_CANCEL_ON_SET` never cancels
 //!   (a step is not a `clock_settime`); the alarm clocks fail with
 //!   `EPERM`, as for a program without `CAP_WAKE_ALARM`; `readv` of a
-//!   timer is `EINVAL` unless its first buffer holds 8 bytes;
+//!   timer is `EINVAL` unless its buffers hold 8 bytes in all;
 //!   `ioctl` `TFD_IOC_SET_TICKS` (revision 155; checkpoint and restore
 //!   set a timer's count of expiries with it) sets the count not yet
 //!   read, and wakes a reader, as Linux's.
@@ -49,9 +51,9 @@
 //!   and `getpeername` (unnamed), `setsockopt` (`SO_RCVTIMEO` and
 //!   `SO_SNDTIMEO`, which expire in virtual time; any other is accepted
 //!   and changes nothing) and `getsockopt` for those two, `SO_ERROR`,
-//!   `SO_TYPE`, `SO_DOMAIN`, `SO_SNDBUF`, `SO_RCVBUF`. Divergences:
-//!   closing an end with unread bytes does not give the other end
-//!   `ECONNRESET`; a `writev` or `sendmsg` of more than 4096 bytes waits
+//!   `SO_TYPE`, `SO_DOMAIN`, `SO_SNDBUF`, `SO_RCVBUF`. An end closed
+//!   with bytes unread gives the other `ECONNRESET`, once, as Linux's
+//!   (revision 198). Divergences: a `writev` or `sendmsg` of more than 4096 bytes waits
 //!   up to `SO_SNDTIMEO` for each buffer, where Linux's waits once; no
 //!   `SIGPIPE` is
 //!   raised; and a task that writes more than 64 KiB before anyone reads
@@ -120,8 +122,7 @@
 //!   a regular file to `stat` (`S_IFREG`, where Linux's is `S_IFSOCK`),
 //!   and a listener whose file is removed through `std.Io` rather than by
 //!   system call could be reached through a later file given the same
-//!   inode; a connection not accepted when its listener closes gives its
-//!   client the end where Linux gives `ECONNRESET`; `bind` of a connected
+//!   inode; `bind` of a connected
 //!   socket with no name of its own is stray.
 //!
 //! Descriptors passed (`SCM_RIGHTS`, revision 158). A `sendmsg` on a
@@ -228,13 +229,53 @@ const Pipe = struct {
     /// `shutdown` on a pair of sockets, by either end: nothing more is
     /// written to it, and a read of it when empty returns 0.
     shut: bool = false,
+    /// Of a pair of sockets, the error waiting for the end that reads this
+    /// pipe (Linux's `sk_err`): the other end closed with bytes unread, or
+    /// the listener closed before it accepted (`ECONNRESET`), or a later
+    /// message of a `recvmmsg` failed. Said once; 0 for none.
+    err: u16 = 0,
     /// Which pipe it is: its index is used again once it is freed.
     serial: u32 = 0,
     /// Bytes ever written to it and read from it: where a message's
     /// descriptors are (`Rights.at`).
     written: u64 = 0,
     consumed: u64 = 0,
+    /// A pipe's bytes are in buffers of a page, as Linux's are: it is full
+    /// when all of them are in use, however little each holds. Not of a
+    /// pair of sockets.
+    pages: [pipe_pages]Page = @splat(.{}),
+    first_page: u8 = 0,
+    pages_used: u8 = 0,
+
+    /// `end`: where in the page what was written to it ends; `len`: what
+    /// of it is not yet read.
+    const Page = struct { end: u16 = 0, len: u16 = 0 };
+
+    fn pagesFull(p: *const Pipe) bool {
+        return p.pages_used == pipe_pages;
+    }
+
+    /// The buffer written last.
+    fn lastPage(p: *Pipe) *Page {
+        return &p.pages[(p.first_page + p.pages_used - 1) % pipe_pages];
+    }
+
+    fn pagesRead(p: *Pipe, n: usize) void {
+        var left = n;
+        while (left > 0) {
+            const page = &p.pages[p.first_page];
+            const take_n = @min(left, page.len);
+            page.len -= @intCast(take_n);
+            left -= take_n;
+            if (page.len > 0) return;
+            p.first_page = (p.first_page + 1) % pipe_pages;
+            p.pages_used -= 1;
+        }
+    }
 };
+
+const page_bytes = 4096;
+const pipe_pages = pipe_bytes / page_bytes;
 
 // --- descriptors in a message (revision 158) -----------------------------------
 
@@ -285,6 +326,32 @@ fn rightsIn(index: usize, from: u64, to: u64) ?*Rights {
         if (best == null or r.at < best.?.at) best = r;
     }
     return best;
+}
+
+const econnreset: u16 = @backingInt(E.CONNRESET);
+
+/// The error waiting for the socket that reads the pipe `index`, which
+/// then waits no more.
+fn takeError(index: usize) ?E {
+    const p = &pipes[index];
+    if (p.err == 0) return null;
+    defer p.err = 0;
+    return @fromBackingInt(p.err);
+}
+
+/// `recvmmsg` begins with the error waiting for the socket, before any
+/// data, as Linux's `do_recvmmsg` does.
+pub fn takeErrorOf(fd: i32) ?u64 {
+    const slot = slotOf(fd) orelse return null;
+    if (slot.kind != .pair) return null;
+    return fail(takeError(slot.object) orelse return null);
+}
+
+/// ... and keeps a later message's error, but `EAGAIN`, for the next call.
+pub fn keepErrorOf(fd: i32, rc: u64) void {
+    const slot = slotOf(fd) orelse return;
+    const v: i64 = @bitCast(rc);
+    if (slot.kind == .pair and v < 0 and v > -4096 and rc != fail(.AGAIN)) pipes[slot.object].err = @intCast(-v);
 }
 
 /// Closes a message's descriptors, never received.
@@ -662,8 +729,10 @@ fn release(index: usize) void {
         .pair => {
             const in = &pipes[slot.object];
             in.readers -= 1;
-            if (in.readers == 0 and in.writers == 0) in.* = .{};
             const out = &pipes[slot.out];
+            // Closed with bytes unread: the other end hears of a reset.
+            if (in.readers == 0 and in.len > 0) out.err = econnreset;
+            if (in.readers == 0 and in.writers == 0) in.* = .{};
             out.writers -= 1;
             if (out.readers == 0 and out.writers == 0) out.* = .{};
         },
@@ -682,7 +751,7 @@ fn release(index: usize) void {
             u.holders -= 1;
             if (u.holders == 0) {
                 // Connections not accepted go with it: their client reads
-                // the end and fails to write.
+                // a reset, then the end, and fails to write.
                 for (u.pending[0..u.len]) |pending| dropEnd(pending.reads, pending.writes);
                 u.* = .{};
             }
@@ -909,7 +978,12 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             break :blk 0;
         },
         5 => fstat(slot, a[1]),
-        8 => if (slot.kind == .text) textSeek(slot, @bitCast(a[1]), @truncate(a[2])) else fail(.SPIPE),
+        8 => switch (slot.kind) {
+            .text => textSeek(slot, @bitCast(a[1]), @truncate(a[2])),
+            // Linux's `noop_llseek`: it stays at 0.
+            .eventfd, .timerfd, .epoll => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
+            else => fail(.SPIPE),
+        },
         17 => if (slot.kind == .text) blk: {
             if (@as(i64, @bitCast(a[3])) < 0) break :blk fail(.INVAL);
             break :blk textRead(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), a[3]);
@@ -1067,10 +1141,13 @@ const ReadHow = struct {
     /// A `recvmsg`'s: where a message's descriptors go when the read
     /// reaches them. Any other read closes them, as Linux's does.
     rights: ?*?*Rights = null,
+    /// A `recv` call's: one for no bytes still waits for some to be there,
+    /// or fails, as Linux's does. A `read` of none returns 0.
+    receive: bool = false,
 };
 
 fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
-    if (buf.len == 0) return 0;
+    if (buf.len == 0 and !how.receive) return 0;
     const index = slot.object;
     const gen = slot.gen;
     const p = &pipes[index];
@@ -1081,6 +1158,7 @@ fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
     var done: usize = 0;
     while (true) {
         while (p.len == 0) {
+            if (p.err != 0) return partial(done, takeError(index).?);
             if (p.writers == 0 or p.shut) return done;
             if (slot.nonblock or how.dontwait) return partial(done, .AGAIN);
             if (deadline) |d| if (s.now_ns >= d) return partial(done, .AGAIN);
@@ -1093,7 +1171,7 @@ fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
         // A message with descriptors in what this would read: the read
         // takes them, and goes no further than that message's data, as
         // Linux's stops after the buffer that held them.
-        const held = rightsIn(index, p.consumed, p.consumed + n);
+        const held = rightsIn(index, p.consumed, p.consumed + @max(n, 1));
         if (held) |r| n = @intCast(@min(n, r.at + r.len - p.consumed));
         const first = @min(n, pipe_bytes - p.head);
         @memcpy(buf[done..][0..first], bytes[p.head..][0..first]);
@@ -1102,6 +1180,7 @@ fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
         p.head = (p.head + n) % pipe_bytes;
         p.len -= n;
         p.consumed += n;
+        if (slot.kind == .pipe_read) p.pagesRead(n);
         done += n;
         touchedPipe(index);
         s.wakeNetwork();
@@ -1181,8 +1260,10 @@ fn sendRights(s: *Sim, slot: *Slot, msg: *align(1) const sysnet.Msghdr, held: *R
         if (!r.used) break i;
     } else null;
     if (all == 0 or slot_index == null) {
+        const gen = slot.gen;
         for (held.fds[0..held.count]) |fd| sysemu.dropDescriptor(s, fd);
-        if (all == 0) return vectors(s, slot, msg.iov, msg.iovlen, .write, dontwait);
+        if (slot.gen != gen) return fail(.BADF);
+        if (all == 0) return pairWrite(s, slot, &.{}, dontwait);
         return fail(.TOOMANYREFS);
     }
     const p = &pipes[slot.out];
@@ -1207,9 +1288,10 @@ fn sendRights(s: *Sim, slot: *Slot, msg: *align(1) const sysnet.Msghdr, held: *R
     return rc;
 }
 
-/// `writev`'s rule (`vectors`) for a message with descriptors: they are
-/// attached where its first byte is written.
-fn writeAttached(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, attach: Attach) u64 {
+/// A `sendmsg`: `writev`'s rule (`vectors`), and a message's descriptors
+/// are attached where its first byte is written.
+fn writeAttached(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, attach: ?Attach) u64 {
+    if (count > 0 and iov_ptr == 0) return fail(.FAULT);
     const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
     var all: u64 = 0;
     for (iov) |v| all +|= v.len;
@@ -1221,14 +1303,14 @@ fn writeAttached(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool,
             @memcpy(joined[at..][0..buf.len], buf);
             at += buf.len;
         }
-        return pipeWriteWith(s, slot, slot.out, joined[0..at], false, dontwait, attach);
+        return pairWriteWith(s, slot, joined[0..at], dontwait, attach);
     }
     const gen = slot.gen;
     var total: u64 = 0;
     for (iov) |v| {
         const buf = userBytes(v.base, v.len) orelse return if (total > 0) total else fail(.FAULT);
         if (buf.len == 0) continue;
-        const rc = pipeWriteWith(s, slot, slot.out, buf, false, dontwait, attach);
+        const rc = pairWriteWith(s, slot, buf, dontwait, attach);
         if (slot.gen != gen) return if (total > 0) total else rc;
         if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
         total += rc;
@@ -1267,22 +1349,40 @@ fn giveRights(s: *Sim, r: *Rights, msg: *align(1) sysnet.Msghdr) void {
     msg.controllen = @min(cmsgAlign(cmsg_len), msg.controllen);
 }
 
-/// A pair's `recvmsg` without `MSG_WAITALL`: `readv`'s rule (no wait
-/// after the first vector), stopping once a message with descriptors is
-/// reached.
-fn readVectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, taken: *?*Rights) u64 {
+/// A pair's `recvmsg` or `readv` (`receive` for the first): every vector
+/// in turn, no wait after the first unless `waitall`, under one
+/// `SO_RCVTIMEO`. A message with descriptors fills as many vectors as it
+/// has bytes for, and the call goes no further.
+fn readVectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, how: ReadHow, taken: *?*Rights) u64 {
     if (count > 0 and iov_ptr == 0) return fail(.FAULT);
     const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
+    var all: u64 = 0;
+    for (iov) |v| all +|= v.len;
+    var each = how;
+    each.deadline = deadlineOf(s, slot.recv_timeout);
+    each.rights = taken;
+    if (all == 0) return if (how.receive) pipeRead(s, slot, &.{}, each) else 0;
     const gen = slot.gen;
+    const p = &pipes[slot.object];
     var total: u64 = 0;
     for (iov) |v| {
-        const buf = userBytes(v.base, v.len) orelse return partial(total, .FAULT);
+        var buf = userBytes(v.base, v.len) orelse return partial(total, .FAULT);
         if (buf.len == 0) continue;
-        const rc = pipeRead(s, slot, buf, .{ .dontwait = dontwait or total > 0, .rights = taken });
-        if (slot.gen != gen) return if (total > 0) total else rc;
+        if (taken.*) |r| {
+            buf = buf[0..@min(buf.len, r.at + r.len - p.consumed)];
+            each.dontwait = true;
+            each.waitall = false;
+            if (buf.len == 0) break;
+        } else if (total > 0 and !how.waitall) {
+            // It has something: it neither waits nor looks for an error,
+            // which stays for the next call.
+            if (p.len == 0) break;
+            each.dontwait = true;
+        }
+        const rc = pipeRead(s, slot, buf, each);
         if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
         total += rc;
-        if (rc < buf.len or taken.* != null) break;
+        if (rc < v.len or slot.gen != gen) break;
     }
     return total;
 }
@@ -1292,53 +1392,152 @@ fn partial(done: usize, e: E) u64 {
     return if (done > 0) done else fail(e);
 }
 
-/// A pair's `recvmsg` with `MSG_WAITALL`: every vector filled in turn,
-/// each read waiting for all of it, under one `SO_RCVTIMEO`.
-fn readAll(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, dontwait: bool, taken: *?*Rights) u64 {
-    if (count > 0 and iov_ptr == 0) return fail(.FAULT);
-    const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
-    const deadline = deadlineOf(s, slot.recv_timeout);
-    const gen = slot.gen;
-    var total: u64 = 0;
-    for (iov) |v| {
-        const buf = userBytes(v.base, v.len) orelse return partial(total, .FAULT);
-        if (buf.len == 0) continue;
-        const rc = pipeRead(s, slot, buf, .{ .dontwait = dontwait, .waitall = true, .deadline = deadline, .rights = taken });
-        if (@as(i64, @bitCast(rc)) < 0) return if (total > 0) total else rc;
-        total += rc;
-        if (rc < buf.len or slot.gen != gen or taken.* != null) break;
-    }
-    return total;
+/// A write to a pipe, of all the vectors as one, as Linux's `pipe_write`:
+/// what does not fill a page goes after the bytes written last if their
+/// page has room for all of it, and otherwise every page begun is a buffer
+/// more. So a write of up to a page is never split, and small writes that
+/// do not fit together fill a pipe long before it holds 64 KiB.
+///
+/// The list of vectors is copied first, as Linux's `import_iovec` copies
+/// it: the program may change its own while the call waits. A few go on
+/// the stack here, more on that of a call of their own.
+fn fifoWrite(s: *Sim, slot: *Slot, iov: []align(1) const Iovec) u64 {
+    if (iov.len > 8) return fifoWriteMany(s, slot, iov);
+    var copy: [8]Iovec = undefined;
+    @memcpy(copy[0..iov.len], iov);
+    return fifoWriteOf(s, slot, copy[0..iov.len]);
 }
 
-/// Writes to the pipe `index`: the slot's own, or for one of a pair of
-/// sockets the one it writes. `atomic`: a pipe's rule for a small write.
+noinline fn fifoWriteMany(s: *Sim, slot: *Slot, iov: []align(1) const Iovec) u64 {
+    var copy: [1024]Iovec = undefined;
+    @memcpy(copy[0..iov.len], iov);
+    return fifoWriteOf(s, slot, copy[0..iov.len]);
+}
+
+fn fifoWriteOf(s: *Sim, slot: *Slot, iov: []const Iovec) u64 {
+    var all: u64 = 0;
+    // The bytes before a vector that points nowhere: the page that would
+    // hold its first is not written, and those before it are.
+    var good: ?u64 = null;
+    for (iov) |v| {
+        if (v.base == 0 and v.len > 0 and good == null) good = all;
+        all +|= v.len;
+    }
+    if (all == 0) return 0;
+    const gen = slot.gen;
+    const p = &pipes[slot.object];
+    if (p.readers == 0) return fail(.PIPE);
+    var from: Gather = .{ .iov = iov };
+    var done: u64 = 0;
+    // What `done` was when the others were last told of it.
+    var told: ?u64 = null;
+    const odd = all % page_bytes;
+    if (odd > 0 and p.pages_used > 0 and p.lastPage().end + odd <= page_bytes) {
+        if (good) |g| if (odd > g) return fail(.FAULT);
+        const page = p.lastPage();
+        page.end += @intCast(odd);
+        page.len += @intCast(odd);
+        append(slot.object, &from, odd);
+        done = odd;
+    }
+    while (done < all) {
+        if (p.readers == 0) return partial(done, .PIPE);
+        if (p.pagesFull()) {
+            // Linux wakes who watches the reading end even for a write that
+            // found no room: an edge.
+            // Said once for each time it wrote more: two writers waiting
+            // must not wake each other for ever.
+            if (told != done) {
+                told = done;
+                touchedPipe(slot.object);
+                s.wakeNetwork();
+            }
+            if (slot.nonblock) return partial(done, .AGAIN);
+            if (!wait(s, null)) return partial(done, .INTR);
+            if (slot.gen != gen) return partial(done, .BADF);
+            continue;
+        }
+        const n = @min(all - done, page_bytes);
+        if (good) |g| if (done + n > g) {
+            touchedPipe(slot.object);
+            s.wakeNetwork();
+            return partial(done, .FAULT);
+        };
+        p.pages_used += 1;
+        p.lastPage().* = .{ .end = @intCast(n), .len = @intCast(n) };
+        append(slot.object, &from, n);
+        done += n;
+    }
+    touchedPipe(slot.object);
+    s.wakeNetwork();
+    return done;
+}
+
+/// The bytes of a list of vectors, in order.
+const Gather = struct {
+    iov: []const Iovec,
+    at: usize = 0,
+
+    fn next(g: *Gather, most: usize) []const u8 {
+        while (g.at == g.iov[0].len) {
+            g.iov = g.iov[1..];
+            g.at = 0;
+        }
+        const v = g.iov[0];
+        const n = @min(most, v.len - g.at);
+        const bytes = @as([*]const u8, @ptrFromInt(v.base + g.at))[0..n];
+        g.at += n;
+        return bytes;
+    }
+};
+
+/// Puts the next `n` bytes of `from` at the end of the pipe, which has
+/// room for them.
+fn append(index: usize, from: *Gather, n: usize) void {
+    const p = &pipes[index];
+    const bytes = pipeBytes(index).?;
+    var left = n;
+    while (left > 0) {
+        const tail = (p.head + p.len) % pipe_bytes;
+        const part = from.next(@min(left, pipe_bytes - tail));
+        @memcpy(bytes[tail..][0..part.len], part);
+        p.len += @intCast(part.len);
+        p.written += part.len;
+        left -= part.len;
+    }
+}
+
 /// A message's descriptors to attach where its first byte goes.
 const Attach = struct { r: *Rights, id: u32 };
 
-fn pipeWrite(s: *Sim, slot: *Slot, index: usize, buf: []const u8, atomic: bool, dontwait: bool) u64 {
-    return pipeWriteWith(s, slot, index, buf, atomic, dontwait, null);
+/// Writes to one of a pair of sockets.
+fn pairWrite(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
+    return pairWriteWith(s, slot, buf, dontwait, null);
 }
 
-fn pipeWriteWith(s: *Sim, slot: *Slot, index: usize, buf: []const u8, atomic: bool, dontwait: bool, attach: ?Attach) u64 {
-    if (buf.len == 0) return 0;
+fn pairWriteWith(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool, attach: ?Attach) u64 {
     const gen = slot.gen;
+    const index = slot.out;
     const p = &pipes[index];
+    // A write of nothing still finds the other end gone.
+    if (p.readers == 0 or p.shut) return fail(.PIPE);
+    if (buf.len == 0) return 0;
     const bytes = pipeBytes(index).?;
     // A pair's `SO_SNDTIMEO`: a write that waits that long returns what it
     // wrote, or fails if that is nothing.
-    const deadline = if (slot.kind == .pair) deadlineOf(s, slot.send_timeout) else null;
+    const deadline = deadlineOf(s, slot.send_timeout);
     var done: usize = 0;
     while (done < buf.len) {
         if (p.readers == 0 or p.shut) return if (done > 0) done else fail(.PIPE);
         const room = pipe_bytes - p.len;
-        // A small write is not split: it waits for room for all of it.
-        const need: usize = if (atomic and buf.len <= pipe_atomic_bytes) buf.len else 1;
-        if (room < need) {
+        if (room == 0) {
             if (slot.nonblock or dontwait) return if (done > 0) done else fail(.AGAIN);
             if (deadline) |d| if (s.now_ns >= d) return if (done > 0) done else fail(.AGAIN);
             if (!wait(s, deadline)) return if (done > 0) done else fail(.INTR);
             if (slot.gen != gen) return if (done > 0) done else fail(.BADF);
+            // A sender that waited hears of a reset before it looks
+            // whether the other end is there, as Linux's does.
+            if (takeError(slot.object)) |e| return partial(done, e);
             continue;
         }
         const n: u32 = @intCast(@min(buf.len - done, room));
@@ -1417,7 +1616,7 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_more) != 0) return null; // out-of-band
             if (a[4] != 0) return fail(.ISCONN);
             const buf = userBytes(a[1], a[2]) orelse return fail(.FAULT);
-            return pipeWrite(s, slot, slot.out, buf, false, flags & msg_dontwait != 0);
+            return pairWrite(s, slot, buf, flags & msg_dontwait != 0);
         },
         45 => { // recvfrom
             const flags: u32 = @truncate(a[3]);
@@ -1425,7 +1624,7 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             // A look that waits for all; one that does not wait is a look.
             if (flags & msg_peek != 0 and flags & msg_waitall != 0 and flags & msg_dontwait == 0 and !slot.nonblock) return null;
             const buf = userBytes(a[1], a[2]) orelse return fail(.FAULT);
-            const rc = pipeRead(s, slot, buf, .{ .dontwait = flags & msg_dontwait != 0, .peek = flags & msg_peek != 0, .waitall = flags & msg_waitall != 0 });
+            const rc = pipeRead(s, slot, buf, .{ .dontwait = flags & msg_dontwait != 0, .peek = flags & msg_peek != 0, .waitall = flags & msg_waitall != 0, .receive = true });
             // The sender has no name.
             if (@as(i64, @bitCast(rc)) >= 0 and a[4] != 0 and a[5] != 0) @as(*align(1) u32, @ptrFromInt(a[5])).* = 0;
             return rc;
@@ -1441,17 +1640,24 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             if (flags & ~@as(u32, msg_dontwait | msg_nosignal | sysnet.msg_more) != 0) return null;
             // The descriptors it passes, as Linux's `scm_send` takes them,
             // before anything else is looked at.
+            const gen = slot.gen;
             var held: Rights = .{};
             switch (takeRights(s, msg, &held)) {
                 .ok => {},
                 .err => |e| return fail(e),
                 .stray => return null,
             }
+            // Taking them is a scheduling point: the socket may have been
+            // closed meanwhile, and its slot be another's.
+            if (slot.gen != gen) {
+                for (held.fds[0..held.count]) |fd| sysemu.dropDescriptor(s, fd);
+                return fail(.BADF);
+            }
             if (msg.name != 0 and msg.namelen != 0) {
                 for (held.fds[0..held.count]) |fd| sysemu.dropDescriptor(s, fd);
                 return fail(.ISCONN);
             }
-            if (held.count == 0) return vectors(s, slot, msg.iov, msg.iovlen, .write, flags & msg_dontwait != 0);
+            if (held.count == 0) return writeAttached(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0, null);
             return sendRights(s, slot, msg, &held, flags & msg_dontwait != 0);
         },
         47 => { // recvmsg: a `readv` with flags; no name, nothing ancillary
@@ -1462,10 +1668,11 @@ fn onSocket(s: *Sim, slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             if (flags & ~@as(u32, msg_dontwait | msg_nosignal | msg_waitall | sysnet.msg_cmsg_cloexec) != 0) return null; // a look
             if (msg.iovlen > 1024) return fail(.MSGSIZE);
             var taken: ?*Rights = null;
-            const rc = if (flags & msg_waitall != 0)
-                readAll(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0, &taken)
-            else
-                readVectors(s, slot, msg.iov, msg.iovlen, flags & msg_dontwait != 0, &taken);
+            const rc = readVectors(s, slot, msg.iov, msg.iovlen, .{
+                .dontwait = flags & msg_dontwait != 0,
+                .waitall = flags & msg_waitall != 0,
+                .receive = true,
+            }, &taken);
             if (@as(i64, @bitCast(rc)) < 0) return rc;
             if (msg.name != 0) msg.namelen = 0;
             // Linux reports `MSG_CMSG_CLOEXEC` back if it was asked for.
@@ -1518,7 +1725,10 @@ fn socketOption(slot: *Slot, number: u64, a: *const [6]u64) ?u64 {
             if (a[1] != 1) return fail(.OPNOTSUPP); // not SOL_SOCKET
             if (a[2] == 17) return peerCredentials(slot, a[3], a[4]); // SO_PEERCRED
             const value: i32 = switch (a[2]) {
-                4 => 0, // SO_ERROR
+                4 => blk: { // SO_ERROR: said once
+                    if (slot.kind != .pair) break :blk 0;
+                    break :blk if (takeError(slot.object)) |e| @backingInt(e) else 0;
+                },
                 3 => sock_stream, // SO_TYPE
                 39 => af_unix, // SO_DOMAIN
                 7, 8 => pipe_bytes, // SO_SNDBUF, SO_RCVBUF
@@ -1607,6 +1817,7 @@ fn dropEnd(reads: u8, writes: u8) void {
     if (r.readers == 0 and r.writers == 0) r.* = .{};
     const w = &pipes[writes];
     w.writers -= 1;
+    w.err = econnreset;
     if (w.readers == 0 and w.writers == 0) w.* = .{};
     touchedPipe(reads);
     touchedPipe(writes);
@@ -2106,8 +2317,8 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
 
 fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
     return switch (slot.kind) {
-        .pipe_write => pipeWrite(s, slot, slot.object, buf, true, false),
-        .pair => pipeWrite(s, slot, slot.out, buf, false, dontwait),
+        .pipe_write => fifoWrite(s, slot, &.{.{ .base = @intFromPtr(buf.ptr), .len = buf.len }}),
+        .pair => pairWrite(s, slot, buf, dontwait),
         .eventfd => eventWrite(s, slot, buf),
         .pipe_read, .text => fail(.BADF),
         .epoll, .timerfd => fail(.INVAL),
@@ -2119,19 +2330,27 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
 const Iovec = extern struct { base: u64, len: u64 };
 
 /// `readv`: vector by vector, stopping at the first that is short, and
-/// not waiting after the first. `writev`: as one write. Up to 4096 bytes
-/// in all go in together or not at all; a longer one goes vector by
-/// vector, each waiting for room unless the descriptor is non-blocking
+/// not waiting after the first. `writev`: a pipe's is one write
+/// (`fifoWrite`), a counter's a write for each vector. To a pair, up to
+/// 4096 bytes in all go in together; a longer one goes vector by vector,
+/// each waiting for room unless the descriptor is non-blocking
 /// or the call said not to wait (`dontwait`: a pair's `MSG_DONTWAIT`).
 fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: enum { read, write }, dontwait: bool) u64 {
+    // What cannot be read or written at all says so before its vectors
+    // are looked at.
+    if (slot.kind == .epoll or (slot.kind == .timerfd and direction == .write)) return fail(.INVAL);
+    if (slot.kind == if (direction == .read) Kind.pipe_write else .pipe_read) return fail(.BADF);
     if (count > 1024) return fail(.INVAL);
     if (count > 0 and iov_ptr == 0) return fail(.FAULT);
     const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
     const gen = slot.gen;
+    if (direction == .write and slot.kind == .pipe_write) return fifoWrite(s, slot, iov);
     if (direction == .write) {
         var all: u64 = 0;
         for (iov) |v| all +|= v.len;
-        if (all <= pipe_atomic_bytes) {
+        if (all == 0 and slot.kind == .pair) return 0;
+        // Not a counter's: Linux writes each of its vectors by itself.
+        if (all <= pipe_atomic_bytes and slot.kind != .eventfd) {
             var joined: [pipe_atomic_bytes]u8 = undefined;
             var at: usize = 0;
             for (iov) |v| {
@@ -2146,8 +2365,27 @@ fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: e
     // stops at a message that holds some, and closes them.
     if (direction == .read and slot.kind == .pair) {
         var taken: ?*Rights = null;
-        const rc = readVectors(s, slot, iov_ptr, count, dontwait, &taken);
+        const rc = readVectors(s, slot, iov_ptr, count, .{ .dontwait = dontwait }, &taken);
         if (taken) |r| dropRights(s, r);
+        return rc;
+    }
+    // A counter's or a timer's 8 bytes go over the vectors as they come,
+    // as Linux's: it is their sum that must be 8.
+    if (direction == .read and (slot.kind == .eventfd or slot.kind == .timerfd)) {
+        var all: u64 = 0;
+        for (iov) |v| all +|= v.len;
+        if (all == 0) return 0;
+        var value: [8]u8 = undefined;
+        const rc = read(s, slot, value[0..@min(all, 8)], dontwait);
+        if (@as(i64, @bitCast(rc)) < 0) return rc;
+        var at: usize = 0;
+        for (iov) |v| {
+            const n = @min(v.len, 8 - at);
+            if (n == 0) continue;
+            const buf = userBytes(v.base, n) orelse return fail(.FAULT);
+            @memcpy(buf, value[at..][0..n]);
+            at += n;
+        }
         return rc;
     }
     var total: u64 = 0;
@@ -2329,8 +2567,9 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
         },
         .pipe_write => {
             const p = &pipes[slot.object];
-            // No reader: an error, and writable (the write fails at once).
-            if (p.readers == 0) m |= poll_err | poll_out | wrnorm else if (pipe_bytes - p.len >= pipe_atomic_bytes) m |= poll_out | wrnorm;
+            // Writable while it has a page free, whoever reads it.
+            if (p.readers == 0) m |= poll_err;
+            if (!p.pagesFull()) m |= poll_out | wrnorm;
         },
         .pair => {
             const in = &pipes[slot.object];
@@ -2341,19 +2580,21 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
             if (in.len > 0 or in_over) m |= poll_in | rdnorm;
             if (in_over) m |= poll_rdhup;
             if (in_over and out_over) m |= poll_hup;
+            if (in.err != 0) m |= poll_err;
             // Writable while no more than a quarter is in use, as
             // Linux's, or when a write would fail at once.
             if (out_over or out.len * 4 <= pipe_bytes) m |= poll_out | wrnorm;
         },
         .eventfd => {
             const value = counters[slot.object].value;
-            if (value > 0) m |= poll_in | rdnorm;
-            if (value < counter_max) m |= poll_out | wrnorm;
+            // These two alone, as Linux's: no `POLLRDNORM`, no `POLLWRNORM`.
+            if (value > 0) m |= poll_in;
+            if (value < counter_max) m |= poll_out;
         },
         .timerfd => {
             const t = &timers[slot.object];
             _ = t.settle(s);
-            if (t.ticks > 0) m |= poll_in | rdnorm;
+            if (t.ticks > 0) m |= poll_in;
         },
         // Listening: a connection to accept. Otherwise, as Linux's, an
         // unconnected stream socket is writable and hung up.
@@ -2380,8 +2621,12 @@ pub fn isEpoll(fd: i32) bool {
 
 const epoll_et: u32 = 1 << 31;
 const epoll_oneshot: u32 = 1 << 30;
-/// `EPOLLWAKEUP`, `EPOLLEXCLUSIVE`: accepted, change nothing here.
-const epoll_ignored: u32 = (1 << 29) | (1 << 28);
+/// `EPOLLWAKEUP`: accepted, changes nothing here.
+const epoll_wakeup: u32 = 1 << 29;
+/// `EPOLLEXCLUSIVE`: here too it wakes every set, which Linux may; what it
+/// may be combined with is checked.
+const epoll_exclusive: u32 = 1 << 28;
+const epoll_exclusive_with: u32 = poll_in | poll_out | poll_err | poll_hup | epoll_wakeup | epoll_et | epoll_exclusive;
 /// What is always reported, asked for or not.
 const epoll_always: u32 = poll_err | poll_hup;
 
@@ -2403,8 +2648,8 @@ fn epollCreate(s: *Sim, flags: u32) ?u64 {
 }
 
 fn epollCtl(s: *Sim, slot: *Slot, op: u32, fd: i32, event_ptr: u64) ?u64 {
-    if (slot.kind != .epoll) return fail(.INVAL);
-    const e = &epolls[slot.object];
+    // The order of Linux's checks: the event, the target, then the set.
+    if (op != 2 and event_ptr == 0) return fail(.FAULT);
     // What may be in a set: a socket, a pipe, an eventfd, a timerfd.
     switch (sysemu.descriptorKind(s, fd)) {
         .real => return null,
@@ -2412,6 +2657,8 @@ fn epollCtl(s: *Sim, slot: *Slot, op: u32, fd: i32, event_ptr: u64) ?u64 {
         .file => return fail(.PERM),
         .pollable => {},
     }
+    if (slot.kind != .epoll) return fail(.INVAL);
+    const e = &epolls[slot.object];
     // Itself: Linux says EINVAL. Another set: nesting is not emulated.
     if (slotOf(fd)) |other| if (other.kind == .epoll) return if (other.object == slot.object) fail(.INVAL) else null;
     const at: ?usize = for (e.entries[0..e.len], 0..) |entry, i| {
@@ -2419,9 +2666,11 @@ fn epollCtl(s: *Sim, slot: *Slot, op: u32, fd: i32, event_ptr: u64) ?u64 {
     } else null;
     switch (op) {
         1, 3 => { // EPOLL_CTL_ADD, EPOLL_CTL_MOD
-            if (event_ptr == 0) return fail(.FAULT);
             const ev: *const EpollEvent = @ptrFromInt(event_ptr);
-            const entry: Entry = .{ .fd = fd, .events = ev.events & ~epoll_ignored, .data = ev.data };
+            const entry: Entry = .{ .fd = fd, .events = ev.events & ~epoll_wakeup, .data = ev.data };
+            // Exclusive: only as it is added, with few other flags, and
+            // never changed after.
+            if (ev.events & epoll_exclusive != 0 and (op == 3 or ev.events & ~epoll_exclusive_with != 0)) return fail(.INVAL);
             if (op == 1) {
                 if (at != null) return fail(.EXIST);
                 if (e.len == interest_max) {
@@ -2431,7 +2680,9 @@ fn epollCtl(s: *Sim, slot: *Slot, op: u32, fd: i32, event_ptr: u64) ?u64 {
                 e.entries[e.len] = entry;
                 e.len += 1;
             } else {
-                e.entries[at orelse return fail(.NOENT)] = entry;
+                const i = at orelse return fail(.NOENT);
+                if (e.entries[i].events & epoll_exclusive != 0) return fail(.INVAL);
+                e.entries[i] = entry;
             }
             // A waiter sees the new interest.
             s.wakeNetwork();
@@ -2477,9 +2728,10 @@ fn epollWait(s: *Sim, slot: *Slot, events_ptr: u64, max_events: u64, deadline: ?
                 entry.expiries = count;
             }
             if (entry.disabled or n == out_events.len) continue;
-            var ready = mask & ((entry.events & 0xFFFF) | epoll_always);
-            if (entry.events & epoll_et != 0) ready &= entry.armed;
+            const ready = mask & ((entry.events & 0xFFFF) | epoll_always);
             if (ready == 0) continue;
+            // One edge, and all that is ready is reported, as Linux's.
+            if (entry.events & epoll_et != 0 and ready & entry.armed == 0) continue;
             entry.armed &= ~ready;
             if (entry.events & epoll_oneshot != 0) entry.disabled = true;
             out_events[n] = .{ .events = ready, .data = entry.data };

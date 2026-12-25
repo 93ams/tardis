@@ -5,6 +5,37 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 198 (core: pipes, pairs, events, timers, epoll and futexes against the Linux kernel; plan4.md M4)
+
+System-call mode's own objects had no differential test: files and IPv4 sockets were compared with the kernel (revisions 75 and 81), these were written from its documentation. Random sequences of calls now run in both and are compared call by call, and every difference found is fixed.
+
+**Fixed**, each a difference from Linux:
+- **A pipe is 16 buffers of 4096 bytes**, not 64 KiB: small writes that do not fit in one page together fill it early, and a page is free only once all of it is read. A program that fills a pipe with 3,000-byte messages is stopped after 16, where it was after 21. A `writev` is one write, laid out as one.
+- **`ECONNRESET`** when the other end of a pair or a named Unix-domain connection closed with bytes unread, or its listener closed before it accepted: once, from a read, `SO_ERROR` or as `POLLERR`. It was listed as a divergence.
+- **An edge-triggered `epoll` report** holds everything ready, not only what changed; a write that finds a pipe full is an edge for its reader.
+- **`recvmsg` and `readv` of a message with descriptors** fill as many buffers as the message has bytes for. They stopped after the first buffer.
+- **An error waits for its call.** `recvmmsg` on a pair says one that is waiting before any data, and keeps a later message's; a `send` that waited when the other end closed with bytes unread says `ECONNRESET`.
+- The vectors of a pipe's `writev` are copied as the call begins: the program may change its own while it waits.
+- `sendmsg` with descriptors on a socket that another task closes meanwhile is `EBADF`. It wrote into whichever pipe came first.
+- A `recv` of no bytes waits, or fails with `EAGAIN`, when there are none; a `send` of none to a closed end is `EPIPE`.
+- `poll` of an eventfd or a timer no longer sets `POLLRDNORM` and `POLLWRNORM`; a full pipe with no reader is `POLLERR` alone.
+- `readv` of an eventfd or a timer counts its buffers together; `writev` of an eventfd writes each by itself; `lseek` of an eventfd, a timer or an epoll set is 0.
+- `epoll_ctl` looks at the target before the set (`EBADF`, `EPERM` before `EINVAL`); `EPOLLEXCLUSIVE` with flags it does not go with, or changed after, is `EINVAL`.
+- `futex`: a bitset of nothing, a negative count to requeue and an unaligned second address are `EINVAL`; `FUTEX_UNLOCK_PI` says `EPERM` before it says the address is unaligned.
+
+**Not compared:**
+- Calls that wait: every descriptor in the random test is non-blocking, on one thread. Eight scenarios of calls that wait run in the simulator only, with the answers Linux gave when they were written. A futex another thread waits on is not compared either; a requeue still wakes instead of moving.
+- `recvmmsg` of an IPv4 socket still looks at the data before an error kept for it, where Linux says the error first.
+- What the emulator is known to do differently, listed at the top of the test: an extra edge-triggered report, a descriptor that leaves an epoll set before its last duplicate closes, a pair's 64 KiB.
+
+**Evidence** (`src/tests/sysfd_diff_test.zig`): two batches of 50,000 sequences of 48 calls agree with Linux 6.18, and 100,000 sequences of 24 futex calls; 50,000 of each again after the review's fixes. The suite runs 5,000 of each. The test fails if it compared fewer sequences, or if full pipes and resets become rare in them.
+
+**Review** (a fresh reviewer, on the diff, with experiments on both sides). It looked where the random test cannot, at calls that wait, and found seven problems, all fixed and tested:
+- in the new code: two writers waiting on two full pipes woke each other for ever, and time never passed; a program that changed its vectors during a `writev` made the simulator panic; a bad vector lost the pages before it; a write that found a pipe full re-armed the edge but woke nobody;
+- from before: the `sendmsg` that wrote into another pipe; the two errors that did not wait for their call.
+
+**Verified** on the final sources. Windows: the full suite, plain and with `-Dsec`. Linux 6.18 (WSL): all 43 test binaries, built plain and with `-Dsec`, each run with and without the system-call trap: 815 and 800 tests passed, none failed. Not run: release builds, and the SQLite, CPython and Rust programs.
+
 ## Revision 196 (core: verdicts with bounded preemptions; plan4.md M2 and P4)
 
 `exhaustive` said whether a search was complete, and left the reader to work out what that proves. A preemption point at every simulated operation also filled `depth_max` before anything interesting happened.

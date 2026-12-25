@@ -5923,6 +5923,7 @@ test {
     _ = @import("tests/syscall_test.zig");
     _ = @import("tests/sysmode_test.zig");
     _ = @import("tests/sysnet_diff_test.zig");
+    _ = @import("tests/sysfd_diff_test.zig");
     _ = @import("tests/tsc_test.zig");
     _ = @import("tests/diff_fs_test.zig");
     _ = @import("tests/self_fuzz_test.zig");

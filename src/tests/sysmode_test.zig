@@ -1780,10 +1780,16 @@ fn pipes(env: *Env) !void {
     var pending: i32 = 0;
     _ = try ok(sys(.ioctl, r, 0x541B, @intFromPtr(&pending), 0)); // FIONREAD
     try testing.expectEqual(@as(i32, 65536), pending);
-    // A small write is all or nothing: one byte of room is no room for two.
+    // A page is free once all of it is read: a byte less makes no room,
+    // and the last byte makes room for any write up to a page, which
+    // takes the whole page however small it is.
+    _ = try ok(sys(.read, r, @intFromPtr(&back), 4095, 0));
+    try testing.expectEqual(@as(isize, eagain), sys(.write, w, @intFromPtr(&block), 1, 0));
     _ = try ok(sys(.read, r, @intFromPtr(&back), 1, 0));
-    try testing.expectEqual(@as(isize, eagain), sys(.write, w, @intFromPtr(&block), 2, 0));
-    try testing.expectEqual(@as(usize, 1), try ok(sys(.write, w, @intFromPtr(&block), 1, 0)));
+    try testing.expectEqual(@as(usize, 100), try ok(sys(.write, w, @intFromPtr(&block), 100, 0)));
+    // One that fits in what is left of that page joins it, another not.
+    try testing.expectEqual(@as(isize, eagain), sys(.write, w, @intFromPtr(&block), 4000, 0));
+    try testing.expectEqual(@as(usize, 3996), try ok(sys(.write, w, @intFromPtr(&block), 3996, 0)));
 
     // The writer closes: what is in the pipe is read, then the end.
     _ = try ok(sys(.close, w, 0, 0, 0));
@@ -4625,9 +4631,11 @@ fn unixSockets(env: *Env) !void {
     try testing.expectEqual(@as(isize, 0), sys(.poll, @intFromPtr(&p), 1, 0, 0));
     const waiting = try unixConnected("/srv.sock");
     try testing.expectEqual(@as(isize, 1), sys(.poll, @intFromPtr(&p), 1, 0, 0));
-    // Closed with that connection not accepted: its client reads the end.
+    // Closed with that connection not accepted: its client reads a reset,
+    // once, then the end.
     close(srv);
     var byte: [1]u8 = undefined;
+    try testing.expectEqual(errOf(.CONNRESET), sys(.read, waiting, @intFromPtr(&byte), 1, 0));
     try testing.expectEqual(@as(isize, 0), sys(.read, waiting, @intFromPtr(&byte), 1, 0));
     close(waiting);
     // No listener at the path now.
