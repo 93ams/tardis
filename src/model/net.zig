@@ -401,7 +401,7 @@ pub const Net = struct {
         const s = &net.sockets[slot];
         assert(s.kind == .listener);
         for (s.backlog[0..s.backlog_len]) |sv| {
-            if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns + drawLatency(d, o));
+            if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns + drawLatency(d, o, now_ns));
             net.release(sv);
         }
         s.backlog_len = 0;
@@ -477,8 +477,22 @@ pub const Net = struct {
     // ------------------------------------------------------------------
     // Delivery
 
-    fn drawLatency(d: *decide.Decider, o: Options) u64 {
-        return d.range(.net, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
+    /// Calls `f` with each time at which something already sent arrives or
+    /// a connection fails by itself.
+    pub fn eachDue(net: *const Net, ctx: anytype, comptime f: fn (@TypeOf(ctx), u64) void) void {
+        for (net.live()) |*s| {
+            if (s.kind == .free) continue;
+            for (0..s.seg_len) |k| {
+                const seg = &s.segs[(s.seg_head + k) % s.segs.len];
+                if (!seg.held) f(ctx, seg.deliver_at);
+            }
+            if (s.fault != .none) f(ctx, s.fault_at);
+            if (s.rto_at != 0) f(ctx, s.rto_at);
+        }
+    }
+
+    fn drawLatency(d: *decide.Decider, o: Options, now_ns: u64) u64 {
+        return d.latency(.net, now_ns, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
     }
 
     /// Moves delivered segments of `slot`'s receive ring into the readable
@@ -649,7 +663,7 @@ pub const Net = struct {
         if (held and s.rto_at == 0) s.rto_at = now_ns + o.retransmit_timeout_ns;
         var at: u64 = std.math.maxInt(u64);
         if (!held) {
-            at = @max(now_ns + drawLatency(d, o), ps.last_deliver_at);
+            at = @max(now_ns + drawLatency(d, o, now_ns), ps.last_deliver_at);
             ps.last_deliver_at = at;
         }
         const idx = (ps.seg_head + ps.seg_len) % ps.segs.len;
@@ -660,7 +674,7 @@ pub const Net = struct {
         // peer resets itself and answers with RST (RFC 1122 4.2.2.13).
         if (len > 0 and !held and ps.shut_recv and ps.shut_send) {
             net.setFault(p, .reset, at);
-            net.resetFromPeer(slot, at + drawLatency(d, o));
+            net.resetFromPeer(slot, at + drawLatency(d, o, at));
         }
     }
 
@@ -687,7 +701,7 @@ pub const Net = struct {
     /// Resets both ends of the connection (random RST injection).
     pub fn resetConnection(net: *Net, slot: u16, now_ns: u64, d: *decide.Decider, o: Options) void {
         net.setFault(slot, .reset, now_ns);
-        if (net.peerOf(slot)) |p| net.resetFromPeer(p, now_ns + drawLatency(d, o));
+        if (net.peerOf(slot)) |p| net.resetFromPeer(p, now_ns + drawLatency(d, o, now_ns));
     }
 
     pub fn shutdownSend(net: *Net, slot: u16, now_ns: u64, d: *decide.Decider, o: Options) void {
@@ -707,7 +721,7 @@ pub const Net = struct {
             .listener => {
                 // Un-accepted connections are reset.
                 for (s.backlog[0..s.backlog_len]) |sv| {
-                    if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns + drawLatency(d, o));
+                    if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns + drawLatency(d, o, now_ns));
                     net.release(sv);
                 }
                 s.backlog_len = 0;
@@ -717,7 +731,7 @@ pub const Net = struct {
                 const unread = s.rx_len > 0;
                 if (unread or activeFault(s, now_ns) != null) {
                     // RST: the peer loses whatever is still in flight.
-                    net.resetFromPeer(p, now_ns + drawLatency(d, o));
+                    net.resetFromPeer(p, now_ns + drawLatency(d, o, now_ns));
                 } else if (!s.shut_send) {
                     net.commit(slot, 0, true, now_ns, d, o);
                 }
@@ -736,10 +750,10 @@ pub const Net = struct {
             if (s.kind == .stream) {
                 if (net.peerOf(slot)) |p| {
                     if (net.sockets[p].node != node) {
-                        if (d.chance(.net, o.blackhole_ppm)) {
+                        if (d.chanceOf(.net, .blackhole, o.blackhole_ppm)) {
                             net.setFault(p, .timed_out, now_ns + o.blackhole_timeout_ns);
                         } else {
-                            net.resetFromPeer(p, now_ns + drawLatency(d, o));
+                            net.resetFromPeer(p, now_ns + drawLatency(d, o, now_ns));
                         }
                     }
                 }
@@ -770,7 +784,7 @@ pub const Net = struct {
                 if (up) {
                     if (!seg.held) continue;
                     seg.held = false;
-                    seg.deliver_at = @max(now_ns + drawLatency(d, o), s.last_deliver_at);
+                    seg.deliver_at = @max(now_ns + drawLatency(d, o, now_ns), s.last_deliver_at);
                     s.last_deliver_at = seg.deliver_at;
                 } else {
                     seg.held = true;
@@ -865,7 +879,7 @@ pub const Net = struct {
             ds.rx_len += @intCast(data.len);
             ds.segs[ds.seg_len] = .{
                 .len = @intCast(data.len),
-                .deliver_at = now_ns + drawLatency(d, o),
+                .deliver_at = now_ns + drawLatency(d, o, now_ns),
                 .held = false,
                 .fin = false,
                 .src_node = ss.node,

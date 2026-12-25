@@ -191,6 +191,10 @@ Two other entry points:
   combination of the first decisions instead of sampling them. With
   `.reduce = true` it skips orders of steps that cannot differ; read the
   assumption on `ExhaustiveOptions.reduce` first.
+- `tardis.verify(gpa, body, options, .{})` runs such a search and says what
+  it shows: proved within its bounds, disproved with a replay token, or
+  what was left out ([guide](docs/guide.md#verdicts)). For small
+  configurations; experimental.
 
 ## Choosing a mode
 

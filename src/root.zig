@@ -171,6 +171,10 @@ pub const FaultOptions = fault.FaultOptions;
 pub const Limits = Sim.Limits;
 pub const Schedule = Sim.Schedule;
 pub const Ppm = decide.Ppm;
+/// What a draw decides (`Verdict.Counterexample.uses`,
+/// `ExhaustiveResult.unenumerated_classes`). Experimental
+/// (docs/stability.md).
+pub const DrawClass = decide.DrawClass;
 pub const Generator = fuzz.Generator;
 pub const NodeId = net.NodeId;
 
@@ -456,6 +460,18 @@ pub const Options = struct {
     pct_steps: u32 = 0,
     /// Probability that `io.async` runs the task inline.
     async_inline_ppm: Ppm = 200_000,
+    /// Draw each latency of a file operation or a message from a few
+    /// classes, not from its whole range: the least, the greatest, and one
+    /// just before, at and just after each time something is already due (a
+    /// task's deadline, a message's arrival, a connection's fault). For
+    /// `exhaustive` and `verify`, which cannot enumerate a range: with the
+    /// classes a search covers those latencies and says nothing of the
+    /// ones between. `outcomes_max` does not apply to them: each thing due
+    /// adds three. A replay token holds only under the setting it was
+    /// found with. Under it no step that draws a latency commutes with
+    /// another (`ExhaustiveOptions.reduce`). Experimental
+    /// (docs/stability.md).
+    latency_classes: bool = false,
     /// Draw a random subset of fault classes per iteration.
     swarm: bool = true,
     faults: FaultOptions = .{},
@@ -1065,6 +1081,7 @@ fn simConfig(o: Options) Sim.Config {
         .pct_depth = o.pct_depth,
         .pct_steps = o.pct_steps,
         .async_inline_ppm = o.async_inline_ppm,
+        .latency_classes = o.latency_classes,
         .swarm = o.swarm,
         .trap_syscalls = o.mode == .syscalls or (o.trap_syscalls orelse trapSyscallsFromEnv()),
         .emulate_syscalls = o.mode == .syscalls,
@@ -4743,9 +4760,31 @@ pub const ExhaustiveOptions = struct {
     /// so two executions merge when they did the same things in another
     /// order. Same assumption as `reduce`, which it goes beyond (not only
     /// adjacent steps): a history recorded through `Env.linRecorder` is
-    /// part of the state compared, one in test memory is not. With a
+    /// part of the state compared, one in test memory is not. After a store
+    /// weaker than `.seq_cst` (`tardis.atomic`) nothing in that execution
+    /// merges: which tasks have seen it is not compared. With a
     /// security layer attached nothing merges. Experimental (docs/stability.md).
     merge: bool = false,
+    /// The most preemptions an execution takes: a task stopped at a
+    /// simulated operation where it could have gone on. Null: they are
+    /// decisions like any other. With a number, a point where no preemption
+    /// is taken does not count towards `depth_max`, a preemption taken
+    /// does, and every task may be picked at every scheduling choice,
+    /// however many there are (`outcomes_max` does not apply to it). What
+    /// the scheduler picks where a task blocks is not a preemption and is
+    /// always enumerated. Most ordering bugs need one or two. For a fixed
+    /// number, the executions grow as a power of the length of the run,
+    /// not exponentially. Not with `reduce`: the order it keeps of two
+    /// steps may need a preemption more than the one it leaves out.
+    /// Experimental (docs/stability.md).
+    preemptions_max: ?u16 = null,
+    /// The most faults an execution takes: draws that are yes or no, of a
+    /// fault rate, of `Env.allocator` out of memory, of a rule's chance.
+    /// Null: decisions like any other. With a number, a fault not taken
+    /// does not count towards `depth_max`. What a crash keeps, and what
+    /// chaos does, are not counted here and stay enumerated. Not with
+    /// `reduce`. Experimental (docs/stability.md).
+    faults_max: ?u16 = null,
     persona: Persona = .linux_ext4,
     seed: u64 = 0,
 };
@@ -4754,11 +4793,14 @@ pub const ExhaustiveOptions = struct {
 /// enumerate, and whether the result is complete within its bounds.
 pub const ExhaustiveResult = struct {
     executions: u32 = 0,
-    /// The most branchable decisions any execution made.
+    /// The most branchable decisions any execution made (those that count
+    /// towards `depth_max`).
     depth_seen: u32 = 0,
     /// Draws inside the depth window that could not be enumerated: raw
     /// values (`fuzz`, `random`) and draws wider than `outcomes_max`.
     unenumerated: u32 = 0,
+    /// What those draws decide (not counted: draws past `draws_max`).
+    unenumerated_classes: std.EnumSet(DrawClass) = .empty,
     /// Some execution made a draw past the window, which took its benign
     /// value: more than `depth_max` branchable decisions, or a raw or wide
     /// draw after the `depth_max`-th, or more draws than `draws_max`. When
@@ -4766,6 +4808,14 @@ pub const ExhaustiveResult = struct {
     /// (revision 173: a raw or wide draw right after the window used to
     /// leave it false).
     depth_bounded: bool = false,
+    /// `preemptions_max` left something out: an execution that had taken
+    /// that many could have taken another. When false, and the search is
+    /// `complete` and not `depth_bounded`, no schedule was left out.
+    preemption_bounded: bool = false,
+    /// The same for `faults_max`.
+    fault_bounded: bool = false,
+    /// `executions_max` was reached with executions left to run.
+    truncated: bool = false,
     /// Executions that say nothing either way about the code under test:
     /// one that ended on a stray system call (not extended past it), one
     /// whose oracle ran out of budget (`error.LinearizabilityUnknown`), and
@@ -4794,6 +4844,9 @@ pub const ExhaustiveResult = struct {
     /// `reduce`, "was run" includes "or differs from one that was run only
     /// in the order of commuting steps"; when `depth_bounded` is also
     /// true, the two orders may put different decisions past the bound.
+    /// With `preemptions_max` or `faults_max`, "every combination" is
+    /// every one with at most that many (`preemption_bounded`,
+    /// `fault_bounded`).
     complete: bool = false,
     /// The first failing execution, if any (exploration stops there).
     /// `error.NonDeterministic` when an execution did not repeat: a child
@@ -4843,6 +4896,75 @@ fn domainHash(h: u64, d: decide.Domain) u64 {
     return decide.mix(decide.mix(h, d.key), @as(u64, @backingInt(d.kind)) << 56 ^ d.outcomes);
 }
 
+/// Where in its bounds an execution is after some of its draws: the
+/// decisions that count towards `depth_max`, and the preemptions and
+/// faults taken against their own bounds.
+const Window = struct {
+    depth: u32 = 0,
+    preemptions: u32 = 0,
+    faults: u32 = 0,
+
+    const Use = enum {
+        /// One outcome: nothing to choose.
+        fixed,
+        /// Cannot be enumerated.
+        wide,
+        /// Each outcome is an alternative.
+        choice,
+        preemption,
+        fault,
+    };
+
+    fn use(x: *const ExhaustiveOptions, d: decide.Domain) Use {
+        if (d.kind == .raw) return .wide;
+        if (d.outcomes < 2) return .fixed;
+        if (d.kind == .preempt and x.preemptions_max != null) return .preemption;
+        if (d.isFault() and x.faults_max != null) return .fault;
+        if (d.kind == .pick and x.preemptions_max != null) return .choice;
+        if (d.kind == .latency) return .choice;
+        return if (d.outcomes > x.outcomes_max) .wide else .choice;
+    }
+
+    fn pass(w: *Window, x: *const ExhaustiveOptions, d: decide.Domain) void {
+        switch (use(x, d)) {
+            .fixed, .wide => {},
+            .choice => w.depth += 1,
+            .preemption => if (d.outcome != 0) {
+                w.depth += 1;
+                w.preemptions += 1;
+            },
+            .fault => if (d.outcome != 0) {
+                w.depth += 1;
+                w.faults += 1;
+            },
+        }
+    }
+
+    /// Whatever may still be done after `other` may be done after `w`.
+    fn covers(w: Window, other: Window) bool {
+        return w.depth <= other.depth and w.preemptions <= other.preemptions and w.faults <= other.faults;
+    }
+};
+
+test "a state is merged only into one reached with as much of every bound left" {
+    const x: ExhaustiveOptions = .{ .preemptions_max = 2, .faults_max = 2 };
+    const preempted: decide.Domain = .{ .key = 1, .kind = .preempt, .outcomes = 2, .outcome = 1, .stream = .schedule };
+    const failed: decide.Domain = .{ .key = 2, .kind = .chance, .outcomes = 2, .outcome = 1, .stream = .fault };
+    var a: Window = .{};
+    var b: Window = .{};
+    a.pass(&x, preempted);
+    b.pass(&x, failed);
+    // As deep as each other, and neither may do all the other may.
+    try std.testing.expectEqual(a.depth, b.depth);
+    try std.testing.expect(!a.covers(b) and !b.covers(a) and a.covers(a));
+    // What is not taken uses nothing; without a bound it is a decision.
+    var none: Window = .{};
+    none.pass(&x, .{ .key = 1, .kind = .preempt, .outcomes = 2, .outcome = 0, .stream = .schedule });
+    try std.testing.expectEqual(Window{}, none);
+    none.pass(&.{}, .{ .key = 1, .kind = .preempt, .outcomes = 2, .outcome = 0, .stream = .schedule });
+    try std.testing.expectEqual(@as(u32, 1), none.depth);
+}
+
 /// Runs every execution of `body` that differs in the outcomes of its
 /// first `depth_max` branchable decisions (scheduling choices, `chance`
 /// faults, booleans, small `uniform`s), depth first. Unforced decisions
@@ -4850,17 +4972,30 @@ fn domainHash(h: u64, d: decide.Domain) u64 {
 /// outcomes forced on its prefix; children only vary decisions after the
 /// parent's last forced one, so each execution runs once. This is
 /// stateless model checking (no snapshots): each execution replays from
-/// the start. `ExhaustiveOptions.reduce` and `merge` prune it.
+/// the start. `ExhaustiveOptions.reduce` and `merge` prune it;
+/// `preemptions_max` and `faults_max` bound it further.
+/// `error.ReduceWithBound`: `reduce` with one of those two.
 pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: ExhaustiveOptions) !ExhaustiveResult {
-    var result: ExhaustiveResult = .{};
+    const s = try exhaustiveSim(gpa, options);
+    defer s.destroy();
+    return exhaustiveOn(gpa, s, body, options, x, null);
+}
+
+fn exhaustiveSim(gpa: Allocator, options: Options) !*Sim {
     var config = simConfig(options);
     // What is enumerated is the random schedule's choice at each point;
     // priorities drawn from a million values would all be benign.
     config.schedule = .random;
     const s = try Sim.create(gpa, config);
-    defer s.destroy();
     applySetup(s, options);
     s.config.report = false;
+    return s;
+}
+
+/// `failing`: given the failing execution's forced decisions, sorted.
+fn exhaustiveOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, x: ExhaustiveOptions, failing: ?*std.ArrayList(decide.Forced)) !ExhaustiveResult {
+    if (x.reduce and (x.preemptions_max != null or x.faults_max != null)) return error.ReduceWithBound;
+    var result: ExhaustiveResult = .{};
     // `Options.prime`'s run, before any log is installed: its draws are not
     // the first execution's, which its children must repeat (revision 174).
     if (s.config.prime) primeRun(s, body, x.persona);
@@ -4873,8 +5008,8 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
     defer gpa.free(point_buf);
     const node_hashes = try gpa.alloc(u64, if (x.merge) options.nodes else 0);
     defer gpa.free(node_hashes);
-    // A state's hash, and the fewest decisions made on a way to it.
-    var states: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    // A state's hash, and what was used of the bounds on a way to it.
+    var states: std.AutoHashMapUnmanaged(u64, Window) = .empty;
     defer states.deinit(gpa);
 
     // A child must make its parent's first `prefix_len` draws again, the
@@ -4889,12 +5024,11 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
     // Only forced decisions keep a value; every other draw is benign (0).
     const keep = try gpa.alloc(u64, x.depth_max);
     defer gpa.free(keep);
-    var truncated = false;
 
     while (stack.pop()) |node| {
         defer gpa.free(node.forced);
         if (result.executions == x.executions_max) {
-            truncated = true;
+            result.truncated = true;
             break;
         }
         var log = decide.DomainLog.init(log_buf);
@@ -4907,7 +5041,9 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
         var history = Sim.History.init(node_hashes, point_buf);
         s.step_log = if (x.reduce) &steps else null;
         s.history = if (x.merge) &history else null;
-        const out = runOnce(s, body, x.seed, x.persona, result.executions, options.leak_check);
+        // Every execution is iteration 0, as a replay of its token is: a
+        // body may read `env.iteration` (revision 196).
+        const out = runOnce(s, body, x.seed, x.persona, 0, options.leak_check);
         s.domain_log = null;
         s.step_log = null;
         s.history = null;
@@ -4935,7 +5071,7 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
             const every = options.determinism_check_every;
             if (every != 0 and result.executions % every == 0) {
                 s.rerun = true;
-                const again = runOnce(s, body, x.seed, x.persona, result.executions, options.leak_check);
+                const again = runOnce(s, body, x.seed, x.persona, 0, options.leak_check);
                 s.rerun = false;
                 if (again.trace_hash != out.trace_hash) break :repeats false;
             }
@@ -4952,6 +5088,7 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
             noteInconclusive(&result, err, x, keys, node.forced);
         } else if (out.result) |_| {} else |err| {
             result.failure = err;
+            if (failing) |f| try f.appendSlice(gpa, node.forced);
             if (shrink.formatToken(&result.token_buf, @tagName(x.persona), x.seed, keys, node.forced)) |t| result.token_len = t.len;
             return result;
         }
@@ -4981,18 +5118,15 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
         // another execution reached with at least as much of the window
         // left. Earlier states of this execution are recorded as its own.
         {
-            var made: u32 = 0; // branchable decisions before the point
+            var made: Window = .{}; // before the point
             var at: usize = 0;
             for (history.slice()) |p| {
                 if (p.draws >= cut) break;
-                while (at < p.draws and at < draws.len) : (at += 1) {
-                    const d = draws[at];
-                    if (d.kind != .raw and d.outcomes >= 2 and d.outcomes <= x.outcomes_max) made += 1;
-                }
+                while (at < p.draws and at < draws.len) : (at += 1) made.pass(&x, draws[at]);
                 if (p.draws < from) continue;
-                if (made >= x.depth_max) break;
+                if (made.depth >= x.depth_max) break;
                 const entry = try states.getOrPut(gpa, p.state);
-                if (entry.found_existing and entry.value_ptr.* <= made) {
+                if (entry.found_existing and entry.value_ptr.covers(made)) {
                     cut = p.draws;
                     result.merged += 1;
                     break;
@@ -5000,22 +5134,47 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
                 entry.value_ptr.* = made;
             }
         }
-        var depth: u32 = 0;
+        var window: Window = .{};
         var prefix_hash: u64 = 0;
         for (draws, 0..) |d, i| {
             prefix_hash = domainHash(prefix_hash, d);
-            const branchable = d.kind != .raw and d.outcomes >= 2 and d.outcomes <= x.outcomes_max;
-            const inside = depth < x.depth_max;
-            if (d.kind == .raw or d.outcomes > x.outcomes_max) {
-                if (!inside) {
-                    // Past the window: it took its benign value only.
+            const before = window;
+            window.pass(&x, d);
+            const inside = before.depth < x.depth_max;
+            switch (Window.use(&x, d)) {
+                .fixed => continue,
+                .wide => {
+                    if (!inside) {
+                        // Past the window: it took its benign value only.
+                        result.depth_bounded = true;
+                    } else if (i >= from) {
+                        result.unenumerated += 1;
+                        result.unenumerated_classes.insert(d.class);
+                    }
+                    continue;
+                },
+                .choice => if (!inside) {
                     result.depth_bounded = true;
-                } else if (i >= from) result.unenumerated += 1;
-                continue;
+                    continue;
+                },
+                .preemption, .fault => |u| {
+                    // Taken: forced by this execution, not an alternative.
+                    if (d.outcome != 0) continue;
+                    const spent, const most, const bounded = if (u == .preemption)
+                        .{ before.preemptions, x.preemptions_max.?, &result.preemption_bounded }
+                    else
+                        .{ before.faults, x.faults_max.?, &result.fault_bounded };
+                    if (spent >= most) {
+                        bounded.* = true;
+                        continue;
+                    }
+                    if (!inside) {
+                        result.depth_bounded = true;
+                        continue;
+                    }
+                },
             }
-            if (!branchable) continue;
-            depth += 1;
-            if (!inside or i < from) continue;
+            if (i < from) continue;
             if (i >= cut) {
                 result.pruned += @intCast(d.outcomes - 1);
                 continue;
@@ -5033,11 +5192,417 @@ pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, option
                 try stack.append(gpa, .{ .forced = child, .prefix_len = i + 1, .prefix_hash = prefix_hash });
             }
         }
-        result.depth_seen = @max(result.depth_seen, depth);
-        if (depth > x.depth_max) result.depth_bounded = true;
+        result.depth_seen = @max(result.depth_seen, window.depth);
     }
-    result.complete = !truncated and result.unenumerated == 0 and result.inconclusive == 0;
+    result.complete = !result.truncated and result.unenumerated == 0 and result.inconclusive == 0;
     return result;
+}
+
+// ===========================================================================
+// Verdicts (plan4.md M2)
+
+/// The version of TARDIS, as in `build.zig.zon`. Experimental
+/// (docs/stability.md).
+pub const version = "0.0.0";
+
+/// Bounds for `verify`. There is no `reduce` or `merge` here: both assume
+/// that tasks on different nodes share no memory except through the
+/// simulator, which a verdict cannot check. Experimental
+/// (docs/stability.md).
+pub const VerifyOptions = struct {
+    /// As `ExhaustiveOptions.depth_max`.
+    depth_max: u16 = 16,
+    /// As `ExhaustiveOptions.outcomes_max`.
+    outcomes_max: u32 = 4,
+    /// As `ExhaustiveOptions.preemptions_max`; null counts them towards
+    /// `depth_max` and nothing else.
+    preemptions_max: ?u16 = 2,
+    /// As `ExhaustiveOptions.faults_max`; null likewise.
+    faults_max: ?u16 = 2,
+    executions_max: u32 = 1 << 16,
+    draws_max: u32 = 4096,
+    persona: Persona = .linux_ext4,
+    seed: u64 = 0,
+    /// Names of `sometimes` assertions some execution must make true. One
+    /// that an execution reached counts without being named here; one that
+    /// no execution ever reached is known only from this list.
+    witnesses: []const []const u8 = &.{},
+};
+
+/// What `verify` found, and what it rests on. Experimental
+/// (docs/stability.md).
+pub const Verdict = struct {
+    verdict: Kind,
+    /// Why it is not `proved_within_bounds`; empty when it is, or when it
+    /// is `disproved`.
+    reasons: std.EnumSet(Reason) = .empty,
+    search: ExhaustiveResult,
+    /// With `disproved`: the failing execution.
+    counterexample: ?Counterexample = null,
+    /// `sometimes` assertions that held in some execution.
+    witnesses_hit: u32 = 0,
+    /// Those that held in none, and `VerifyOptions.witnesses` never
+    /// reached: the first `missing_max` (`witnessesMissing`).
+    missing_buf: [missing_max][]const u8 = undefined,
+    witnesses_missing: u32 = 0,
+    assumptions: Assumptions,
+
+    pub const missing_max = 32;
+
+    pub const Kind = enum {
+        /// Every execution within the bounds was run whole and passed. It
+        /// speaks of the simulated model under `assumptions`, not of the
+        /// real system.
+        proved_within_bounds,
+        /// An execution failed, and failed again when replayed.
+        disproved,
+        /// Some execution says nothing either way, or did not repeat.
+        inconclusive,
+        /// No execution failed, and something was left out (`reasons`).
+        not_refuted,
+    };
+
+    pub const Reason = enum {
+        /// `executions_max` was reached.
+        executions_max,
+        /// An execution was longer than `depth_max` or `draws_max`.
+        depth_max,
+        /// A draw had more outcomes than `outcomes_max`, or any 64-bit
+        /// value (`ExhaustiveResult.unenumerated_classes` says of what).
+        wide_draw,
+        /// `ExhaustiveResult.inconclusive` executions.
+        inconclusive_run,
+        /// An execution did not repeat (`error.NonDeterministic`), or a
+        /// failure did not come back.
+        not_deterministic,
+        /// `Options.determinism_check_every` is 0: nothing was run twice.
+        determinism_unchecked,
+        /// A `sometimes` held in no execution: the property may hold only
+        /// because the case it is about never came up.
+        witness_missing,
+        /// System-call mode: a crash dropped a task inside a system call,
+        /// so a C library's state may have passed from one execution to
+        /// the next (`droppedInCallSeed`).
+        carried_c_state,
+    };
+
+    pub const Counterexample = struct {
+        err: anyerror,
+        /// The draws it needs that are not benign, by what they decide.
+        /// What the body does itself (a crash it calls for, a fault it
+        /// injects) is not a draw and not listed.
+        uses: std.EnumSet(DrawClass) = .empty,
+        preemptions: u32 = 0,
+        faults: u32 = 0,
+        /// It reached a limit of the simulator or called something the
+        /// simulator refuses: look there first, the failure may be the
+        /// simulator's.
+        simulator_limit: bool = false,
+        token_buf: [ShrinkReport.token_bytes_max]u8 = undefined,
+        token_len: usize = 0,
+
+        /// The shrunk replay token (`TARDIS_REPLAY`, `Options.replay`);
+        /// empty when it did not fit.
+        pub fn token(c: *const Counterexample) []const u8 {
+            return c.token_buf[0..c.token_len];
+        }
+    };
+
+    /// What the verdict takes as given: the bounds, and the options that
+    /// decide what an execution can draw at all. A rate of 0 means the
+    /// fault never happens, one of 1,000,000 that it always does; any
+    /// other rate means both were run.
+    pub const Assumptions = struct {
+        tardis_version: []const u8 = version,
+        depth_max: u16,
+        outcomes_max: u32,
+        preemptions_max: ?u16,
+        faults_max: ?u16,
+        persona: Persona,
+        seed: u64,
+        nodes: u8,
+        processors: u8,
+        /// `Options.chaos` and `Options.setup` were given.
+        chaos: bool,
+        setup: bool,
+        preempt_ppm: Ppm,
+        async_inline_ppm: Ppm,
+        swarm: bool,
+        latency_classes: bool,
+        determinism_check_every: u32,
+        leak_check: bool,
+        syscall_mode: bool,
+        /// Whether a real system call would have been noticed
+        /// (`Options.trap_syscalls`).
+        syscalls_trapped: bool,
+        security_layer: bool,
+        faults: FaultOptions,
+        net: NetOptions,
+        /// What holds of every verdict.
+        always: []const []const u8 = &standing,
+
+        const standing = [_][]const u8{
+            "computing takes no time: a deadline never passes while some task could still run, so a timeout too short for the work before it is not found",
+            "the body keeps nothing in the process's memory from one execution to the next",
+            "a store weaker than seq_cst is seen late as on x86, not reordered as on ARM, and cmpxchgWeak never fails for nothing",
+            "tasks switch only at simulated operations and tardis.atomic: a data race between two of them is not explored",
+            "after a crash a file's length is the current or the durable one, never one between",
+            "liveness is checked only as far as the body's own bounds in time or steps",
+            "inputs the body does not draw are the ones it was written with",
+            "the persona's rules are taken as they are: no evidence for each is cited",
+        };
+    };
+
+    pub fn witnessesMissing(v: *const Verdict) []const []const u8 {
+        return v.missing_buf[0..@min(v.witnesses_missing, missing_max)];
+    }
+
+    /// The verdict in words, a line for each thing it says.
+    pub fn write(v: *const Verdict, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const r = &v.search;
+        const a = &v.assumptions;
+        try w.print("verdict: {t} ({d} executions, up to {d} decisions of {d})\n", .{ v.verdict, r.executions, r.depth_seen, a.depth_max });
+        if (v.counterexample) |*c| {
+            try w.print("  failed with error.{s}", .{@errorName(c.err)});
+            var it = c.uses.iterator();
+            var first = true;
+            while (it.next()) |u| : (first = false) try w.print("{s}{t}", .{ if (first) "; it needs: " else ", ", u });
+            try w.writeAll(if (first) "; it needs no fault and no unusual order\n" else "\n");
+            if (c.simulator_limit) try w.writeAll("  it reached a limit of the simulator, or a call the simulator refuses: the failure may be the simulator's\n");
+            if (c.token_len > 0) try w.print("  replay with: TARDIS_REPLAY={s}\n", .{c.token()});
+        }
+        var reasons = v.reasons.iterator();
+        while (reasons.next()) |reason| switch (reason) {
+            .executions_max => try w.writeAll("  not all run: executions_max was reached\n"),
+            .depth_max => try w.writeAll("  not whole: some execution went past depth_max or draws_max\n"),
+            .wide_draw => {
+                try w.print("  {d} draws had too many outcomes to run each, of:", .{r.unenumerated});
+                var it = r.unenumerated_classes.iterator();
+                while (it.next()) |u| try w.print(" {t}", .{u});
+                try w.writeAll(if (r.unenumerated_classes.contains(.latency) and !a.latency_classes) " (for latency: Options.latency_classes, or a fixed one)\n" else " (outcomes_max may be too small)\n");
+            },
+            .inconclusive_run => try w.print("  {d} executions say nothing, the first with error.{s}: TARDIS_REPLAY={s}\n", .{ r.inconclusive, if (r.inconclusive_error) |e| @errorName(e) else "?", r.inconclusiveToken() }),
+            .not_deterministic => try w.print("  an execution did not repeat: TARDIS_REPLAY={s}\n", .{r.token()}),
+            .determinism_unchecked => try w.writeAll("  no execution was run twice (determinism_check_every is 0)\n"),
+            .witness_missing => for (v.witnessesMissing()) |name| try w.print("  never held: sometimes(\"{s}\")\n", .{name}),
+            .carried_c_state => try w.writeAll("  a task was dropped inside a system call: a C library's state may have carried over\n"),
+        };
+        if (v.verdict == .proved_within_bounds and v.witnesses_hit == 0) try w.writeAll("  no sometimes() says that the case the property is about came up\n");
+        try w.print("  assuming: persona {t}, {d} node(s), ", .{ a.persona, a.nodes });
+        if (a.preempt_ppm == 0 and !a.security_layer) {
+            try w.writeAll("no preemption (preempt_ppm is 0), ");
+        } else if (a.preemptions_max != null and r.preemption_bounded) {
+            try w.print("at most {d} preemption(s), ", .{a.preemptions_max.?});
+        } else try w.writeAll("any preemption, ");
+        if (a.faults_max != null and r.fault_bounded) try w.print("at most {d} fault(s), ", .{a.faults_max.?}) else try w.writeAll("any of the faults the options allow, ");
+        try w.print("tardis {s}\n", .{a.tardis_version});
+        inline for (@typeInfo(FaultOptions).@"struct".field_names) |name| {
+            if (comptime !std.mem.endsWith(u8, name, "_ppm")) continue;
+            if (@field(a.faults, name) == decide.ppm_one) try w.print("  assuming: faults.{s} is 1,000,000: every operation it applies to fails, and that is not counted as a fault\n", .{name});
+        }
+        if (a.latency_classes) try w.writeAll("  assuming: a latency is the least, the greatest, or just before, at or just after something due\n");
+        if (!a.syscalls_trapped) try w.writeAll("  assuming: the code makes no real system call (trap_syscalls was off)\n");
+        for (a.always) |text| try w.print("  assuming: {s}\n", .{text});
+    }
+
+    /// The verdict as one JSON object, for a tool to keep or compare.
+    pub fn writeJson(v: *const Verdict, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const r = &v.search;
+        var j: std.json.Stringify = .{ .writer = w, .options = .{} };
+        try j.beginObject();
+        try j.objectField("verdict");
+        try j.write(v.verdict);
+        try j.objectField("reasons");
+        try writeSet(&j, v.reasons);
+        try j.objectField("counterexample");
+        if (v.counterexample) |*c| {
+            try j.beginObject();
+            try j.objectField("error");
+            try j.write(@errorName(c.err));
+            try j.objectField("uses");
+            try writeSet(&j, c.uses);
+            try j.objectField("preemptions");
+            try j.write(c.preemptions);
+            try j.objectField("faults");
+            try j.write(c.faults);
+            try j.objectField("simulator_limit");
+            try j.write(c.simulator_limit);
+            try j.objectField("token");
+            try j.write(c.token());
+            try j.endObject();
+        } else try j.write(null);
+        try j.objectField("search");
+        try j.write(.{
+            .executions = r.executions,
+            .depth_seen = r.depth_seen,
+            .unenumerated = r.unenumerated,
+            .inconclusive = r.inconclusive,
+            .preemption_bounded = r.preemption_bounded,
+            .fault_bounded = r.fault_bounded,
+        });
+        try j.objectField("unenumerated_classes");
+        try writeSet(&j, r.unenumerated_classes);
+        try j.objectField("witnesses_hit");
+        try j.write(v.witnesses_hit);
+        try j.objectField("witnesses_missing");
+        try j.write(v.witnessesMissing());
+        try j.objectField("assumptions");
+        try j.write(v.assumptions);
+        try j.endObject();
+    }
+
+    fn writeSet(j: *std.json.Stringify, set: anytype) std.Io.Writer.Error!void {
+        try j.beginArray();
+        var it = set.iterator();
+        while (it.next()) |e| try j.write(e);
+        try j.endArray();
+    }
+};
+
+/// Runs `body` on every execution within the bounds and says what that
+/// shows: `proved_within_bounds`, `disproved` with a shrunk
+/// counterexample that was run again, `inconclusive`, or `not_refuted` with
+/// the reasons it is no more. The answer is about the simulated model, within
+/// the bounds, under `Verdict.assumptions`. It is `exhaustive` with
+/// everything it left out made visible; a proof needs a small
+/// configuration (docs/guide.md, "Verdicts"), and `Options.swarm` off: the
+/// ten classes it draws are ten decisions more, and leave out only what
+/// "no fault taken" covers. `error.UnsupportedSchedule`: `Options.schedule`
+/// is `.pct`, under which the counterexample's token would not replay.
+/// Experimental (docs/stability.md).
+pub fn verify(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: VerifyOptions) !Verdict {
+    if (options.schedule != .random) return error.UnsupportedSchedule;
+    const s = try exhaustiveSim(gpa, options);
+    defer s.destroy();
+    var failing: std.ArrayList(decide.Forced) = .empty;
+    defer failing.deinit(gpa);
+    const result = try exhaustiveOn(gpa, s, body, options, .{
+        .depth_max = x.depth_max,
+        .outcomes_max = x.outcomes_max,
+        .preemptions_max = x.preemptions_max,
+        .faults_max = x.faults_max,
+        .executions_max = x.executions_max,
+        .draws_max = x.draws_max,
+        .persona = x.persona,
+        .seed = x.seed,
+    }, &failing);
+    var v: Verdict = .{
+        .verdict = .not_refuted,
+        .search = result,
+        .assumptions = .{
+            .depth_max = x.depth_max,
+            .outcomes_max = x.outcomes_max,
+            .preemptions_max = x.preemptions_max,
+            .faults_max = x.faults_max,
+            .persona = x.persona,
+            .seed = x.seed,
+            .nodes = options.nodes,
+            .processors = options.processors,
+            .chaos = options.chaos != null,
+            .setup = options.setup != null,
+            .preempt_ppm = options.preempt_ppm,
+            .async_inline_ppm = options.async_inline_ppm,
+            .swarm = options.swarm,
+            .latency_classes = options.latency_classes,
+            .determinism_check_every = options.determinism_check_every,
+            .leak_check = options.leak_check,
+            .syscall_mode = s.config.emulate_syscalls,
+            .syscalls_trapped = s.config.trap_syscalls and syscalls.supported,
+            .security_layer = s.config.security != null,
+            .faults = options.faults,
+            .net = options.net,
+        },
+    };
+    // The host could not run the body at all.
+    if (result.failure) |err| if (err == error.SyscallModeUnsupported) return err;
+
+    for (s.catalog.entries[0..s.catalog.len]) |e| {
+        if (e.kind != .sometimes) continue;
+        if (e.true_count > 0) v.witnesses_hit += 1 else noteMissing(&v, e.name);
+    }
+    for (x.witnesses) |name| {
+        const known = for (s.catalog.entries[0..s.catalog.len]) |e| {
+            if (e.kind == .sometimes and std.mem.eql(u8, e.name, name)) break true;
+        } else false;
+        if (!known) noteMissing(&v, name);
+    }
+
+    if (result.failure) |err| {
+        if (err != error.NonDeterministic) v.counterexample = try counterexample(gpa, s, body, options, x, err, failing.items);
+        if (v.counterexample != null) {
+            v.verdict = .disproved;
+        } else {
+            v.reasons.insert(.not_deterministic);
+            v.verdict = .inconclusive;
+        }
+        return v;
+    }
+    if (result.truncated) v.reasons.insert(.executions_max);
+    if (result.depth_bounded) v.reasons.insert(.depth_max);
+    // Draws past `draws_max` are `depth_max`'s.
+    if (result.unenumerated_classes.count() > 0) v.reasons.insert(.wide_draw);
+    if (result.inconclusive > 0) v.reasons.insert(.inconclusive_run);
+    if (options.determinism_check_every == 0) v.reasons.insert(.determinism_unchecked);
+    if (v.witnesses_missing > 0) v.reasons.insert(.witness_missing);
+    if (s.config.emulate_syscalls and syscalls.droppedInCallSeed() != null) v.reasons.insert(.carried_c_state);
+    v.verdict = if (result.inconclusive > 0)
+        .inconclusive
+    else if (v.reasons.count() == 0)
+        .proved_within_bounds
+    else
+        .not_refuted;
+    return v;
+}
+
+fn noteMissing(v: *Verdict, name: []const u8) void {
+    if (v.witnesses_missing < Verdict.missing_max) v.missing_buf[v.witnesses_missing] = name;
+    v.witnesses_missing += 1;
+}
+
+/// Runs the failing execution again, shrinks it (`Options.shrink`), and
+/// says what it needs. Null when it does not fail again.
+fn counterexample(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, x: VerifyOptions, target: anyerror, forced: []const decide.Forced) !?Verdict.Counterexample {
+    s.rerun = true;
+    defer s.rerun = false;
+    const keys = try gpa.alloc(u64, forced.len);
+    defer gpa.free(keys);
+    for (keys, forced) |*k, f| k.* = f.key;
+
+    const log_buf = try gpa.alloc(decide.Domain, x.draws_max);
+    defer gpa.free(log_buf);
+    var log = decide.DomainLog.init(log_buf);
+    const run = struct {
+        fn f(on: *Sim, o: *const decide.Overlay, l: ?*decide.DomainLog, leak_check: bool, vo: VerifyOptions) RunOutcome {
+            on.overlay = o;
+            on.domain_log = l;
+            defer {
+                on.overlay = null;
+                on.domain_log = null;
+            }
+            return runOnce(on, body, vo.seed, vo.persona, null, leak_check);
+        }
+    }.f;
+    const first = run(s, &.{ .keep = keys, .forced = forced }, null, options.leak_check, x);
+    if (first.result) |_| return null else |err| if (err != target) return null;
+
+    var sh = try shrink.Shrinker.init(gpa, keys, forced, if (options.shrink) options.shrink_runs_max else 0, options.shrink_decisions_max);
+    defer sh.deinit();
+    var budget: ShrinkBudget = .start(options.shrink_seconds_max, false);
+    while (sh.next()) |c| {
+        sh.result(runCandidate(s, body, x.seed, x.persona, c, target, first.finding, options.leak_check));
+        budget.tick(&sh);
+    }
+    const last = run(s, &.{ .keep = sh.keep(), .forced = sh.forcedResult() }, &log, options.leak_check, x);
+    if (last.result) |_| return null else |err| if (err != target) return null;
+    var c: Verdict.Counterexample = .{ .err = target, .simulator_limit = s.limits_hit != 0 or s.refused_calls != 0 };
+    for (log.slice()) |d| {
+        if (d.outcome == 0) continue;
+        c.uses.insert(d.class);
+        if (d.kind == .preempt) c.preemptions += 1;
+        if (d.isFault()) c.faults += 1;
+    }
+    if (shrink.formatToken(&c.token_buf, @tagName(x.persona), x.seed, sh.keep(), sh.forcedResult())) |t| c.token_len = t.len;
+    return c;
 }
 
 // ===========================================================================
@@ -5375,6 +5940,7 @@ test {
     _ = @import("tests/seed_test.zig");
     _ = @import("tests/crashlin_test.zig");
     _ = @import("tests/linrec_test.zig");
+    _ = @import("tests/verify_test.zig");
     _ = @import("tests/resource_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");

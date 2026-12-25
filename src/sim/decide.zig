@@ -219,22 +219,99 @@ pub const DomainKind = enum(u8) {
     uniform,
     /// `next`/`fill`: the raw 64-bit value; not enumerable.
     raw,
+    /// `preempt`: whether the running task is stopped where it could have
+    /// gone on (plan4.md P4). Unlike the scheduler's other chances (a
+    /// store held back, an async call run inline).
+    preempt,
+    /// `pick`: which of `outcomes` waiting or runnable tasks goes first.
+    pick,
+    /// `latency` from classes: which of a few (`latency_classes_max`).
+    latency,
+};
+
+/// What a draw decides, by name: what a counterexample relies on
+/// (`Verdict.Counterexample.uses`).
+pub const DrawClass = enum(u8) {
+    preemption,
+    task_order,
+    store_held,
+    async_inline,
+    io_error,
+    short_io,
+    /// `no_space_ppm`, `fd_quota_ppm`.
+    resource,
+    spurious_wakeup,
+    net_reset,
+    datagram_loss,
+    datagram_duplicate,
+    datagram_corrupt,
+    /// A crashed node's peer hears nothing instead of a reset.
+    blackhole,
+    out_of_memory,
+    /// The chance of one of the test's own rules (`env.on`).
+    rule,
+    /// What of the unsynced data and names a crash kept.
+    crash_survival,
+    latency,
+    clock_drift,
+    swarm,
+    /// `env.fuzz`.
+    input,
+    /// The simulated system's random bytes.
+    random,
+    /// The security layer's own faults.
+    security,
+    /// Any other fault, and the parameters of faults (how short a
+    /// transfer, when an armed crash strikes, what chaos does next).
+    fault_other,
+
+    fn of(kind: DomainKind, stream: Stream) DrawClass {
+        return switch (kind) {
+            .preempt => .preemption,
+            .pick => .task_order,
+            else => switch (stream) {
+                .schedule => .task_order,
+                .fault => .fault_other,
+                .crash => .crash_survival,
+                .latency, .net => .latency,
+                .random => .random,
+                .fuzz => .input,
+                .alloc => .out_of_memory,
+                .swarm => .swarm,
+                .clock => .clock_drift,
+                .rule => .rule,
+            },
+        };
+    }
 };
 
 pub const Domain = struct {
     key: u64,
     kind: DomainKind,
-    /// Number of outcomes (2 for chance and boolean; 0 for raw).
+    /// Number of outcomes (2 for a chance, a boolean and a preemption; 0
+    /// for raw).
     outcomes: u64,
+    /// The outcome it had: 0 is the benign one (for raw, the value).
+    outcome: u64 = 0,
+    class: DrawClass = .fault_other,
+    stream: Stream = .fault,
+
+    /// A yes-or-no fault: what `ExhaustiveOptions.faults_max` counts.
+    pub fn isFault(d: Domain) bool {
+        return d.kind == .chance and switch (d.stream) {
+            .fault, .alloc, .net, .rule => true,
+            else => false,
+        };
+    }
 };
 
 /// The raw value that makes a draw of `kind` produce outcome `k`.
 pub fn valueFor(kind: DomainKind, outcomes: u64, k: u64) u64 {
     assert(k < outcomes);
     return switch (kind) {
-        .chance => if (k == 0) 0 else std.math.maxInt(u64),
+        .chance, .preempt => if (k == 0) 0 else std.math.maxInt(u64),
         .boolean => k,
-        .uniform => @intCast(((@as(u128, k) << 64) + outcomes - 1) / outcomes),
+        .uniform, .pick, .latency => @intCast(((@as(u128, k) << 64) + outcomes - 1) / outcomes),
         .raw => unreachable,
     };
 }
@@ -273,6 +350,17 @@ pub const DrawHook = struct {
     ctx: *anyopaque,
     f: *const fn (ctx: *anyopaque, stream: Stream, key: u64, value: u64) void,
 };
+
+/// Classes of latencies in place of a range (`Options.latency_classes`):
+/// fills `out` with the latencies in `[lo, hi]` to choose among, ascending,
+/// `lo` first. Null when they do not fit: the whole range is drawn from.
+pub const LatencyHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, now_ns: u64, lo: u64, hi: u64, out: []u64) ?usize,
+};
+
+/// The most latencies one draw chooses among.
+pub const latency_classes_max = 64;
 
 pub fn decisionKey(stream: Stream, path: u64, counter: u32) u64 {
     return mix(keyPrefix(stream, path), counter);
@@ -313,6 +401,8 @@ pub const Decider = struct {
     anchors: ?*Anchors = null,
     /// Exhaustive exploration with state merging: every keyed draw.
     on_draw: ?DrawHook = null,
+    /// `Options.latency_classes`.
+    latency_hook: ?LatencyHook = null,
     /// Key of the last keyed draw.
     last_key: u64 = 0,
 
@@ -330,15 +420,22 @@ pub const Decider = struct {
         for (&d.state, 0..) |*s, i| s.* = mix(seed, 0x7a7d_1500 + @as(u64, i));
     }
 
-    fn logDomain(d: *Decider, kind: DomainKind, outcomes: u64) void {
+    fn logDomain(d: *Decider, stream: Stream, kind: DomainKind, outcomes: u64, outcome: u64, class: ?DrawClass) void {
         if (d.ctx == null) return;
         const l = d.domain_log orelse return;
-        l.add(.{ .key = d.last_key, .kind = kind, .outcomes = outcomes });
+        l.add(.{
+            .key = d.last_key,
+            .kind = kind,
+            .outcomes = outcomes,
+            .outcome = outcome,
+            .class = class orelse .of(kind, stream),
+            .stream = stream,
+        });
     }
 
     pub fn next(d: *Decider, stream: Stream) u64 {
         const v = d.nextRaw(stream);
-        d.logDomain(.raw, 0);
+        d.logDomain(stream, .raw, 0, v, null);
         return v;
     }
 
@@ -402,15 +499,37 @@ pub const Decider = struct {
         const raw = d.keyedValue(stream, mix(c.prefix(stream), mix(id, 0x5275_6c65_4b65_79)));
         const wide: u128 = @as(u128, raw) * @as(u128, ppm_one);
         const r = @as(u64, @intCast(wide >> 64)) >= ppm_one - p;
-        d.logDomain(.chance, 2);
+        d.logDomain(stream, .chance, 2, @intFromBool(r), null);
         return r;
     }
 
     /// Uniform in `[0, n)`; `n` must be non-zero. Lemire multiply-shift.
     pub fn uniform(d: *Decider, stream: Stream, n: u64) u64 {
         const r = d.uniformRaw(stream, n);
-        d.logDomain(.uniform, n);
+        d.logDomain(stream, .uniform, n, r, null);
         return r;
+    }
+
+    /// Which of `n` tasks goes first: `uniform` on the schedule stream.
+    pub fn pick(d: *Decider, n: u64) u64 {
+        const r = d.uniformRaw(.schedule, n);
+        d.logDomain(.schedule, .pick, n, r, null);
+        return r;
+    }
+
+    /// A latency in `[lo, hi]`: `range`, or a choice among the classes
+    /// `latency_hook` names.
+    pub fn latency(d: *Decider, stream: Stream, now_ns: u64, lo: u64, hi: u64) u64 {
+        assert(lo <= hi);
+        if (d.latency_hook) |h| {
+            var buf: [latency_classes_max]u64 = undefined;
+            if (h.f(h.ctx, now_ns, lo, hi, &buf)) |n| {
+                const r = d.uniformRaw(stream, n);
+                d.logDomain(stream, .latency, n, r, .latency);
+                return buf[@intCast(r)];
+            }
+        }
+        return d.range(stream, lo, hi);
     }
 
     fn uniformRaw(d: *Decider, stream: Stream, n: u64) u64 {
@@ -429,17 +548,32 @@ pub const Decider = struct {
     }
 
     pub fn chance(d: *Decider, stream: Stream, p: Ppm) bool {
+        return d.chanceAs(stream, .chance, null, p);
+    }
+
+    /// `chance`, saying what it decides.
+    pub fn chanceOf(d: *Decider, stream: Stream, class: DrawClass, p: Ppm) bool {
+        return d.chanceAs(stream, .chance, class, p);
+    }
+
+    /// Whether the running task is stopped here: the same draw as `chance`
+    /// on the schedule stream.
+    pub fn preempt(d: *Decider, p: Ppm) bool {
+        return d.chanceAs(.schedule, .preempt, null, p);
+    }
+
+    fn chanceAs(d: *Decider, stream: Stream, kind: DomainKind, class: ?DrawClass, p: Ppm) bool {
         assert(p <= ppm_one);
         if (p == 0) return false;
         if (p == ppm_one) return true;
         const r = d.uniformRaw(stream, ppm_one) >= ppm_one - p;
-        d.logDomain(.chance, 2);
+        d.logDomain(stream, kind, 2, @intFromBool(r), class);
         return r;
     }
 
     pub fn boolean(d: *Decider, stream: Stream) bool {
         const r = d.nextRaw(stream) & 1 == 1;
-        d.logDomain(.boolean, 2);
+        d.logDomain(stream, .boolean, 2, @intFromBool(r), null);
         return r;
     }
 
@@ -584,7 +718,9 @@ test "valueFor forces every outcome" {
     _ = d.uniform(.schedule, 3);
     _ = d.next(.fuzz);
     _ = d.chance(.fault, 0); // no draw
+    _ = d.preempt(0); // nor here
     try std.testing.expectEqual(@as(usize, 4), log.len);
+    try std.testing.expect(log_buf[0].isFault() and !log_buf[1].isFault() and !log_buf[2].isFault());
     try std.testing.expectEqual(DomainKind.chance, log_buf[0].kind);
     try std.testing.expectEqual(@as(u64, 3), log_buf[2].outcomes);
     try std.testing.expectEqual(DomainKind.raw, log_buf[3].kind);

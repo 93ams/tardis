@@ -1146,7 +1146,7 @@ pub fn criticalCheck(env: *tardis.Env, cond: bool) bool {
         @intCast(e.param(.glitch_ppm))
     else
         active_config.instruction_skip_glitch_ppm;
-    if (ppm != 0 and env.sim.decider.chance(.fault, ppm)) return !cond;
+    if (ppm != 0 and env.sim.decider.chanceOf(.fault, .security, ppm)) return !cond;
     return cond;
 }
 

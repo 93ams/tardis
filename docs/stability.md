@@ -189,3 +189,8 @@ Free to change in any release, and marked "Experimental
   the simulator (`Env.linRecorder`, `lin.History.initRecorded`,
   `lin.Recorder`, `lin.Event`, `lin.Stamp`, `Op.call_ns`, `Op.ret_ns`,
   a model's `hashInput` and `hashOutput`, `error.HistoryMisrecorded`).
+- what revision 196 added: verdicts (`tardis.verify`, `VerifyOptions`,
+  `Verdict`, `DrawClass`, `tardis.version`), bounds on the exhaustive
+  search (`ExhaustiveOptions.preemptions_max` and `faults_max`,
+  `ExhaustiveResult.preemption_bounded`, `fault_bounded`, `truncated`
+  and `unenumerated_classes`) and `Options.latency_classes`.

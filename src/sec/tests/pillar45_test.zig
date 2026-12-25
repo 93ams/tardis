@@ -325,6 +325,39 @@ test "exhaustive: the all-three vote agrees in every execution to depth 12" {
     try std.testing.expect(r.depth_bounded and r.depth_seen >= 12);
 }
 
+/// The election, with witnesses that the case it is about came up.
+fn allThreeWitnessed(env: *Env) !void {
+    const io = env.io;
+    var out: Decisions = .{};
+    try env.spawnOn(1, voter, .{ io, env, 1, &out, true });
+    try env.spawnOn(2, voter, .{ io, env, 2, &out, true });
+    try voter(io, env, 0, &out, true);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    var decided: ?u8 = null;
+    var undecided = false;
+    for (out.value) |v| if (v) |x| {
+        if (decided) |d| try env.always("decided nodes agree", d == x);
+        decided = x;
+    } else {
+        undecided = true;
+    };
+    env.sometimes("some node decided", decided != null);
+    env.sometimes("one decided and another did not", decided != null and undecided);
+}
+
+test "verify: the all-three vote is proved with any number of losses, the max-of-seen vote disproved by one" {
+    // Whole executions: the longest makes 15 decisions. Measured: 58,752
+    // executions.
+    const v = try tardis.verify(gpa, allThreeWitnessed, model, .{ .depth_max = 16, .faults_max = null });
+    try std.testing.expectEqual(tardis.Verdict.Kind.proved_within_bounds, v.verdict);
+    try std.testing.expectEqual(@as(u32, 2), v.witnesses_hit);
+    const bug = try tardis.verify(gpa, maxSeen, model, .{});
+    try std.testing.expectEqual(tardis.Verdict.Kind.disproved, bug.verdict);
+    const c = &bug.counterexample.?;
+    try std.testing.expect(c.uses.contains(.datagram_loss));
+    try std.testing.expectEqual(@as(u32, 1), c.faults);
+}
+
 /// The buggy election without its assertion, so a search runs to the end
 /// and `outcomes_seen` holds every outcome.
 fn maxSeenTally(env: *Env) !void {

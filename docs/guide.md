@@ -471,7 +471,8 @@ need a switch at one exact place
 run has waited more than 4,096 steps, the task above it gives way, so a
 task that polls without blocking does not keep the others out for ever.
 An `expectProgress` bound in steps should be above that under `.pct`.
-`tardis.exhaustive` does not use the option.
+`tardis.exhaustive` does not use the option, and `tardis.verify` refuses
+`.pct`.
 
 **The network.** `Options.net` is a `tardis.NetOptions`: segment latency
 (`latency_min_ns`, `latency_max_ns`: 50,000 and 2,000,000), the connect
@@ -864,6 +865,56 @@ cached test result is not run again for them.
 
 `Options.workers` runs the campaign on several threads, each with its own
 simulator. Which failure is reported does not depend on thread timing.
+
+### Verdicts
+
+`check` samples. `tardis.verify` runs every execution within its bounds and
+says what that shows:
+
+```zig
+const v = try tardis.verify(gpa, body, .{
+    .swarm = false,
+    .latency_classes = true,
+    .faults = .{ .short_io_ppm = 0, .spurious_wakeup_ppm = 0 },
+}, .{ .depth_max = 16, .preemptions_max = 2, .faults_max = 2 });
+switch (v.verdict) {
+    .proved_within_bounds => {},
+    .disproved => std.debug.print("{s}\n", .{v.counterexample.?.token()}),
+    .inconclusive, .not_refuted => {}, // v.reasons says why
+}
+```
+
+`v.write(writer)` prints the verdict with its reasons and assumptions, and
+`v.writeJson(writer)` gives them to a tool.
+
+A proof is about the simulated model, within the bounds and under
+`v.assumptions`. Three of those matter most:
+- **Computing takes no time.** A deadline never passes while some task
+  could still run, so a timeout too short for the work before it is not
+  found.
+- **At most so many preemptions and faults.** `search.preemption_bounded`
+  and `fault_bounded` say whether the bound left anything out.
+- **Tasks switch only at simulated operations** and `tardis.atomic`.
+
+Proofs are for small configurations. To get one:
+- **Turn off what the property is not about.** Set `swarm = false`, and to 0
+  the rate of each fault that does not matter. The body should draw no
+  `env.fuzz` integers; loop over the few inputs that matter.
+- **Fix the latencies or use `latency_classes`.** A range is too wide to
+  enumerate. The classes are its ends and one just before, at and just
+  after each time something is due.
+- **Say what must come up.** A `sometimes` that holds in no execution keeps
+  the verdict at `not_refuted`. Name those in `witnesses` that might never
+  be reached at all.
+- **Start with one preemption.** Doubling the length of a run about doubles
+  the executions at one preemption and multiplies them by four at two.
+  Measured for two tasks of 16 operations: 278 and 15,533. Three nodes
+  voting over a lossy network, with no preemption: 58,752 for any number of
+  losses.
+
+Pass `check` the same options to replay a counterexample's token.
+`Schedule.pct` is refused, since a token would not replay under it
+(revision 196; experimental, [stability.md](stability.md)).
 
 ## 8. Guided exploration and the corpus directory
 

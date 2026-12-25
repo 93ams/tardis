@@ -1314,7 +1314,7 @@ pub fn glitch(cond: bool) bool {
     const ppm: tardis.Ppm = @intCast(e.param(.glitch_ppm));
     if (ppm == 0) return cond;
     const s = tardis.Sim.activeOrNull().?;
-    return if (s.decider.chance(.fault, ppm)) !cond else cond;
+    return if (s.decider.chanceOf(.fault, .security, ppm)) !cond else cond;
 }
 
 /// C code starts a process (`system`, `popen`, the `exec` family): the same
@@ -1389,7 +1389,7 @@ fn onVfsOp(ctx: *anyopaque, node: seam.NodeId, op: seam.VfsOp, dir: u32, path: [
             }
             if (n == 0) return null;
             const ppm = e.param(.toctou_ppm);
-            if (ppm == 0 or !s.decider.chance(.fault, @intCast(ppm))) return null;
+            if (ppm == 0 or !s.decider.chanceOf(.fault, .security, @intCast(ppm))) return null;
             const pick = if (n == 1) 0 else s.decider.uniform(.fault, n);
             e.races.toctou_swaps += 1;
             return kinds[pick];
@@ -1410,7 +1410,7 @@ fn onDatagram(ctx: *anyopaque, sink: seam.Sink, payload: []const u8, out: []u8) 
     if (q.peers & (@as(u32, 1) << @as(u5, @intCast(sink.peer_node))) == 0) return null;
     const s = tardis.Sim.activeOrNull() orelse return null;
     const ppm = e.param(.byzantine_ppm);
-    if (ppm == 0 or !s.decider.chance(.fault, @intCast(ppm))) return null;
+    if (ppm == 0 or !s.decider.chanceOf(.fault, .security, @intCast(ppm))) return null;
     const n = q.mutate(payload, out) orelse return null;
     e.races.mutations += 1;
     return n;
@@ -1427,7 +1427,7 @@ fn onStream(ctx: *anyopaque, sink: seam.Sink, bytes: []const u8, out: []u8) bool
     if (q.peers & (@as(u32, 1) << @as(u5, @intCast(sink.peer_node))) == 0) return false;
     const s = tardis.Sim.activeOrNull() orelse return false;
     const ppm = e.param(.byzantine_ppm);
-    if (ppm == 0 or !s.decider.chance(.fault, @intCast(ppm))) return false;
+    if (ppm == 0 or !s.decider.chanceOf(.fault, .security, @intCast(ppm))) return false;
     const n = q.mutate(bytes, out) orelse return false;
     if (n != bytes.len) return false;
     e.races.mutations += 1;
@@ -1449,7 +1449,7 @@ fn onReplay(ctx: *anyopaque, sink: seam.Sink, payload: []const u8, out: []u8) ?u
     const n = e.races.framesFor(sink.peer_node);
     if (n == 0) return null;
     const ppm = e.param(.byzantine_ppm);
-    if (ppm == 0 or !s.decider.chance(.fault, @intCast(ppm))) return null;
+    if (ppm == 0 or !s.decider.chanceOf(.fault, .security, @intCast(ppm))) return null;
     const pick = if (n == 1) 0 else s.decider.uniform(.fault, n);
     const frame = e.races.frameFor(sink.peer_node, pick);
     if (frame.len > out.len) return null;

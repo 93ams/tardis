@@ -116,6 +116,8 @@ pub const Config = struct {
     /// length of a run is not known before it ends.
     pct_steps: u32 = 0,
     async_inline_ppm: Ppm = 200_000,
+    /// `Options.latency_classes`.
+    latency_classes: bool = false,
     swarm: bool = true,
     faults: fault.FaultOptions = .{},
     limits: Limits = .{},
@@ -834,6 +836,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.decider.anchors = s.anchors;
     s.decider.on_draw = if (s.history != null) .{ .ctx = s, .f = historyDraw } else null;
     s.decider.on_natural = .{ .ctx = s, .f = recordDecision };
+    s.decider.latency_hook = if (s.config.latency_classes) .{ .ctx = s, .f = latencyClasses } else null;
     if (s.sec) |a| a.provider.begin_run(a.ctx, seed);
     if (s.coverage) |m| m.clear();
     s.prev_kind = 0;
@@ -1854,7 +1857,7 @@ fn reschedule(s: *Sim) void {
                 const best = s.pctBest();
                 s.tasks[best].last_ran = s.pct_clock;
                 break :next best;
-            } else s.runq.pickNth(s.decider.uniform(.schedule, s.runq.count));
+            } else s.runq.pickNth(s.decider.pick(s.runq.count));
             s.beginStep(next);
             s.switchToTask(next);
             return;
@@ -2047,6 +2050,8 @@ fn block(s: *Sim, reason: Block, deadline_ns: ?u64, cancelable: bool) void {
 /// Writes the current task's buffered stores to memory, oldest first.
 pub fn atomicFlush(s: *Sim) void {
     const t = &s.tasks[s.current];
+    // Tasks on any node may read them, wherever it is that they drain.
+    if (t.stores_len > 0) s.touchGlobal();
     for (t.stores[0..t.stores_len]) |p| {
         const dst: [*]u8 = @ptrFromInt(p.addr);
         @memcpy(dst[0..p.size], std.mem.asBytes(&p.bits)[0..p.size]);
@@ -2058,6 +2063,8 @@ pub fn atomicFlush(s: *Sim) void {
 /// tasks see it when the buffer drains.
 pub fn atomicBuffer(s: *Sim, addr: usize, bits: u64, size: u8) void {
     const t = &s.tasks[s.current];
+    // The histories do not hold what is buffered: no more states merge.
+    if (s.history) |h| h.blind = true;
     if (t.stores_len == stores_max) s.atomicFlush();
     t.stores[t.stores_len] = .{ .addr = addr, .bits = bits, .size = size };
     t.stores_len += 1;
@@ -2079,14 +2086,14 @@ pub fn atomicBuffered(s: *Sim, addr: usize) ?u64 {
 /// here unless a keyed decision holds them (benign: they drain).
 pub fn atomicPoint(s: *Sim, hold_ppm: decide.Ppm) void {
     s.touchGlobal();
-    if (s.tasks[s.current].stores_len > 0 and !s.decider.chance(.schedule, hold_ppm)) s.atomicFlush();
+    if (s.tasks[s.current].stores_len > 0 and !s.decider.chanceOf(.schedule, .store_held, hold_ppm)) s.atomicFlush();
     if (s.watches_armed > 0) s.watchStep();
     if (s.runq.count <= 1) return;
     if (s.config.schedule == .pct) {
         if (s.pctStep()) s.reschedule();
         return;
     }
-    if (!s.decider.chance(.schedule, s.config.preempt_ppm)) return;
+    if (!s.decider.preempt(s.config.preempt_ppm)) return;
     s.reschedule();
 }
 
@@ -2099,7 +2106,7 @@ fn maybeYield(s: *Sim) void {
         if (s.pctStep()) s.reschedule();
         return;
     }
-    if (!s.decider.chance(.schedule, s.config.preempt_ppm)) return;
+    if (!s.decider.preempt(s.config.preempt_ppm)) return;
     s.reschedule();
 }
 
@@ -2690,7 +2697,7 @@ pub fn preemptionPoint(s: *Sim, ppm: Ppm) void {
         if (s.pctStep()) s.reschedule();
         return;
     }
-    if (!s.decider.chance(.schedule, ppm)) return;
+    if (!s.decider.preempt(ppm)) return;
     s.reschedule();
 }
 
@@ -3261,7 +3268,7 @@ fn descriptorsFree(s: *Sim, comptime E: type, count: u32) ?E {
 /// it drew before).
 fn resourceFault(s: *Sim, comptime E: type, comptime name: []const u8, ppm: decide.Ppm, op: fault.OpKind) ?E {
     if (comptime fault.hasError(E, name)) {
-        if (ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chance(.fault, ppm)) {
+        if (ppm != 0 and s.plan.isEnabled(.resource) and s.decider.chanceOf(.fault, .resource, ppm)) {
             s.record(.fault, @backingInt(op), 0, 0, name);
             return @field(E, name);
         }
@@ -3313,7 +3320,7 @@ fn injected(s: *Sim, comptime E: type, op: fault.OpKind) ?E {
         .read, .write, .sync => true,
         else => false,
     };
-    if (probabilistic and s.plan.isEnabled(.io_error) and s.decider.chance(.fault, s.config.faults.io_error_ppm)) {
+    if (probabilistic and s.plan.isEnabled(.io_error) and s.decider.chanceOf(.fault, .io_error, s.config.faults.io_error_ppm)) {
         s.record(.fault, @backingInt(op), 0, 0, "InputOutput");
         return fault.castError(E, error.InputOutput);
     }
@@ -3841,11 +3848,61 @@ fn enter(s: *Sim, comptime E: type) E!void {
     s.maybeYield();
 }
 
+/// The latencies in `[lo, hi]` a draw at `now_ns` chooses among
+/// (`Options.latency_classes`): the least, the greatest, and one just
+/// before, at and just after each time something is already due: a task's
+/// deadline, a message's arrival, a connection's fault. Null when there are
+/// more than fit.
+fn latencyClasses(ctx: *anyopaque, now_ns: u64, lo: u64, hi: u64, out: []u64) ?usize {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    // What is due on any node decides what this step may do.
+    s.touchGlobal();
+    var c: LatencyClasses = .{ .now_ns = now_ns, .lo = lo, .hi = hi, .out = out };
+    c.add(lo);
+    c.add(hi);
+    for (s.tasks, 0..) |*t, id| {
+        if (t.state == .blocked and t.deadline_ns != null) c.due(s.timers[id]);
+    }
+    s.net.eachDue(&c, LatencyClasses.due);
+    if (c.full) return null;
+    std.mem.sort(u64, out[0..c.len], {}, std.sort.asc(u64));
+    return c.len;
+}
+
+const LatencyClasses = struct {
+    now_ns: u64,
+    lo: u64,
+    hi: u64,
+    out: []u64,
+    len: usize = 0,
+    full: bool = false,
+
+    fn add(c: *LatencyClasses, d: u64) void {
+        if (d < c.lo or d > c.hi) return;
+        for (c.out[0..c.len]) |x| if (x == d) return;
+        if (c.len == c.out.len) {
+            c.full = true;
+            return;
+        }
+        c.out[c.len] = d;
+        c.len += 1;
+    }
+
+    fn due(c: *LatencyClasses, at_ns: u64) void {
+        if (at_ns <= c.now_ns or at_ns == no_timer) return;
+        const d = at_ns - c.now_ns;
+        c.add(d - 1);
+        // The tie: what two things due at once do next can interleave.
+        c.add(d);
+        c.add(d +| 1);
+    }
+};
+
 fn ioLatency(s: *Sim) void {
     const f = s.config.faults;
     if (f.io_latency_max_ns == 0) return;
     if (!s.plan.isEnabled(.latency)) return;
-    const d = s.decider.range(.latency, f.io_latency_min_ns, f.io_latency_max_ns);
+    const d = s.decider.latency(.latency, s.now_ns, f.io_latency_min_ns, f.io_latency_max_ns);
     if (d == 0) return;
     s.sleepUntil(s.now_ns + d, false);
 }
@@ -3861,7 +3918,7 @@ fn shortLen(s: *Sim, n: usize) usize {
     }
     if (n <= 1) return n;
     if (!s.plan.isEnabled(.short_io)) return n;
-    if (!s.decider.chance(.fault, s.config.faults.short_io_ppm)) return n;
+    if (!s.decider.chanceOf(.fault, .short_io, s.config.faults.short_io_ppm)) return n;
     return @intCast(s.decider.range(.fault, 1, n - 1));
 }
 
@@ -4176,7 +4233,7 @@ fn async(
 ) ?*Io.AnyFuture {
     const s = fromUserdata(userdata);
     const fits = fitsBuffer(context.len, context_alignment) and fitsBuffer(result.len, result_alignment);
-    const inline_run = !fits or s.decider.chance(.schedule, s.config.async_inline_ppm);
+    const inline_run = !fits or s.decider.chanceOf(.schedule, .async_inline, s.config.async_inline_ppm);
     if (!inline_run) {
         if (s.spawn(.{ .future = start }, context, null, result.len)) |id| {
             s.maybeYield();
@@ -4251,7 +4308,7 @@ fn groupAsync(
 ) void {
     const s = fromUserdata(userdata);
     const fits = fitsBuffer(context.len, context_alignment);
-    if (fits and !s.decider.chance(.schedule, s.config.async_inline_ppm)) {
+    if (fits and !s.decider.chanceOf(.schedule, .async_inline, s.config.async_inline_ppm)) {
         if (s.spawn(.{ .group = start }, context, group, 0)) |_| {
             s.groupAdd(group);
             s.maybeYield();
@@ -4366,7 +4423,7 @@ fn futexWaitImpl(s: *Sim, ptr: *const u32, expected: u32, deadline_ns: ?u64, can
         s.maybeYield();
         return;
     }
-    if (s.plan.isEnabled(.spurious_wakeup) and s.decider.chance(.fault, s.config.faults.spurious_wakeup_ppm)) {
+    if (s.plan.isEnabled(.spurious_wakeup) and s.decider.chanceOf(.fault, .spurious_wakeup, s.config.faults.spurious_wakeup_ppm)) {
         s.record(.futex_wait, 0, 1, 0, "spurious");
         s.maybeYield();
         return;
@@ -4428,7 +4485,7 @@ pub fn futexWakeNoYield(s: *Sim, ptr: *const u32, max_waiters: u32) u32 {
             if (t.state == .blocked and t.block == .futex and t.block.futex == addr) count += 1;
         }
         if (count == 0) break;
-        var pick = s.decider.uniform(.schedule, count);
+        var pick = s.decider.pick(count);
         for (s.tasks, 0..) |*t, i| {
             if (t.state != .blocked or t.block != .futex or t.block.futex != addr) continue;
             if (pick == 0) {
@@ -5239,7 +5296,7 @@ fn ip4(bytes: [4]u8, port: u16) ionet.IpAddress {
 /// Sleeps for one modeled one-way network latency (not cancelable).
 fn netDelay(s: *Sim) void {
     const o = s.config.net;
-    const d = s.decider.range(.net, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
+    const d = s.decider.latency(.net, s.now_ns, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
     if (d > 0) s.sleepUntil(s.now_ns + d, false);
 }
 
@@ -5253,7 +5310,7 @@ fn netFaultError(comptime E: type, f: net_mod.Fault) E {
 
 fn maybeInjectReset(s: *Sim, slot: u16) void {
     if (!s.plan.isEnabled(.net_reset)) return;
-    if (!s.decider.chance(.fault, s.config.faults.net_reset_ppm)) return;
+    if (!s.decider.chanceOf(.fault, .net_reset, s.config.faults.net_reset_ppm)) return;
     s.net.resetConnection(slot, s.now_ns, &s.decider, s.config.net);
     s.record(.net_fault, slot, 0, 0, "reset");
     s.netWakeAll();
@@ -6431,11 +6488,11 @@ fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
                 s.record(.net_send, slot, n, @backingInt(outcome), "replay");
             }
         }
-        const lose = loss_on and s.decider.chance(.fault, f.datagram_loss_ppm);
-        const dup = loss_on and s.decider.chance(.fault, f.datagram_duplicate_ppm);
+        const lose = loss_on and s.decider.chanceOf(.fault, .datagram_loss, f.datagram_loss_ppm);
+        const dup = loss_on and s.decider.chanceOf(.fault, .datagram_duplicate, f.datagram_duplicate_ppm);
         // Nothing is drawn when the fault is off: seeds replay as before.
         const bad = loss_on and f.datagram_corrupt_ppm != 0 and !lose and payload.len > 0 and
-            s.decider.chance(.fault, f.datagram_corrupt_ppm);
+            s.decider.chanceOf(.fault, .datagram_corrupt, f.datagram_corrupt_ppm);
         const outcome = if (bad) s.sendCorrupted(slot, dst, a.port, payload, dup, a.bytes[0] == 127) else s.net.sendDatagram(slot, dst, a.port, payload, lose, dup, s.now_ns, &s.decider, s.config.net, a.bytes[0] == 127);
         s.stats.datagrams += 1;
         s.stats.net_bytes += m.data_len;

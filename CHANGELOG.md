@@ -5,6 +5,52 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 196 (core: verdicts with bounded preemptions; plan4.md M2 and P4)
+
+`exhaustive` said whether a search was complete, and left the reader to work out what that proves. A preemption point at every simulated operation also filled `depth_max` before anything interesting happened.
+
+- **`tardis.verify(gpa, body, options, x)`** runs the search and returns a `Verdict`:
+  - `disproved`: an execution failed. It is replayed and shrunk (`Options.shrink`), and the counterexample names the draws it needs (`uses`: preemption, datagram loss, crash survival, ...), with its replay token.
+  - `proved_within_bounds`: every execution within the bounds was run whole and passed, nothing drawn was too wide to enumerate, executions repeated, and every `sometimes` held in one of them.
+  - `inconclusive`: an execution says nothing either way or did not repeat.
+  - `not_refuted`: anything else, with the reasons (`Verdict.Reason`).
+  - `Verdict.assumptions` holds what it takes as given; `write` prints the verdict and `writeJson` gives it to a tool.
+- **`ExhaustiveOptions.preemptions_max` and `faults_max`** bound the preemptions and the faults of an execution. One not taken no longer counts towards `depth_max`. Every task can be picked at a scheduling choice, however many there are. `preemption_bounded` and `fault_bounded` say whether the bound left anything out. With `reduce` they are refused (`error.ReduceWithBound`): the order a reduction keeps may need a preemption more than the one it drops.
+- **`Options.latency_classes`** draws a latency from the least, the greatest, and one just before, at and just after each time something is due, so that a range can be enumerated.
+- **`ExhaustiveResult.unenumerated_classes`** says what the draws that were too wide decide.
+
+**Fixed, from before this revision:**
+- `exhaustive` ran execution `k` as iteration `k`. A body that reads `env.iteration` was a different body in each, and a token replayed another one. Every execution is now iteration 0.
+- `merge` lost outcomes of stores weaker than `.seq_cst`: 7 of 8 in the test below. An execution no longer merges once it has made one.
+- `reduce` did not see a weak store drain at a file or network operation. That now counts as reaching every node. Found by reading; it has no test.
+
+**Changed behaviour.** Seeds are unchanged. `exhaustive` can run other executions for the three cases above.
+
+**Not done:**
+- The verdict cites no evidence for the persona rules a counterexample or a proof rests on: that is plan4.md M4. It says so among its assumptions.
+- `verify` does not offer `reduce` or `merge`, even for a history recorded through the simulator: it cannot tell whether the body shares other memory.
+- Only the first inconclusive execution is kept with its token; the rest are counted.
+- The nemesis's choices (`Options.chaos`) are not counted by `faults_max`, and its waits are too wide to enumerate.
+- No test covers `simulator_limit` or `carried_c_state`.
+
+**Evidence** (`src/tests/verify_test.zig`, `src/sec/tests/pillar45_test.zig`):
+- Three tasks of two steps each have 90 orders. With 0, 1, 2 and 3 preemptions the search gives 6, 24, 60 and 90, the numbers counted by hand, with and without `merge`.
+- Two tasks with 8, 16 and 32 operations before the one that matters: 150, 278 and 534 executions at one preemption; 4,477 and 15,533 for 8 and 16 at two.
+- The three-node vote that decides only with all votes is proved for any number of losses (58,752 executions, up to 15 decisions). The one that decides on the largest vote seen is disproved by one lost datagram.
+- A lost update is disproved with one preemption, and each counterexample tested fails again from its token in `check`.
+
+**Review** (a fresh reviewer, on the diff, with experiments). It found the first two bugs under "Fixed", and these in the new code, all fixed:
+- a token found under `Schedule.pct` did not replay: `verify` now refuses `.pct` (`error.UnsupportedSchedule`);
+- the assumptions did not say that computing takes no time, that nothing may be kept in memory between executions, or which reorderings the atomics lack;
+- latency classes left out the exact tie, the one case where the work after two deadlines overlaps;
+- two things due were already too many for `outcomes_max`;
+- a fault with a rate of 1,000,000 was not mentioned; draws past `draws_max` were reported as wide ones;
+- the latency test passed without the classes around a deadline.
+
+It found no difference in draw values or order with the new options off, and 30,000 random runs reached nothing outside the bounded search.
+
+**Verified** on the final sources. Windows: `zig build test` passes, 88 of 88 steps, 665 tests passed and 140 skipped. Linux (WSL Debian, `x86_64-linux-musl`, Debug): all 43 test binaries, built plain and with `-Dsec`, each run with and without `TARDIS_TRAP_SYSCALLS=1`: none failed. `zig fmt --check` is clean. With the `merge` fix taken out, its test fails (7 outcomes for 8). Not run: release builds, and the SQLite, CPython and Rust steps.
+
 ## Revision 195 (core: descriptors in flight counted as Linux counts them)
 
 Revision 192 left a descriptor in a message counted once after its sender closed its own number.
