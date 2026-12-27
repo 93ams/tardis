@@ -2386,14 +2386,34 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     s.crash_count += 1;
 }
 
+/// Whether a power loss may lose name changes in this run.
+fn losesMetadata(s: *const Sim) bool {
+    return s.config.faults.metadata_loss and s.plan.isEnabled(.metadata_loss);
+}
+
+/// The key that says what the next crash of `node` keeps, when the running
+/// task makes it.
+fn crashKeepKey(s: *Sim, node: NodeId) ?u64 {
+    return s.decider.steerKey(.crash, @as(u64, s.nodes[node].crash_count) << 8 | node);
+}
+
 fn crashVfs(s: *Sim, v: *vfs_mod.Vfs, node: NodeId, mode: CrashMode) void {
     const f = s.config.faults;
-    const report = v.crash(
+    // A directed run may say what the crash keeps (`Decider.steer`): never
+    // drawn, so nothing of any other run depends on it.
+    const key = s.crashKeepKey(node);
+    const keep: vfs_mod.Keep = if (mode == .power_loss) @fromBackingInt(@as(u8, @intCast(s.decider.steer(.crash, key, vfs_mod.keep_count)))) else .drawn;
+    const risk: vfs_mod.Vfs.Risk = if (s.op_log != null) v.atRisk(s.losesMetadata()) else .{};
+    const report = v.crashKeeping(
         mode,
         &s.decider,
         f.torn_writes and s.plan.isEnabled(.torn_write),
-        f.metadata_loss and s.plan.isEnabled(.metadata_loss),
+        s.losesMetadata(),
+        keep,
     );
+    if (s.op_log) |l| {
+        l.crashed(node, key, risk, report, mode);
+    }
     s.nodes[node].crash_count += 1;
     if (node == 0) {
         s.record(.crash, @backingInt(mode), report.journal_ops_kept, report.inodes_torn, @tagName(mode));
@@ -2933,7 +2953,19 @@ pub fn generator(s: *Sim) fuzz.Generator {
 
 /// `proc` 0: the whole node crashes; otherwise only that process of it
 /// dies, and only its own file operations are counted.
-pub const CrashArm = struct { node: NodeId, left: u32, mode: CrashMode, proc: u8 = 0 };
+pub const CrashArm = struct {
+    node: NodeId,
+    left: u32,
+    mode: CrashMode,
+    proc: u8 = 0,
+    /// Operations counted so far.
+    passed: u32 = 0,
+    /// The keys `left` (from 0 to `within - 1`) and `mode` were drawn
+    /// with; null when they were given.
+    left_key: ?u64 = null,
+    within: u32 = 0,
+    mode_key: ?u64 = null,
+};
 
 /// `Env.crashAt`: node `node` crashes as a task of it (not the body, not
 /// the driver) begins a file operation, after `after` such operations
@@ -2944,9 +2976,21 @@ pub const CrashArm = struct { node: NodeId, left: u32, mode: CrashMode, proc: u8
 /// armed before and not yet come.
 pub fn armCrash(s: *Sim, node: NodeId, proc: u8, after: ?u32, within: u32, mode: ?CrashMode) void {
     assert(node < s.nodes.len);
-    const left: u32 = after orelse @intCast(s.decider.range(.fault, 0, @max(within, 1) - 1));
-    const m = if (proc != 0) CrashMode.process_crash else mode orelse if (s.decider.boolean(.fault)) CrashMode.power_loss else CrashMode.process_crash;
-    s.crash_at = .{ .node = node, .left = left, .mode = m, .proc = proc };
+    var arm: CrashArm = .{ .node = node, .left = undefined, .mode = undefined, .proc = proc, .within = @max(within, 1) };
+    const keyed = s.decider.ctx != null;
+    arm.left = after orelse blk: {
+        const n = s.decider.range(.fault, 0, arm.within - 1);
+        if (keyed) arm.left_key = s.decider.last_key;
+        break :blk @intCast(n);
+    };
+    arm.mode = if (proc != 0) .process_crash else mode orelse blk: {
+        const power = s.decider.boolean(.fault);
+        if (keyed) arm.mode_key = s.decider.last_key;
+        break :blk if (power) .power_loss else .process_crash;
+    };
+    s.crash_at = arm;
+    const left = arm.left;
+    const m = arm.mode;
     s.record(.note, node, left, @as(u64, @backingInt(m)) | @as(u64, proc) << 8, "crash armed");
 }
 
@@ -2965,12 +3009,35 @@ fn crashCountdown(s: *Sim) void {
     if (s.tasks[s.current].harness) return;
     if (s.tasks[s.current].node != c.node) return;
     if (c.proc != 0 and s.tasks[s.current].proc != c.proc) return;
+    if (s.op_log) |l| s.logCrashPoint(l, c);
+    c.passed += 1;
     if (c.left > 0) {
         c.left -= 1;
         return;
     }
     if (c.proc != 0) s.crashProcessFromTask(c.node, c.proc);
     s.crashFromTask(c.node, c.mode);
+}
+
+/// Directed exploration: the armed crash could come, or comes, at the
+/// operation the running task begins.
+fn logCrashPoint(s: *Sim, l: *directed.OpLog, c: *const CrashArm) void {
+    const site = if (s.recording()) |r| r.site(s.tasks[s.current].rec_pending) else null;
+    l.addCrash(.{
+        .site = site orelse directed.no_site,
+        .node = c.node,
+        .proc = c.proc,
+        .count = c.passed,
+        .within = c.within,
+        .left_key = c.left_key,
+        .mode = c.mode,
+        .mode_key = c.mode_key,
+        .keep_key = s.crashKeepKey(c.node),
+        .risk = if (c.proc != 0) .{} else s.nodes[c.node].vfs.atRisk(s.losesMetadata()),
+        // The process's death is all of it; a node's crash says what it
+        // kept (`crashVfs`).
+        .came = if (c.left == 0 and c.proc != 0) .process else null,
+    }, c.left == 0 and c.proc == 0);
 }
 
 /// Process `proc` of `node` dies in the middle of the running task's

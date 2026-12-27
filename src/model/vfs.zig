@@ -359,6 +359,71 @@ pub const CrashReport = struct {
     inodes_dirty: u32 = 0,
     inodes_torn: u32 = 0,
     inodes_orphaned: u32 = 0,
+    /// Name changes the crash could have lost (0 when it may lose none).
+    names_at_risk: u32 = 0,
+    /// Choices that mattered about unsynced data (a length that had
+    /// changed, a sector whose bytes had, of a file that still has a name
+    /// after the crash), and how many lost the new.
+    data_choices: u32 = 0,
+    data_lost: u32 = 0,
+
+    pub fn survival(r: CrashReport, mode: CrashMode) Survival {
+        if (mode == .process_crash) return .process;
+        const names: ?bool = if (r.names_at_risk == 0) null else if (r.journal_ops_kept == r.names_at_risk) true else if (r.journal_ops_kept == 0) false else return .part;
+        const data: ?bool = if (r.data_choices == 0) null else if (r.data_lost == 0) true else if (r.data_lost == r.data_choices) false else return .part;
+        const n = names orelse return if (data) |d| (if (d) .kept else .lost) else .clean;
+        const d = data orelse return if (n) .kept else .lost;
+        if (n == d) return if (n) .kept else .lost;
+        return if (n) .names_only else .data_only;
+    }
+};
+
+/// What of the unsynced names and data a crash left: the outcomes directed
+/// exploration tells apart (plan4.md P0.4). Experimental (docs/stability.md).
+pub const Survival = enum(u8) {
+    /// A process died: what it had written stays.
+    process,
+    /// A power loss with nothing unsynced.
+    clean,
+    /// A power loss that lost nothing.
+    kept,
+    /// ... that lost all that was unsynced.
+    lost,
+    /// ... that kept every name change (a create, a rename) and lost all
+    /// the unsynced data.
+    names_only,
+    /// ... that kept all the data and lost every name change.
+    data_only,
+    /// ... that lost some.
+    part,
+};
+
+pub const keep_count = @typeInfo(Keep).@"enum".field_names.len;
+
+/// What a power loss keeps when it is told (`Vfs.crashKeeping`); each is
+/// among what it can draw.
+pub const Keep = enum(u8) {
+    drawn,
+    all,
+    nothing,
+    names,
+    data,
+
+    pub fn losesNames(k: Keep) ?bool {
+        return switch (k) {
+            .drawn => null,
+            .all, .names => false,
+            .nothing, .data => true,
+        };
+    }
+
+    pub fn losesData(k: Keep) ?bool {
+        return switch (k) {
+            .drawn => null,
+            .all, .data => false,
+            .nothing, .names => true,
+        };
+    }
 };
 
 /// Special handle value for the root directory; valid across crashes.
@@ -2092,7 +2157,75 @@ pub const Vfs = struct {
     // ------------------------------------------------------------------
     // Crash
 
+    pub const Leaves = struct { survival: Survival, keep: Keep };
+
+    /// What a power loss now would put at risk: name changes not
+    /// committed, and files' unsynced data. The names decide whose data
+    /// that is: a file without a name after the crash has none, and a name
+    /// change that replaced a file may take the data with it.
+    pub const Risk = struct {
+        names: bool = false,
+        /// Data that could be lost if every name change is kept, ...
+        data_names_kept: bool = false,
+        /// ... and if every one is lost.
+        data_names_lost: bool = false,
+
+        /// What a power loss can leave, but a part, and what to keep for
+        /// it, the worst first.
+        pub fn leaves(r: Risk, buf: *[4]Leaves) []const Leaves {
+            var l: std.ArrayList(Leaves) = .initBuffer(buf);
+            if (r.names or r.data_names_kept) {
+                l.appendAssumeCapacity(.{ .survival = .lost, .keep = .nothing });
+                if (r.names and r.data_names_kept) l.appendAssumeCapacity(.{ .survival = .names_only, .keep = .names });
+                if (r.names and r.data_names_lost) l.appendAssumeCapacity(.{ .survival = .data_only, .keep = .data });
+                l.appendAssumeCapacity(.{ .survival = .kept, .keep = .all });
+            } else l.appendAssumeCapacity(.{ .survival = .clean, .keep = .drawn });
+            return l.items;
+        }
+    };
+
+    pub fn atRisk(v: *Vfs, metadata_loss: bool) Risk {
+        var r: Risk = .{ .names = metadata_loss and v.journal_len > 0 };
+        for (v.inodes, 0..) |*i, idx| {
+            if (i.kind != .file or (i.cur_links == 0 and i.dur_links == 0)) continue;
+            const ino: InodeId = @intCast(idx);
+            if (!v.dataDiffers(ino)) continue;
+            if (i.dur_links > 0) r.data_names_lost = true;
+            if (i.cur_links > 0 and !v.flushedByRename(ino)) r.data_names_kept = true;
+        }
+        return r;
+    }
+
+    /// Whether committing the journal writes this file's data out.
+    fn flushedByRename(v: *const Vfs, ino: InodeId) bool {
+        if (!v.persona.renameFlushesData()) return false;
+        for (v.journal[0..v.journal_len]) |*op| {
+            if (op.kind == .rename and op.replaced_existing and op.inode == ino) return true;
+        }
+        return false;
+    }
+
+    /// Whether a file's unsynced contents are other bytes than the synced
+    /// ones (`isDirty`: other pages, perhaps with the same bytes).
+    fn dataDiffers(v: *Vfs, ino: InodeId) bool {
+        const i = &v.inodes[ino];
+        if (i.cur_len_bytes != i.dur_len_bytes) return true;
+        const n = pagesFor(i.cur_len_bytes);
+        for (v.curSlots(ino)[0..n], v.durSlots(ino)[0..n], 0..) |c, o, p| {
+            if (c == o) continue;
+            const len: usize = @intCast(@min(page_bytes, i.cur_len_bytes - @as(u64, p) * page_bytes));
+            if (!std.mem.eql(u8, v.pageData(c)[0..len], v.pageData(o)[0..len])) return true;
+        }
+        return false;
+    }
+
     pub fn crash(v: *Vfs, mode: CrashMode, d: *decide.Decider, torn_writes: bool, metadata_loss: bool) CrashReport {
+        return v.crashKeeping(mode, d, torn_writes, metadata_loss, .drawn);
+    }
+
+    /// `crash`, where a power loss keeps what `keep` says instead of what
+    /// it draws.
+    pub fn crashKeeping(v: *Vfs, mode: CrashMode, d: *decide.Decider, torn_writes: bool, metadata_loss: bool, keep: Keep) CrashReport {
         var report: CrashReport = .{ .journal_ops_pending = v.journal_len };
 
         // Close every handle: open counts drop to zero.
@@ -2112,14 +2245,18 @@ pub const Vfs = struct {
             },
             .power_loss => {
                 // 1. Metadata.
+                if (metadata_loss) report.names_at_risk = v.journal_len;
                 if (!metadata_loss) {
                     report.journal_ops_kept = v.journal_len;
                     v.commitJournal(v.journal_len);
+                } else if (keep.losesNames()) |lose| {
+                    report.journal_ops_kept = if (lose) 0 else v.journal_len;
+                    v.commitJournal(report.journal_ops_kept);
                 } else if (v.persona.journalPrefixOnCrash()) {
                     // Decisions are phrased so that 0 means "survives" (M3 shrinking).
-                    const keep: u32 = v.journal_len - @as(u32, @intCast(d.uniform(.crash, @as(u64, v.journal_len) + 1)));
-                    report.journal_ops_kept = keep;
-                    v.commitJournal(keep);
+                    const kept: u32 = v.journal_len - @as(u32, @intCast(d.uniform(.crash, @as(u64, v.journal_len) + 1)));
+                    report.journal_ops_kept = kept;
+                    v.commitJournal(kept);
                 } else {
                     var k: u32 = 0;
                     while (k < v.journal_len) : (k += 1) {
@@ -2139,7 +2276,7 @@ pub const Vfs = struct {
                     const ino: InodeId = @intCast(idx);
                     if (!v.isDirty(ino)) continue;
                     report.inodes_dirty += 1;
-                    if (v.tearInode(ino, d, torn_writes and !v.persona.atomicWrites())) report.inodes_torn += 1;
+                    if (v.tearInode(ino, d, torn_writes and !v.persona.atomicWrites(), keep, &report)) report.inodes_torn += 1;
                 }
             },
         }
@@ -2154,16 +2291,29 @@ pub const Vfs = struct {
         return report;
     }
 
+    /// One choice about unsynced data: whether the new is lost.
+    /// `matters`: the file keeps a name, and the two differ.
+    fn losesData(d: *decide.Decider, keep: Keep, report: *CrashReport, matters: bool) bool {
+        const lose = keep.losesData() orelse d.boolean(.crash);
+        if (matters) {
+            report.data_choices += 1;
+            report.data_lost += @intFromBool(lose);
+        }
+        return lose;
+    }
+
     /// Decides what survives of an unsynced file. Returns true if the result
     /// mixes old and new contents.
-    fn tearInode(v: *Vfs, ino: InodeId, d: *decide.Decider, torn_writes: bool) bool {
+    fn tearInode(v: *Vfs, ino: InodeId, d: *decide.Decider, torn_writes: bool, keep: Keep, report: *CrashReport) bool {
         const i = &v.inodes[ino];
+        // The names are settled: the durable ones are what is left.
+        const named = i.dur_links > 0;
         if (!torn_writes) {
-            if (!d.boolean(.crash)) v.syncData(ino);
+            if (!losesData(d, keep, report, named and v.dataDiffers(ino))) v.syncData(ino);
             v.resetCurToDur(ino);
             return false;
         }
-        const new_len = if (!d.boolean(.crash)) i.cur_len_bytes else i.dur_len_bytes;
+        const new_len = if (!losesData(d, keep, report, named and i.cur_len_bytes != i.dur_len_bytes)) i.cur_len_bytes else i.dur_len_bytes;
         const old_len = i.dur_len_bytes;
         const cur = v.curSlots(ino);
         const dur = v.durSlots(ino);
@@ -2186,7 +2336,12 @@ pub const Vfs = struct {
                 while (s < sectors_per_page) : (s += 1) {
                     const off = s * sector_bytes;
                     const abs: u64 = @as(u64, p) * page_bytes + off;
-                    const take_new = c == o or !d.boolean(.crash);
+                    const differs = named and c != o and abs < new_len and blk: {
+                        const len: usize = @intCast(@min(sector_bytes, new_len - abs));
+                        const new = v.pageData(c)[off..][0..len];
+                        break :blk if (abs < old_len) !std.mem.eql(u8, new, v.pageData(o)[off..][0..len]) else !std.mem.allEqual(u8, new, 0);
+                    };
+                    const take_new = c == o or !losesData(d, keep, report, differs);
                     if (take_new) {
                         @memcpy(buf[off..][0..sector_bytes], v.pageData(c)[off..][0..sector_bytes]);
                         any_new = true;
@@ -3225,4 +3380,58 @@ test "disk full and file too big" {
     }
     try testing.expect(got_full);
     try v.checkPageConservation();
+}
+
+/// A drawn sequence of file operations, the same for the same seed.
+fn drawnOps(v: *Vfs, seed: u64) !void {
+    var d = decide.Decider.init(seed);
+    const names = [_][]const u8{ "a", "b", "c", "e" };
+    for (0..3 + d.uniform(.fuzz, 24)) |_| {
+        const name = names[@intCast(d.uniform(.fuzz, names.len))];
+        const other = names[@intCast(d.uniform(.fuzz, names.len))];
+        const ino: ?InodeId = v.lookup(root_inode, name) catch null;
+        const byte: [700]u8 = @splat('a' + @as(u8, @intCast(d.uniform(.fuzz, 3))));
+        switch (d.uniform(.fuzz, 9)) {
+            0 => _ = v.createFile(root_inode, name, .{ .truncate = d.boolean(.fuzz) }) catch {},
+            1, 2, 3 => if (ino) |i| {
+                _ = v.write(i, d.uniform(.fuzz, 3) * 300, byte[0 .. 1 + d.uniform(.fuzz, 700)]) catch {};
+            },
+            4 => if (ino) |i| v.setLength(i, d.uniform(.fuzz, 900)) catch {},
+            5 => if (ino) |i| v.sync(i),
+            6 => v.rename(root_inode, name, root_inode, other) catch {},
+            7 => v.deleteFile(root_inode, name) catch {},
+            8 => if (ino) |i| v.hardLink(i, root_inode, other) catch {},
+            else => unreachable,
+        }
+    }
+}
+
+test "crash: what atRisk says a power loss can leave is what one told to leave it does, on every persona" {
+    var seen: [@typeInfo(Survival).@"enum".field_names.len]u32 = @splat(0);
+    for (std.enums.values(Persona)) |persona| {
+        for (0..300) |seed| {
+            const torn = seed % 2 == 0;
+            const metadata = seed % 5 != 0;
+            var risk: Vfs.Risk = undefined;
+            {
+                var v = try testVfs(persona);
+                defer v.deinit();
+                try drawnOps(&v, seed);
+                risk = v.atRisk(metadata);
+            }
+            var buf: [4]Vfs.Leaves = undefined;
+            for (risk.leaves(&buf)) |leaf| {
+                var v = try testVfs(persona);
+                defer v.deinit();
+                try drawnOps(&v, seed);
+                var d = decide.Decider.init(seed);
+                const report = v.crashKeeping(.power_loss, &d, torn, metadata, leaf.keep);
+                try testing.expectEqual(leaf.survival, report.survival(.power_loss));
+                try v.checkPageConservation();
+                seen[@backingInt(leaf.survival)] += 1;
+            }
+        }
+    }
+    // Each was met often enough to say so.
+    for ([_]Survival{ .clean, .kept, .lost, .names_only, .data_only }) |s| try testing.expect(seen[@backingInt(s)] >= 20);
 }

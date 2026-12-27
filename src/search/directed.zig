@@ -24,6 +24,20 @@
 //! the simulator did not log as it ended. An operation of a batch is left
 //! out (`Op.cut`): its draws cannot be told from the batch's others.
 //!
+//! **Crash points** (P0.4, revision 200): an armed crash (`Env.crashAt`)
+//! that draws when it comes could come at each file operation it counts.
+//! Each is a target at the operation's site, told apart by what the crash
+//! leaves (`Survival`), by how many counted operations came before it
+//! there, by the crashes before it, and by the persona, whose rules say
+//! what can be left. The third and later operations at a site come after
+//! every other target, and in turn with fresh runs. No draw is made
+//! for it: the flip forces the draws `crashAt` made, and a key that says
+//! what the disk keeps, which is no draw of any other run
+//! (`Decider.steer`): what survives is otherwise many draws, one per name
+//! and sector, more than a run may force. A crash the body makes
+//! (`crashAndReboot`, `crashNode`) has no operation; what it leaves is a
+//! target of its node.
+//!
 //! A run that failed offers nothing: its children would fail the same way.
 //!
 //! Only what the simulator can be seen to vary is a target: an outcome a
@@ -36,6 +50,9 @@ const Allocator = std.mem.Allocator;
 const decide = @import("../sim/decide.zig");
 const rules = @import("../sim/rules.zig");
 const explore = @import("explore.zig");
+const vfs = @import("../model/vfs.zig");
+
+pub const Survival = vfs.Survival;
 
 /// What an operation did.
 pub const Outcome = struct {
@@ -44,6 +61,14 @@ pub const Outcome = struct {
     class: decide.DrawClass = .fault_other,
     /// With `.failed`: the error (`@intFromError`).
     err: u16 = 0,
+    /// With `.crash`: what of the unsynced it left, which counted operation
+    /// at the site it came at since the node's last crash (from 1; 0: a
+    /// crash the body made), the node's crashes before it (3: three or
+    /// more), and the process that died alone (0: the node crashed).
+    survival: Survival = .process,
+    nth: u16 = 0,
+    crashes: u8 = 0,
+    process: u8 = 0,
 
     pub const Kind = enum(u8) {
         /// It succeeded (a read at the end of a file included).
@@ -52,6 +77,8 @@ pub const Outcome = struct {
         fault,
         /// It returned an error that no fault drawn inside it gave.
         failed,
+        /// The node (or the process) crashed as it began.
+        crash,
     };
 
     pub fn errorName(o: Outcome) []const u8 {
@@ -63,6 +90,20 @@ pub const Outcome = struct {
             .ok => try w.writeAll("succeeded"),
             .fault => try w.print("met a fault: {t}", .{o.class}),
             .failed => try w.print("failed with error.{s}", .{o.errorName()}),
+            .crash => {
+                if (o.nth > 0) try w.print("crashed as number {d} there began", .{o.nth}) else try w.writeAll("crashed by the test");
+                if (o.crashes > 0) try w.print(", after {d}{s} crash{s}", .{ o.crashes, if (o.crashes == crashes_max) " or more" else "", if (o.crashes == 1) "" else "es" });
+                if (o.process > 0) return w.print(": process {d} died", .{o.process});
+                try w.writeAll(switch (o.survival) {
+                    .process => ": a process crash",
+                    .clean => ": a power loss with nothing unsynced",
+                    .kept => ": a power loss that kept all",
+                    .lost => ": a power loss that lost all that was unsynced",
+                    .names_only => ": a power loss that kept the names and lost the unsynced data",
+                    .data_only => ": a power loss that kept the data and lost the new names",
+                    .part => ": a power loss that lost a part",
+                });
+            },
         }
     }
 };
@@ -82,14 +123,89 @@ pub const Op = struct {
     cut: bool = false,
 };
 
+/// A node's crashes are told apart up to this many.
+const crashes_max = 3;
+/// Operations at a site after this many are gone for last.
+const early_max = 2;
+
+/// The sites of crashes with no operation: this and the node.
+const body_sites: u16 = 0xff00;
+/// An operation the call recorder could not group.
+pub const no_site: u16 = 0xfeff;
+
+/// An operation at which an armed crash could have come, or a crash.
+pub const CrashPoint = struct {
+    /// Its group in the call recorder, or `body_sites` and the node for a
+    /// crash the body made.
+    site: u16,
+    node: u8,
+    proc: u8 = 0,
+    /// The operations the armed crash had counted before it.
+    count: u32 = 0,
+    /// `left_key` draws from 0 to `within - 1`; null when it was given.
+    within: u32 = 0,
+    left_key: ?u64 = null,
+    mode: vfs.CrashMode,
+    mode_key: ?u64 = null,
+    /// What says what is kept (`vfs.Keep`).
+    keep_key: ?u64,
+    /// What a power loss here could lose.
+    risk: vfs.Vfs.Risk = .{},
+    /// The crash came here, and left this.
+    came: ?Survival = null,
+};
+
 /// The operations of a run.
 pub const OpLog = struct {
     ops: []Op,
     len: usize = 0,
+    crashes: []CrashPoint,
+    crashes_len: usize = 0,
+    /// The armed crash is under way: `crashed` is about the last crash
+    /// point (`.logged`), or about one there was no room for.
+    crashing: enum { no, logged, unlogged } = .no,
     overflowed: bool = false,
 
-    pub fn init(buf: []Op) OpLog {
-        return .{ .ops = buf };
+    pub fn init(buf: []Op, crashes: []CrashPoint) OpLog {
+        return .{ .ops = buf, .crashes = crashes };
+    }
+
+    /// `now`: the node crashes here, and `crashed` says what it left.
+    pub fn addCrash(l: *OpLog, p: CrashPoint, now: bool) void {
+        if (l.crashes_len == l.crashes.len) {
+            l.overflowed = true;
+            if (now) l.crashing = .unlogged;
+            return;
+        }
+        l.crashes[l.crashes_len] = p;
+        l.crashes_len += 1;
+        if (now) l.crashing = .logged;
+    }
+
+    /// A node crashed: the armed crash `addCrash` was told of, or the
+    /// body's.
+    pub fn crashed(l: *OpLog, node: u8, keep_key: ?u64, risk: vfs.Vfs.Risk, report: vfs.CrashReport, mode: vfs.CrashMode) void {
+        const crashing = l.crashing;
+        l.crashing = .no;
+        if (crashing == .unlogged) return;
+        if (crashing == .logged) {
+            const p = &l.crashes[l.crashes_len - 1];
+            assert(p.node == node);
+            p.came = report.survival(mode);
+            return;
+        }
+        l.addCrash(.{
+            .site = body_sites + node,
+            .node = node,
+            .mode = mode,
+            .keep_key = keep_key,
+            .risk = risk,
+            .came = report.survival(mode),
+        }, false);
+    }
+
+    pub fn points(l: *const OpLog) []const CrashPoint {
+        return l.crashes[0..l.crashes_len];
     }
 
     pub fn add(l: *OpLog, op: Op) void {
@@ -114,7 +230,12 @@ pub const Status = enum(u8) {
     not_reached,
 };
 
-pub const Key = struct { site: u16, outcome: Outcome };
+pub const Key = struct {
+    site: u16,
+    outcome: Outcome,
+    /// A crash's: what one leaves differs by persona.
+    persona_index: ?u8 = null,
+};
 
 /// Times an open target is flipped before it is filed as not reached.
 pub const tries_max = 3;
@@ -150,8 +271,12 @@ pub const Plan = struct {
 pub const Directed = struct {
     gpa: Allocator,
     table: std.AutoArrayHashMapUnmanaged(Key, Info) = .empty,
-    /// Open targets, first found first, one queue per persona.
+    /// Open targets, first found first: two queues per persona, the second
+    /// of crashes at a site's later operations.
     queues: []std.ArrayList(Key),
+    /// Per persona: its last run with only those left was one of them, not
+    /// a fresh one.
+    went_late: []bool,
     heads: []usize,
     /// The target the run under way goes for.
     trying: ?Key = null,
@@ -165,12 +290,15 @@ pub const Directed = struct {
     dropped: u32 = 0,
 
     pub fn init(gpa: Allocator, personas: usize) !Directed {
-        const queues = try gpa.alloc(std.ArrayList(Key), personas);
+        const queues = try gpa.alloc(std.ArrayList(Key), personas * 2);
         errdefer gpa.free(queues);
-        const heads = try gpa.alloc(usize, personas);
+        const heads = try gpa.alloc(usize, personas * 2);
+        errdefer gpa.free(heads);
+        const went_late = try gpa.alloc(bool, personas);
+        @memset(went_late, false);
         @memset(queues, .empty);
         @memset(heads, 0);
-        return .{ .gpa = gpa, .queues = queues, .heads = heads };
+        return .{ .gpa = gpa, .queues = queues, .heads = heads, .went_late = went_late };
     }
 
     pub fn deinit(d: *Directed) void {
@@ -180,6 +308,7 @@ pub const Directed = struct {
         d.current.deinit(d.gpa);
         d.gpa.free(d.queues);
         d.gpa.free(d.heads);
+        d.gpa.free(d.went_late);
         d.* = undefined;
     }
 
@@ -193,8 +322,20 @@ pub const Directed = struct {
     /// valid until the next call.
     pub fn next(d: *Directed, persona_index: u8) !?Plan {
         d.trying = null;
-        const q = &d.queues[persona_index];
-        const head = &d.heads[persona_index];
+        if (try d.nextIn(@as(usize, persona_index) * 2)) |plan| return plan;
+        // Fresh runs go on too: they find what no known run leads to.
+        if (!d.went_late[persona_index]) if (try d.nextIn(@as(usize, persona_index) * 2 + 1)) |plan| {
+            d.went_late[persona_index] = true;
+            return plan;
+        };
+        d.went_late[persona_index] = false;
+        d.fresh += 1;
+        return null;
+    }
+
+    fn nextIn(d: *Directed, queue: usize) !?Plan {
+        const q = &d.queues[queue];
+        const head = &d.heads[queue];
         while (head.* < q.items.len) {
             const key = q.items[head.*];
             head.* += 1;
@@ -207,11 +348,8 @@ pub const Directed = struct {
             try d.current.appendSlice(d.gpa, p.forced);
             return .{ .seed = p.seed, .iteration = p.iteration, .forced = d.current.items };
         }
-        if (head.* == q.items.len) {
-            q.clearRetainingCapacity();
-            head.* = 0;
-        }
-        d.fresh += 1;
+        q.clearRetainingCapacity();
+        head.* = 0;
         return null;
     }
 
@@ -245,10 +383,89 @@ pub const Directed = struct {
                     .seed = seed,
                     .iteration = iteration,
                     .forced = &.{},
-                }, forced, x.key);
+                }, forced, &.{.{ .key = x.key, .value = std.math.maxInt(u64) }});
             }
         }
-        // The flip that was tried and did not reach its target.
+    }
+
+    /// The crashes of a run, and the points where its armed crash could
+    /// have come instead. Like `observe`, before `settle`.
+    pub fn observeCrashes(d: *Directed, persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced, points: []const CrashPoint, failed: bool) !void {
+        // Counted operations per site since its node's last crash, and
+        // crashes per node.
+        var nths: [rules.Recorder.max]u16 = @splat(0);
+        var crashes: [256]u8 = @splat(0);
+        const parent: Parent = .{ .persona_index = persona_index, .seed = seed, .iteration = iteration, .forced = &.{} };
+        for (points) |*p| {
+            defer if (p.came != null and p.proc == 0) {
+                crashes[p.node] = @min(crashes[p.node] + 1, crashes_max);
+                for (points) |*q| if (q.node == p.node and q.site < nths.len) {
+                    nths[q.site] = 0;
+                };
+            };
+            if (p.site == no_site) {
+                d.dropped += 1;
+                continue;
+            }
+            const by_body = p.site >= body_sites;
+            if (!by_body) nths[p.site] +|= 1;
+            var key: Key = .{ .site = p.site, .persona_index = persona_index, .outcome = .{
+                .kind = .crash,
+                .nth = if (by_body) 0 else nths[p.site],
+                .crashes = crashes[p.node],
+                .process = p.proc,
+            } };
+            if (p.came) |survival| {
+                key.outcome.survival = survival;
+                try d.reach(key, @intCast(forced.len));
+            }
+            offers: {
+                if (failed) break :offers;
+                // Where it comes was given, not drawn: nowhere else.
+                if (p.came == null and (p.left_key == null or p.count >= p.within)) break :offers;
+                var flips: [3]decide.Forced = undefined;
+                var n: usize = 0;
+                if (p.came == null) {
+                    flips[0] = .{ .key = p.left_key.?, .value = decide.valueFor(.uniform, p.within, p.count) };
+                    n = 1;
+                }
+                // What a power loss could leave here, worst first.
+                var leaves_buf: [4]vfs.Vfs.Leaves = undefined;
+                const leaves = p.risk.leaves(&leaves_buf);
+                for ([_]vfs.CrashMode{ .power_loss, .process_crash }) |mode| {
+                    var m = n;
+                    if (mode != p.mode) {
+                        const k = p.mode_key orelse continue;
+                        flips[m] = .{ .key = k, .value = decide.valueFor(.boolean, 2, @intFromBool(mode == .power_loss)) };
+                        m += 1;
+                    } else if (p.came == null) if (p.mode_key) |k| {
+                        // A parent's mode is its own draw's: said again,
+                        // so that it does not rest on it.
+                        flips[m] = .{ .key = k, .value = decide.valueFor(.boolean, 2, @intFromBool(mode == .power_loss)) };
+                        m += 1;
+                    };
+                    if (mode == .process_crash) {
+                        key.outcome.survival = .process;
+                        if (m > 0) try d.offer(key, parent, forced, flips[0..m]);
+                        continue;
+                    }
+                    for (leaves) |leaf| {
+                        key.outcome.survival = leaf.survival;
+                        var k = m;
+                        if (leaf.keep != .drawn) {
+                            flips[k] = .{ .key = p.keep_key orelse continue, .value = decide.valueFor(.uniform, vfs.keep_count, @backingInt(leaf.keep)) };
+                            k += 1;
+                        }
+                        if (k > 0) try d.offer(key, parent, forced, flips[0..k]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The run is over: the flip that was tried and did not reach its
+    /// target.
+    pub fn settle(d: *Directed) void {
         if (d.trying) |key| {
             d.trying = null;
             const info = d.table.getPtr(key).?;
@@ -272,50 +489,49 @@ pub const Directed = struct {
         };
     }
 
-    /// `key` is reached by `parent` with `flip` forced to its other
-    /// outcome, when not reached already.
-    fn offer(d: *Directed, key: Key, parent: Parent, forced: []const decide.Forced, flip: u64) !void {
+    /// `key` is reached by `parent` with `flips` forced too, when not
+    /// reached already.
+    fn offer(d: *Directed, key: Key, parent: Parent, forced: []const decide.Forced, flips: []const decide.Forced) !void {
         const e = try d.table.getOrPut(d.gpa, key);
         if (e.found_existing) {
             const info = e.value_ptr;
             if (info.status != .open or info.parent != null) return;
         } else e.value_ptr.* = .{ .status = .open };
-        if (forced.len + 1 > forced_max) {
-            d.dropped += 1;
-            return;
-        }
-        const list = try d.gpa.alloc(decide.Forced, forced.len + 1);
-        errdefer d.gpa.free(list);
-        var n: usize = 0;
-        var placed = false;
-        const value = std.math.maxInt(u64); // a chance, taken
+        // The parent's keys that no flip replaces, then the flips.
+        var buf: [forced_max]decide.Forced = undefined;
+        var list: std.ArrayList(decide.Forced) = .initBuffer(&buf);
         for (forced) |f| {
-            if (f.key == flip) continue;
-            if (!placed and flip < f.key) {
-                list[n] = .{ .key = flip, .value = value };
-                n += 1;
-                placed = true;
+            const replaced = for (flips) |x| {
+                if (x.key == f.key) break true;
+            } else false;
+            if (!replaced) list.appendBounded(f) catch return d.tooMany();
+        }
+        for (flips) |x| list.appendBounded(x) catch return d.tooMany();
+        std.mem.sortUnstable(decide.Forced, list.items, {}, struct {
+            fn less(_: void, a: decide.Forced, b: decide.Forced) bool {
+                return a.key < b.key;
             }
-            list[n] = f;
-            n += 1;
-        }
-        if (!placed) {
-            list[n] = .{ .key = flip, .value = value };
-            n += 1;
-        }
+        }.less);
         var p = parent;
-        p.forced = if (n == list.len) list else try d.gpa.realloc(list, n);
-        try d.queues[p.persona_index].append(d.gpa, key);
+        p.forced = try d.gpa.dupe(decide.Forced, list.items);
+        errdefer d.gpa.free(p.forced);
+        const late = key.outcome.kind == .crash and key.outcome.nth > early_max;
+        try d.queues[@as(usize, p.persona_index) * 2 + @intFromBool(late)].append(d.gpa, key);
         e.value_ptr.parent = p;
     }
 
-    /// Distinct sites among the targets.
+    fn tooMany(d: *Directed) void {
+        d.dropped += 1;
+    }
+
+    /// Distinct sites among the targets (a node the body crashed is one).
     pub fn sites(d: *const Directed) u32 {
         var seen: std.StaticBitSet(rules.Recorder.max) = .empty;
+        var nodes: std.StaticBitSet(256) = .empty;
         for (d.table.keys()) |k| {
-            if (k.site < rules.Recorder.max) seen.set(k.site);
+            if (k.site >= body_sites) nodes.set(k.site - body_sites) else if (k.site < rules.Recorder.max) seen.set(k.site);
         }
-        return @intCast(seen.count());
+        return @intCast(seen.count() + nodes.count());
     }
 
     pub fn count(d: *const Directed, status: Status) u32 {
@@ -325,7 +541,8 @@ pub const Directed = struct {
     }
 
     /// The report (`Options.targets_report`), sites named from `rec`.
-    pub fn fill(d: *const Directed, r: *Report, rec: *const rules.Recorder) void {
+    /// `personas`: the check's.
+    pub fn fill(d: *const Directed, r: *Report, rec: *const rules.Recorder, personas: []const vfs.Persona) void {
         r.* = .{
             .reached = d.count(.reached),
             .open = d.count(.open),
@@ -341,6 +558,7 @@ pub const Directed = struct {
                 if (info.status != want) continue;
                 if (r.listed_len == Report.list_max) return;
                 r.listed[r.listed_len] = .of(key, info, rec);
+                if (key.persona_index) |i| r.listed[r.listed_len].persona = personas[i];
                 r.listed_len += 1;
             }
         }
@@ -376,9 +594,9 @@ pub const Report = struct {
     }
 
     /// Whether a target at a site of this kind and path (or any path, if
-    /// null) has this status and outcome. A listed path is cut at
+    /// null) has this status and outcome (`kind` null: a crash the body made). A listed path is cut at
     /// `Listed.path_max` bytes.
-    pub fn has(r: *const Report, status: Status, kind: rules.Kind, path: ?[]const u8, outcome: Outcome) bool {
+    pub fn has(r: *const Report, status: Status, kind: ?rules.Kind, path: ?[]const u8, outcome: Outcome) bool {
         for (r.list()) |*t| {
             if (t.status != status or t.kind != kind or !std.meta.eql(t.outcome, outcome)) continue;
             if (path) |p| {
@@ -411,8 +629,12 @@ pub const Report = struct {
 pub const Listed = struct {
     status: Status,
     outcome: Outcome,
-    kind: rules.Kind,
+    /// Null: no operation, a crash the test's body made.
+    kind: ?rules.Kind,
     node: u8,
+    /// A crash's; null for the other outcomes, which are the same target
+    /// on every persona.
+    persona: ?vfs.Persona = null,
     peer_node: ?u8,
     port: ?u16,
     path_buf: [path_max]u8,
@@ -425,7 +647,8 @@ pub const Listed = struct {
     pub const path_max = 96;
 
     fn of(key: Key, info: Info, rec: *const rules.Recorder) Listed {
-        var l: Listed = .{ .status = info.status, .outcome = key.outcome, .kind = .open, .node = 0, .peer_node = null, .port = null, .path_buf = undefined, .path_len = 0, .has_path = false, .depth = info.depth };
+        var l: Listed = .{ .status = info.status, .outcome = key.outcome, .kind = null, .node = 0, .peer_node = null, .port = null, .path_buf = undefined, .path_len = 0, .has_path = false, .depth = info.depth };
+        if (key.site >= body_sites) l.node = @intCast(key.site - body_sites);
         if (key.site >= rec.len) return l;
         const g = &rec.groups[key.site];
         l.kind = g.kind;
@@ -446,13 +669,14 @@ pub const Listed = struct {
     }
 
     pub fn write(l: *const Listed, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{t}", .{l.kind});
+        if (l.kind) |k| try w.print("{t}", .{k}) else try w.writeAll("the machine");
         if (l.path()) |p| try w.print(" \"{s}\"", .{p});
         if (l.node != 0) try w.print(" on node {d}", .{l.node});
         if (l.peer_node) |n| try w.print(" to node {d}", .{n});
         if (l.port) |n| try w.print(" port {d}", .{n});
         try w.writeAll(" ");
         try l.outcome.write(w);
+        if (l.persona) |p| try w.print(" ({t})", .{p});
     }
 };
 
@@ -470,6 +694,7 @@ test "an untaken fault is an open target, flipped from its run; a flip that miss
     // its own.
     const draws = [_]decide.Domain{ fault(10, .io_error, false, 1), fault(11, .short_io, false, 1), fault(12, .resource, false, 2) };
     try d.observe(0, 77, 0, &.{}, &.{.{ .site = 0, .err = 0, .from = 0, .to = 3, .path = 1 }}, &draws, false, false);
+    d.settle();
     try std.testing.expectEqual(@as(u32, 1), d.count(.reached));
     try std.testing.expectEqual(@as(u32, 2), d.count(.open));
     const io: Key = .{ .site = 0, .outcome = .{ .kind = .fault, .class = .io_error } };
@@ -479,6 +704,7 @@ test "an untaken fault is an open target, flipped from its run; a flip that miss
     try std.testing.expectEqualSlices(decide.Forced, &.{.{ .key = 10, .value = std.math.maxInt(u64) }}, plan.forced);
     // The flip reaches it: the fault is taken.
     try d.observe(0, 77, 0, plan.forced, &.{.{ .site = 0, .err = @intFromError(error.InputOutput), .from = 0, .to = 1, .path = 1 }}, &.{fault(10, .io_error, true, 1)}, false, false);
+    d.settle();
     try std.testing.expectEqual(Status.reached, d.table.get(io).?.status);
     try std.testing.expectEqual(@as(u16, 1), d.table.get(io).?.depth);
     // The short transfer's flip misses (its key drew something else):
@@ -488,16 +714,82 @@ test "an untaken fault is an open target, flipped from its run; a flip that miss
         const p = (try d.next(0)).?;
         try std.testing.expect(p.forced.len == 1);
         try d.observe(0, 77, 0, p.forced, &.{}, &.{}, false, false);
+        d.settle();
         if (i + 1 < tries_max) {
             try std.testing.expectEqual(Status.open, d.table.get(short).?.status);
             try std.testing.expectEqual(@as(?Plan, null), try d.next(0)); // no parent until a run offers one
             try d.observe(0, 78, 0, &.{}, &.{.{ .site = 0, .err = 0, .from = 0, .to = 1, .path = 1 }}, &.{fault(20, .short_io, false, 1)}, false, false);
+            d.settle();
         }
     }
     try std.testing.expectEqual(Status.not_reached, d.table.get(short).?.status);
     // An error no fault gave is its own outcome.
     try d.observe(0, 79, 0, &.{}, &.{.{ .site = 1, .err = @intFromError(error.FileNotFound), .from = 0, .to = 0, .path = 1 }}, &.{}, false, false);
+    d.settle();
     try std.testing.expect(d.table.contains(.{ .site = 1, .outcome = .{ .kind = .failed, .err = @intFromError(error.FileNotFound) } }));
+}
+
+test "crash points: operations are counted afresh after a crash, and one without a site is left out" {
+    const gpa = std.testing.allocator;
+    var d = try Directed.init(gpa, 1);
+    defer d.deinit();
+    const point: CrashPoint = .{ .site = 4, .node = 0, .within = 9, .left_key = 70, .mode = .power_loss, .keep_key = 80 };
+    var points: [6]CrashPoint = @splat(point);
+    for (&points, 0..) |*p, i| p.count = @intCast(i);
+    // Its first and second operations, a crash at an operation with no
+    // site, then the first one again, and one past where the crash can come.
+    points[2].came = .kept;
+    points[2].site = no_site;
+    points[3].left_key = 71;
+    points[4].count = 9;
+    points[5].site = 5;
+    points[5].count = 8;
+    points[5].risk = .{ .names = true, .data_names_lost = true };
+    try d.observeCrashes(0, 1, 0, &.{}, &points, false);
+    const at = struct {
+        fn at(site: u16, survival: Survival, nth: u16, crashes: u8) Key {
+            return .{ .site = site, .persona_index = 0, .outcome = .{ .kind = .crash, .survival = survival, .nth = nth, .crashes = crashes } };
+        }
+    }.at;
+    const want = [_]Key{ at(4, .clean, 1, 0), at(4, .clean, 2, 0), at(4, .clean, 1, 1), at(5, .lost, 1, 1), at(5, .data_only, 1, 1), at(5, .kept, 1, 1) };
+    for (want) |k| try std.testing.expectEqual(Status.open, d.table.get(k).?.status);
+    try std.testing.expectEqual(want.len, d.table.count());
+    try std.testing.expectEqual(@as(u32, 1), d.dropped);
+    // The flip: the crash's place, where it was drawn from.
+    const plan = (try d.next(0)).?;
+    try std.testing.expectEqualSlices(decide.Forced, &.{.{ .key = 70, .value = 0 }}, plan.forced);
+}
+
+test "crash points: every persona takes its later ones in turn with fresh runs" {
+    const gpa = std.testing.allocator;
+    var points: [500]CrashPoint = undefined;
+    for (&points, 0..) |*p, i| p.* = .{ .site = 0, .node = 0, .count = @intCast(i), .within = 500, .left_key = 7, .mode = .power_loss, .keep_key = 8 };
+    for (1..5) |personas| {
+        var d = try Directed.init(gpa, personas);
+        defer d.deinit();
+        for (0..personas) |pi| try d.observeCrashes(@intCast(pi), 1, 0, &.{}, &points, false);
+        var fresh: [4]u32 = @splat(0);
+        for (0..100) |_| for (0..personas) |pi| {
+            if (try d.next(@intCast(pi)) == null) fresh[pi] += 1;
+            d.settle();
+        };
+        // The first two operations, then every other run.
+        for (fresh[0..personas]) |n| try std.testing.expectEqual(@as(u32, 49), n);
+    }
+}
+
+test "crash points: a crash the log had no room for is not taken for the body's" {
+    var ops: [1]Op = undefined;
+    var points: [1]CrashPoint = undefined;
+    var l: OpLog = .init(&ops, &points);
+    const p: CrashPoint = .{ .site = 0, .node = 0, .mode = .power_loss, .keep_key = null };
+    l.addCrash(p, true);
+    l.crashed(0, null, .{}, .{}, .power_loss);
+    try std.testing.expectEqual(@as(?Survival, .clean), l.points()[0].came);
+    l.addCrash(p, true);
+    try std.testing.expect(l.overflowed and l.crashing == .unlogged);
+    l.crashed(0, null, .{}, .{}, .power_loss);
+    try std.testing.expect(l.crashing == .no);
 }
 
 test "a child keeps its parent's forced keys, sorted, with the flip among them" {
@@ -506,6 +798,7 @@ test "a child keeps its parent's forced keys, sorted, with the flip among them" 
     defer d.deinit();
     const parent = [_]decide.Forced{ .{ .key = 5, .value = 1 }, .{ .key = 50, .value = 2 } };
     try d.observe(0, 1, 0, &parent, &.{.{ .site = 3, .err = 0, .from = 0, .to = 1, .path = 0 }}, &.{fault(20, .io_error, false, 0)}, false, false);
+    d.settle();
     const plan = (try d.next(0)).?;
     try std.testing.expectEqualSlices(decide.Forced, &.{ .{ .key = 5, .value = 1 }, .{ .key = 20, .value = std.math.maxInt(u64) }, .{ .key = 50, .value = 2 } }, plan.forced);
 }

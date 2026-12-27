@@ -990,7 +990,23 @@ is known, and the iterations ran out) or not reached (three flips did not
 reach it). With `report` on, the check prints a summary and the open
 targets at the end. Only what a rate in `.faults` or a rule's
 `chance_ppm` can draw is a target: set the rates of the faults you want
-explored above 0. Directed exploration runs one worker without forking,
+explored above 0.
+
+A crash is gone for in the same way when the test arms one with
+`env.crashAt(.{})` and lets it draw where it comes
+([section 5](#5-crashes-and-durability)). Each operation it
+could come at is a target, with each thing it could leave there on each
+persona: a process crash, or a power loss that keeps everything unsynced,
+loses it, keeps the new names and loses the data, or keeps the data and
+loses the names. So a file renamed
+into place without a sync is met with its name and without its contents,
+without waiting for the draws that give that. What a crash the body makes
+(`crashAndReboot`, `crashNode`) leaves is a target too. `.within` bounds
+where the crash can come. Each operation gives up to five targets, and
+the third and later ones at a site are gone for last, so give the check a
+few hundred iterations, and look at how many the report leaves open.
+
+Directed exploration runs one worker without forking,
 and keeps no corpus.
 
 ### Keeping the corpus

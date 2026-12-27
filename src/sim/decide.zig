@@ -506,6 +506,25 @@ pub const Decider = struct {
         return r;
     }
 
+    /// The key of a decision only an overlay makes (`steer`), of the
+    /// running task and `id`; null outside a task's key context.
+    pub fn steerKey(d: *Decider, stream: Stream, id: u64) ?u64 {
+        const c = d.ctx orelse return null;
+        // Salted apart from the counters' keys and from `chanceAt`'s.
+        return mix(c.prefix(stream), mix(id, 0x5374_6565_724b_6579));
+    }
+
+    /// Which of `n` outcomes an overlay forces at `key`; 0 when none does.
+    /// Not a draw (revision 200): a run nothing steers neither makes it nor
+    /// logs it, so seeds and exhaustive searches are as without it.
+    pub fn steer(d: *Decider, stream: Stream, key: ?u64, n: u64) u64 {
+        const k = key orelse return 0;
+        const o = d.overlay orelse return 0;
+        if (!o.contains(k) or o.forcedValue(k) == null) return 0;
+        const wide: u128 = @as(u128, d.keyedValue(stream, k)) * @as(u128, n);
+        return @intCast(wide >> 64);
+    }
+
     /// Uniform in `[0, n)`; `n` must be non-zero. Lemire multiply-shift.
     pub fn uniform(d: *Decider, stream: Stream, n: u64) u64 {
         const r = d.uniformRaw(stream, n);
@@ -727,4 +746,29 @@ test "valueFor forces every outcome" {
     try std.testing.expectEqual(DomainKind.chance, log_buf[0].kind);
     try std.testing.expectEqual(@as(u64, 3), log_buf[2].outcomes);
     try std.testing.expectEqual(DomainKind.raw, log_buf[3].kind);
+}
+
+test "steer: only a forced key acts, and it moves no other draw" {
+    var d = Decider.init(3);
+    var plain = Decider.init(3);
+    var ctx = KeyContext.root;
+    var plain_ctx = KeyContext.root;
+    try std.testing.expectEqual(@as(?u64, null), d.steerKey(.crash, 1));
+    d.ctx = &ctx;
+    plain.ctx = &plain_ctx;
+    const key = d.steerKey(.crash, 1).?;
+    try std.testing.expect(key != d.steerKey(.crash, 2).?);
+    try std.testing.expectEqual(@as(u64, 0), d.steer(.crash, key, 5));
+    try std.testing.expectEqual(@as(u64, 0), d.keyed_draws);
+    for (0..5) |k| {
+        const o: Overlay = .{ .forced = &.{.{ .key = key, .value = valueFor(.uniform, 5, k) }} };
+        d.overlay = &o;
+        try std.testing.expectEqual(@as(u64, k), d.steer(.crash, key, 5));
+        // Shrunk away: as if it were not forced.
+        const none: Overlay = .{ .keep = &.{}, .forced = o.forced };
+        d.overlay = &none;
+        try std.testing.expectEqual(@as(u64, 0), d.steer(.crash, key, 5));
+        d.overlay = null;
+        try std.testing.expectEqual(plain.next(.crash), d.next(.crash));
+    }
 }

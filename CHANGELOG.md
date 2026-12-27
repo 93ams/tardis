@@ -5,6 +5,42 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 200 (core: crash points and what they leave, as directed targets; plan4.md P0.4)
+
+`Env.crashAt` draws at which file operation a crash comes, and the crash then draws what of the unsynced data and names survives, one draw per name change and per sector. A bug that needs one operation and one outcome (the name kept, the data lost) waits for both to be drawn. Directed exploration (revision 197) went for faults only.
+
+- **With `Options.explore = .directed`, each operation an armed crash counts is a crash point**, when `crashAt` draws where it comes. A target is the operation's site, which counted operation there it is, the crashes of the node before it (up to three), the persona, and what the crash leaves (`CrashSurvival`):
+  - a process crash;
+  - a power loss with nothing unsynced;
+  - a power loss that kept all, lost all, kept the names and lost the data, or kept the data and lost the names. One that lost a part is listed when a run has it, not gone for.
+- The third and later operations at a site are gone for after every other target, in turn with fresh runs. A log written and synced per record has a crash point at each, so give such a check more iterations; the report says how many are open.
+- Only what can happen is a target. A point with no unsynced data has no "lost the data". A new file whose name is lost has lost its data too. A rename over an existing file on ext4 or zfs takes the data with it, so "kept the names and lost the data" is a target there on xfs only. A `crashAt` given a mode keeps it, one given its place (`after_file_ops`) comes nowhere else, and a process's own crash (`CrashAt.process`) is told apart from its node's.
+- Limits: a crash that came hides the operations after it, which wait for a fresh run whose crash is drawn later. An operation the call recorder cannot group is counted in `dropped`.
+- **A crash the body makes** (`crashAndReboot`, `crashNode`) has no operation. What it leaves is a target of its node; `Target.kind` is null for it, and so is now optional.
+- **No draw is added.** Where the crash comes and its mode are forced through the draws `crashAt` already makes. What survives is forced through one key that is not a draw (`Decider.steer`): it acts only when a directed run or its token forces it, so seeds, traces and exhaustive searches are unchanged. Everything it forces is among what the crash could have drawn.
+- `TARDIS_REPLAY_FUZZY` cannot move that key to changed code, as it cannot a rule's `chance_ppm`.
+
+The plan asked for a "crash here?" draw at each sync and rename. The countdown's own draw already decides that, at every file operation, so none was needed.
+
+Evidence, in `src/tests/directed_test.zig`:
+- Six records, the last acknowledged without its sync. The loss needs a power loss at one operation among the 1,000 `crashAt` draws from. Forty random iterations pass; forty directed ones fail with `error.Lost`, and the failure replays from its shrunk token.
+- A file replaced by a rename without a sync: at the operation after the rename a crash leaves all, nothing, or the name alone, or is a process crash; each is reached, the renamed file with its data lost is met, and no target is left open. Every run is run twice and compared.
+- A synced file replaced so, on ext4, zfs and xfs: the empty file is met on xfs, no target for it is made on the others, and none is left open or not reached.
+- What `crashAndReboot` leaves is reached in each way it can, and so is a crash during the recovery after it.
+- A crash that must come at the fifth sync of one file, drawn among 5,000 operations, is found within 100 iterations.
+- A crash armed in `setup`, a process's own crash, a crash at an operation without a site, and a crash of two nodes at once, each node with its own targets.
+
+**Review** (a fresh reviewer, on the diff, with experiments). It found no fault in replay, determinism or memory, and five defects, all fixed and tested:
+- "kept the names and lost the data" was a target where the persona rules it out, and three misses there retired it for a persona where it was a real bug: 3 of 60 campaigns over ext4, zfs and xfs never found one that 60 of 60 found on xfs alone;
+- a crash at an operation without a site was reported as made by the test;
+- a sector that had not changed counted as kept or lost, so a crash that lost all could be listed as losing a part;
+- a process's death and its node's process crash were one target;
+- counting operations afresh after a crash had no test.
+
+It also showed that only the first three operations at a site were told apart, and that the report did not say so; each is now a target. Its second look, at the fixes, found that all personas shared the turn between later operations and fresh runs, so with two or four personas one of them had only the one and the next only the other: a bug at the fifth sync was found in 1 of 4 campaigns over ext4 and xfs, and in 4 of 4 with the two in the other order. Each persona now has its own turn. A test in `src/model/vfs.zig` checks, over random file operations on every persona, that a power loss told to leave what is said to be possible leaves it.
+
+**Verified.** Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries and the bug benchmark, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing (841 tests passed, 4 skipped); the same with `-Dsec` (826 passed, 19 skipped). Windows: 691 passed and 145 skipped, with `-Dsec` 678 and 158. Not run: release builds, `-Dlibc`, the Rust crate, SQLite, CPython. Not measured: what looking at the disk at each counted operation costs a directed run. Not tried: crash points in system-call mode.
+
 ## Revision 199 (core: system-call mode with libc runs a campaign on one thread)
 
 Two tests failed when the suite was built with `-Dlibc`, which the usual runs do not do. One was a mistake in the test, one a fault in the design.

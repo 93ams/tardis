@@ -197,7 +197,9 @@ Two other entry points:
   configurations; experimental.
 - `.explore = .directed` goes for every fault an operation could have met
   and did not, by replaying the run with that fault taken, and reports
-  which were reached ([guide](docs/guide.md#directed-exploration));
+  which were reached; with an armed crash, for every operation it could
+  come at and what it could leave
+  ([guide](docs/guide.md#directed-exploration));
   experimental.
 
 ## Choosing a mode

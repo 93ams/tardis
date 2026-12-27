@@ -197,3 +197,6 @@ Free to change in any release, and marked "Experimental
 - what revision 197 added: directed exploration (`Explore.directed`,
   `Options.targets_report`, `TargetsReport`, `Target`, `TargetStatus`,
   `TargetOutcome`) and a domain entry's `path`.
+- what revision 200 added: crash points as directed targets
+  (`CrashSurvival`, `TargetOutcome.survival`, `nth`,
+  `crashes` and `process`; `Target.persona`; a `Target.kind` that is null for a crash the body made).

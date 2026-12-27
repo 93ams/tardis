@@ -81,7 +81,7 @@ A run's history exported through a user-written mapping (hidden variables includ
 
 ## P. Directed exploration
 
-**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Not done: edges (P0.1 and their attribution and frontier), pairs (P0.3), crash points (P0.4), P3, persistence and source lines (P5), and hashing attribution into the digest.
+**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Revision 200 added P0.4, crash points. Not done: edges (P0.1 and their attribution and frontier), pairs (P0.3), P3, persistence and source lines (P5), and hashing attribution into the digest.
 
 Goal: drive runs toward targets not yet reached, and report each target as reached or open. "Unreachable within the bound" is claimed only by `exhaustive` (review: a window of one run is not a proof of anything; other prefixes, schedules and draws can still reach it).
 
@@ -93,6 +93,7 @@ The guidance map is hashed and collides; targets get exact tables of their own, 
 2. **Call site × outcome class**, for the classes the simulator can produce. Today that is success, `InputOutput` on read/write/sync, short and latency; R1 adds a keyed decision per (operation, error) for the environmental errors, and then those become classes. The denominator is "observed so far", not a known total.
 3. **Pairs** of (call site × class, edge) within a window, on request.
 4. **Crash point × survival class.** A crash point is today one countdown over all operations; P adds a keyed "crash here?" draw at each sync, rename and directory sync, and summarises survival as the journal prefix kept.
+   **Done** in revision 200, without that draw: `Env.crashAt`'s own countdown draw is forced, at every file operation it counts. Survival is a class (all, nothing, names only, data only, a part), forced through one key that is no draw; a part, and which part, is left to the crash's own draws.
 5. **Schedules with at most k preemptions** (P4).
 
 ### P1. Attribution

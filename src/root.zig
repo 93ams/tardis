@@ -44,6 +44,9 @@ pub const TargetsReport = directed.Report;
 pub const Target = directed.Listed;
 pub const TargetStatus = directed.Status;
 pub const TargetOutcome = directed.Outcome;
+/// What a crash left of what was unsynced (`TargetOutcome.survival`).
+/// Experimental (docs/stability.md).
+pub const CrashSurvival = directed.Survival;
 const persist = @import("search/persist.zig");
 const crash = @import("sim/crash.zig");
 const alloc_mod = @import("sim/alloc.zig");
@@ -3173,7 +3176,10 @@ pub const Explore = enum {
     /// that run with the fault taken; the faults the code then meets while
     /// it handles that one are targets too, a level deeper each time. An
     /// iteration with no open target left starts from a fresh seed; a run
-    /// that failed offers no targets; a run forces at most 16 keys. One
+    /// that failed offers no targets; a run forces at most 16 keys. Where
+    /// an armed crash (`Env.crashAt`) that draws when it comes could have
+    /// come is a target too, with each thing it can leave
+    /// (`CrashSurvival`; revision 200). One
     /// worker, no fork, no warm start; a corpus is not kept. The targets
     /// are printed at the end, and given in `Options.targets_report`
     /// (revision 197). Only what the fault rates in `Options.faults` and
@@ -3199,19 +3205,24 @@ const Targets = struct {
     directed: directed.Directed,
     draws: []decide.Domain,
     ops: []directed.Op,
+    crashes: []directed.CrashPoint,
 
     const draws_max = 1 << 16;
     const ops_max = 1 << 14;
+    const crashes_max = 1 << 12;
 
     fn init(gpa: Allocator, options: Options) !Targets {
         var d: directed.Directed = try .init(gpa, options.personas.len);
         errdefer d.deinit();
         const draws = try gpa.alloc(decide.Domain, draws_max);
         errdefer gpa.free(draws);
-        return .{ .directed = d, .draws = draws, .ops = try gpa.alloc(directed.Op, ops_max) };
+        const ops = try gpa.alloc(directed.Op, ops_max);
+        errdefer gpa.free(ops);
+        return .{ .directed = d, .draws = draws, .ops = ops, .crashes = try gpa.alloc(directed.CrashPoint, crashes_max) };
     }
 
     fn deinit(t: *Targets, gpa: Allocator) void {
+        gpa.free(t.crashes);
         gpa.free(t.ops);
         gpa.free(t.draws);
         t.directed.deinit();
@@ -3221,7 +3232,7 @@ const Targets = struct {
         if (options.targets_report == null and !s.config.report) return;
         var local: TargetsReport = undefined;
         const r = options.targets_report orelse &local;
-        t.directed.fill(r, s.call_recorder.?);
+        t.directed.fill(r, s.call_recorder.?, options.personas);
         if (!s.config.report) return;
         var out: std.Io.Writer.Allocating = .init(s.gpa);
         defer out.deinit();
@@ -3805,7 +3816,7 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                     run_iteration = plan.iteration;
                 }
                 draw_log = .init(a.draws);
-                op_log = .init(a.ops);
+                op_log = .init(a.ops, a.crashes);
                 s.domain_log = &draw_log;
                 s.op_log = &op_log;
             }
@@ -3830,6 +3841,8 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                 s.op_log = null;
                 const failed = if (out.result) |_| false else |_| true;
                 try a.directed.observe(@intCast(pi), seed, run_iteration, forced, op_log.slice(), draw_log.slice(), op_log.overflowed, failed);
+                try a.directed.observeCrashes(@intCast(pi), seed, run_iteration, forced, op_log.points(), failed);
+                a.directed.settle();
             }
             out.result catch |err| {
                 s.overlay = null;
