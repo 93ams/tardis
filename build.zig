@@ -156,9 +156,10 @@ pub fn build(b: *std.Build) void {
     } else evidence_step.dependOn(&run_evidence.step);
 
     // `zig build test-edges`: guided exploration fed by Zig's edge
-    // counters (`src/sec/tests/edge_guided.zig`). Its own step, since it
+    // counters (`src/sec/tests/edge_guided.zig`), and edges as targets of
+    // directed exploration (`edge_directed.zig`). Its own step, since it
     // needs an instrumented build on an ELF or Mach-O target.
-    const test_edges_step = b.step("test-edges", "Test edge coverage as guidance (needs an ELF or Mach-O target)");
+    const test_edges_step = b.step("test-edges", "Test edge coverage as guidance and as targets (needs an ELF or Mach-O target)");
     if (target.result.ofmt != .elf and target.result.ofmt != .macho) {
         test_edges_step.dependOn(&b.addFail("test-edges needs an ELF or Mach-O target (Linux or macOS): Zig's edge counters are not emitted for COFF").step);
     } else {
@@ -171,20 +172,25 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "tardis", .module = fuzz_mod }},
         });
         fuzz_mod.addImport("tardis_sec_default", if (sec_everywhere) fuzz_sec else no_sec);
-        const edge_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/sec/tests/edge_guided.zig"),
-                .target = target,
-                .optimize = optimize,
-                .fuzz = true,
-                .imports = &.{ .{ .name = "tardis", .module = fuzz_mod }, .{ .name = "tardis_sec", .module = fuzz_sec } },
-            }),
-            .filters = test_filters,
-            .use_llvm = true,
-            .use_lld = if (target.result.ofmt == .elf) true else null,
-            .test_runner = .{ .path = b.path("src/sec/tests/edge_runner.zig"), .mode = .simple },
-        });
-        test_edges_step.dependOn(&b.addRunArtifact(edge_tests).step);
+        for ([_][]const u8{ "src/sec/tests/edge_guided.zig", "src/sec/tests/edge_directed.zig" }) |path| {
+            const edge_tests = b.addTest(.{
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(path),
+                    .target = target,
+                    .optimize = optimize,
+                    .fuzz = true,
+                    .imports = &.{ .{ .name = "tardis", .module = fuzz_mod }, .{ .name = "tardis_sec", .module = fuzz_sec } },
+                }),
+                .filters = test_filters,
+                .use_llvm = true,
+                .use_lld = if (target.result.ofmt == .elf) true else null,
+                .test_runner = .{ .path = b.path("src/sec/tests/edge_runner.zig"), .mode = .simple },
+            });
+            const run_edges = b.addRunArtifact(edge_tests);
+            // They read their own source by its repository path.
+            run_edges.setCwd(b.path("."));
+            test_edges_step.dependOn(&run_edges.step);
+        }
     }
 
     // `zig build test-examples`: each example plants one class of bug and

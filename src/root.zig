@@ -47,6 +47,18 @@ pub const TargetOutcome = directed.Outcome;
 /// What a crash left of what was unsynced (`TargetOutcome.survival`).
 /// Experimental (docs/stability.md).
 pub const CrashSurvival = directed.Survival;
+const edges_mod = @import("search/edges.zig");
+/// The code whose edges directed exploration goes for
+/// (`Options.edge_scope`), and what it reached (`TargetsReport.edges`).
+/// Experimental (docs/stability.md).
+pub const EdgeScope = edges_mod.Scope;
+pub const EdgesReport = edges_mod.Report;
+pub const EdgeTarget = edges_mod.Target;
+pub const EdgeStatus = edges_mod.Status;
+/// Whether this build of TARDIS carries edge counters (its module was
+/// built with `fuzz = true`, for an ELF or Mach-O target).
+/// Experimental (docs/stability.md).
+pub const edges_instrumented = edges_mod.instrumented;
 const persist = @import("search/persist.zig");
 const crash = @import("sim/crash.zig");
 const alloc_mod = @import("sim/alloc.zig");
@@ -536,6 +548,11 @@ pub const Options = struct {
     /// Filled by a check with `explore = .directed`: the targets, reached
     /// and open (revision 197). Experimental (docs/stability.md).
     targets_report: ?*TargetsReport = null,
+    /// With `explore = .directed`, in a build with edge counters: the code
+    /// whose edges are targets too (revision 202). A build without them
+    /// reports that they were not measured (docs/guide.md, "Edges").
+    /// Experimental (docs/stability.md).
+    edge_scope: []const EdgeScope = &.{},
     /// A directory where a campaign keeps what it learned for the next
     /// one (`search/persist.zig`): the runs that failed, which the next
     /// campaign runs first and drops once they pass, and with
@@ -2270,6 +2287,12 @@ fn primeRun(s: *Sim, comptime body: fn (*Env) anyerror!void, persona: Persona) v
     const was_rerun = s.rerun;
     s.rerun = true;
     defer s.rerun = was_rerun;
+    // Nor is what it does the first run's (directed exploration).
+    const logs = .{ s.domain_log, s.op_log, s.edge_watch };
+    s.domain_log = null;
+    s.op_log = null;
+    s.edge_watch = null;
+    defer s.domain_log, s.op_log, s.edge_watch = logs;
     const out = runOnce(s, body, 0, persona, null, false);
     out.result catch {};
     // What it reached with `sometimes` is not the campaign's.
@@ -2284,6 +2307,7 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     if (s.config.emulate_syscalls) startOneThread();
     if (s.call_recorder) |rec| rec.live = !rec.stopped or rec.directed;
     s.beginRun(s.setup_seed orelse seed, persona);
+    if (s.edge_watch) |w| w.begin();
     s.iteration = iteration;
     var env = Env.init(s, iteration);
     env.seed = seed;
@@ -2315,6 +2339,8 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     if (marked) crash.enter(.{ .iteration = campaign_iteration, .persona = @tagName(persona), .seed = seed, .overlay = s.overlay });
     const r = s.drive(BodyThunk(body).call, &env);
     if (marked) crash.leave();
+    // What ran since its last draw, before the end's checks run.
+    if (s.edge_watch) |w| w.end(@intCast(s.domain_log.?.len));
     const stray = if (trapping) syscalls.end() else null;
     const vdso_lifted = vdso_trapped and vdso.end();
     if (virtual_counter) _ = tsc.end();
@@ -3186,7 +3212,8 @@ pub const Explore = enum {
     /// that failed offers no targets; a run forces at most 16 keys. Where
     /// an armed crash (`Env.crashAt`) that draws when it comes could have
     /// come is a target too, with each thing it can leave
-    /// (`CrashSurvival`; revision 200). One
+    /// (`CrashSurvival`; revision 200), and so are the edges of the code in
+    /// `Options.edge_scope` (revision 202). One
     /// worker, no fork, no warm start; a corpus is not kept. The targets
     /// are printed at the end, and given in `Options.targets_report`
     /// (revision 197). Only what the fault rates in `Options.faults` and
@@ -3213,6 +3240,8 @@ const Targets = struct {
     draws: []decide.Domain,
     ops: []directed.Op,
     crashes: []directed.CrashPoint,
+    edges: ?*edges_mod.Edges,
+    measured: edges_mod.Measured,
 
     const draws_max = 1 << 16;
     const ops_max = 1 << 14;
@@ -3225,10 +3254,26 @@ const Targets = struct {
         errdefer gpa.free(draws);
         const ops = try gpa.alloc(directed.Op, ops_max);
         errdefer gpa.free(ops);
-        return .{ .directed = d, .draws = draws, .ops = ops, .crashes = try gpa.alloc(directed.CrashPoint, crashes_max) };
+        const crashes = try gpa.alloc(directed.CrashPoint, crashes_max);
+        errdefer gpa.free(crashes);
+        var measured: edges_mod.Measured = undefined;
+        var found = try edges_mod.Edges.init(gpa, options.edge_scope, options.personas.len, &measured);
+        var edges: ?*edges_mod.Edges = null;
+        if (found) |*f| {
+            errdefer f.deinit(gpa);
+            // Where the counters' watch and the flips are does not change.
+            edges = try gpa.create(edges_mod.Edges);
+            edges.?.* = f.*;
+            d.frontier = &edges.?.frontier;
+        }
+        return .{ .directed = d, .draws = draws, .ops = ops, .crashes = crashes, .edges = edges, .measured = measured };
     }
 
     fn deinit(t: *Targets, gpa: Allocator) void {
+        if (t.edges) |e| {
+            e.deinit(gpa);
+            gpa.destroy(e);
+        }
         gpa.free(t.crashes);
         gpa.free(t.ops);
         gpa.free(t.draws);
@@ -3240,6 +3285,8 @@ const Targets = struct {
         var local: TargetsReport = undefined;
         const r = options.targets_report orelse &local;
         t.directed.fill(r, s.call_recorder.?, options.personas);
+        r.edges.measured = t.measured;
+        if (t.edges) |e| e.fill(&r.edges);
         if (!s.config.report) return;
         var out: std.Io.Writer.Allocating = .init(s.gpa);
         defer out.deinit();
@@ -3823,6 +3870,8 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                     run_iteration = plan.iteration;
                 }
                 draw_log = .init(a.draws);
+                if (a.edges) |e| draw_log.on_draw = .{ .ctx = &e.watch, .f = edges_mod.Watch.onDraw };
+                s.edge_watch = if (a.edges) |e| &e.watch else null;
                 op_log = .init(a.ops, a.crashes);
                 s.domain_log = &draw_log;
                 s.op_log = &op_log;
@@ -3846,10 +3895,12 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
             if (aim) |a| {
                 s.domain_log = null;
                 s.op_log = null;
+                s.edge_watch = null;
                 const failed = if (out.result) |_| false else |_| true;
                 try a.directed.observe(@intCast(pi), seed, run_iteration, forced, op_log.slice(), draw_log.slice(), op_log.overflowed, failed);
                 try a.directed.observeCrashes(@intCast(pi), seed, run_iteration, forced, op_log.points(), failed);
                 a.directed.settle();
+                if (a.edges) |e| try e.frontier.observe(&e.watch, @intCast(pi), seed, run_iteration, forced, draw_log.slice(), draw_log.overflowed, failed);
             }
             out.result catch |err| {
                 s.overlay = null;
@@ -6075,6 +6126,7 @@ test {
     _ = @import("tests/verify_test.zig");
     _ = @import("tests/directed_test.zig");
     _ = @import("search/directed.zig");
+    _ = @import("search/edges.zig");
     _ = @import("tests/resource_test.zig");
     _ = rules;
     _ = @import("tests/bugs_test.zig");

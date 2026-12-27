@@ -148,26 +148,9 @@ pub fn sweep(sim: ?*tardis.Sim) void {
     @memset(c, 0);
 }
 
-/// The code a report covers: a source file by its repository path, as the
-/// debug info names it relative to the current directory (forward
-/// slashes), optionally narrowed to functions by their unqualified names.
-pub const Scope = struct {
-    file: []const u8,
-    /// Empty: the whole file.
-    functions: []const []const u8 = &.{},
-
-    pub fn matches(s: Scope, path: []const u8, function: ?[]const u8) bool {
-        const file_ok = std.mem.eql(u8, path, s.file) or
-            (path.len > s.file.len and path[path.len - s.file.len - 1] == '/' and std.mem.endsWith(u8, path, s.file));
-        if (!file_ok) return false;
-        if (s.functions.len == 0) return true;
-        const name = function orelse return false;
-        // `example2.follower`, `example2.Foo(u8).bar`: the last component.
-        const last = name[if (std.mem.lastIndexOfScalar(u8, name, '.')) |i| i + 1 else 0..];
-        for (s.functions) |f| if (std.mem.eql(u8, last, f)) return true;
-        return false;
-    }
-};
+/// The code a report covers: a source file by its repository path,
+/// optionally narrowed to functions.
+pub const Scope = tardis.EdgeScope;
 
 /// A source line with at least one edge that never ran.
 pub const Line = struct {
@@ -394,19 +377,6 @@ pub fn finish(gpa: Allocator, io: Io, scope: []const Scope) !Report {
     var r = try aggregate(gpa, scope, placed.items, marks);
     r.unplaced = unplaced;
     return r;
-}
-
-test "a scope matches its file, by repository path or path suffix, and its functions" {
-    const whole: Scope = .{ .file = "src/sec/tests/example2.zig" };
-    try std.testing.expect(whole.matches("src/sec/tests/example2.zig", null));
-    try std.testing.expect(whole.matches("/home/ci/tardis/src/sec/tests/example2.zig", null));
-    try std.testing.expect(!whole.matches("src/sec/tests/xexample2.zig", null));
-    try std.testing.expect(!whole.matches("src/sec/tests/example1.zig", null));
-    const narrow: Scope = .{ .file = "src/sec/tests/example2.zig", .functions = &.{ "follower", "round" } };
-    try std.testing.expect(narrow.matches("src/sec/tests/example2.zig", "example2.follower"));
-    try std.testing.expect(narrow.matches("src/sec/tests/example2.zig", "round"));
-    try std.testing.expect(!narrow.matches("src/sec/tests/example2.zig", "example2.trusting"));
-    try std.testing.expect(!narrow.matches("src/sec/tests/example2.zig", null));
 }
 
 test "a line is listed when one of its edges never ran, with how many did" {

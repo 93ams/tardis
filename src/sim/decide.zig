@@ -323,12 +323,16 @@ pub const DomainLog = struct {
     entries: []Domain,
     len: usize = 0,
     overflowed: bool = false,
+    /// Called before each draw is logged, with how many were (revision
+    /// 202: what ran since the last one).
+    on_draw: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, logged: usize) void } = null,
 
     pub fn init(buffer: []Domain) DomainLog {
         return .{ .entries = buffer };
     }
 
     fn add(l: *DomainLog, d: Domain) void {
+        if (l.on_draw) |h| h.f(h.ctx, l.len);
         if (l.len == l.entries.len) {
             l.overflowed = true;
             return;

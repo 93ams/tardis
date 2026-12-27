@@ -29,6 +29,7 @@ const net_mod = @import("../model/net.zig");
 const pipe_mod = @import("../model/pipe.zig");
 const explore = @import("../search/explore.zig");
 const directed = @import("../search/directed.zig");
+const edges = @import("../search/edges.zig");
 const persist = @import("../search/persist.zig");
 const seam = @import("sec_seam.zig");
 const syscalls = @import("syscalls.zig");
@@ -417,6 +418,8 @@ call_recorder: ?*rules_mod.Recorder = null,
 /// Directed exploration (`Options.explore = .directed`, revision 197):
 /// each operation of the run with its site, its error and its draws.
 op_log: ?*directed.OpLog = null,
+/// Directed exploration's: the edges of the code under test this run runs.
+edge_watch: ?*edges.Watch = null,
 /// ... and what goes for the targets, between runs.
 targets: ?*directed.Directed = null,
 /// The file read or write the short rules may act on next
@@ -639,6 +642,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.holds = .{};
     s.call_recorder = null;
     s.op_log = null;
+    s.edge_watch = null;
     s.targets = null;
     s.rule_short = null;
     s.expect_broken = null;
@@ -787,10 +791,12 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.run_serial = 0;
     s.boot_count = 0;
     s.crash_count = 0;
+    edges.simCreated();
     return s;
 }
 
 pub fn destroy(s: *Sim) void {
+    edges.simDestroyed();
     const gpa = s.gpa;
     if (tls_sim == s) tls_sim = null;
     gpa.free(s.free_ids);

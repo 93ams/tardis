@@ -35,6 +35,36 @@ Two older faults came up, not fixed here: `createFile` and `openFile` ignore the
 
 **Verified.** Windows, plain and `-Dsec`: the suite passes. Linux x86_64 (WSL2), each of the 43 test programs built plain and with `-Dsec`, each run plain and with the system-call trap: 172 runs pass. Two needed a second try for reasons outside this change: the compiler twice could not read a file of its own standard library ("Unexpected") and built the program when run again, and the comparison of sockets with the kernel failed once, when the kernel gave a TCP and a UDP socket the same port number, which that test takes for a clash; the whole program passed when run again.
 
+## Revision 202 (core: edges of the code under test, as directed targets; plan4.md P0.1)
+
+Directed exploration (revisions 197 and 200) goes for what the simulator can do to the code. Once a site has met each fault it can meet, only fresh runs are left. A bug in what the fifth write's failure does, where the first write's failure is harmless, or behind a choice the test makes, was left to luck.
+
+- **`Options.edge_scope` names code whose edges are targets too**, in a build with Zig's edge counters (`fuzz = true`, LLVM, ELF or Mach-O). At each keyed draw the counters in scope are compared with what they were, so each time an edge ran is known by the draws around it.
+- **An edge that has not run is gone for from up to three edges of its function that have**, the nearest first. A run that passed one is replayed with one draw around that moment given another outcome: faults of the same task first, then its other draws (the test's choices, which task goes first, latencies), then other tasks'. The run's own forced draws are kept, so what a flip reaches is a start for the next. A run that passed such an edge more often than those before it takes their place, which is how a branch behind a count is come by.
+- Edges have every other run while they have flips. Without a scope, or without counters, the order of runs is as before.
+- `TargetsReport.edges` counts and lists edges as reached, open, not reached, reached by no decision, or in a function none of whose edges ran. It names functions with no edge at all, scopes that fit nothing, and why nothing was measured.
+- `zig build test-edges` runs the tests (Linux or macOS). `docs/guide.md`, "Edges", has the `build.zig` lines a project needs; they were tried in a separate project.
+- Fixed on the way: with `Options.prime`, directed exploration took the priming run's operations for the first run's.
+
+Eight campaigns of up to 1,000 iterations for each planted bug, faults at one in a million, debug build on Linux. Random exploration and directed exploration without edges found none of them:
+
+| Bug | Found with edges | Runs needed (median, most) |
+|---|---|---|
+| gives up at the third failure in a row | 8 of 8 | 8, 8 |
+| the last of 5 writes fails | 8 of 8 | 16, 16 |
+| four nested choices, of 1000, 1000, 4 and 300 | 8 of 8 | 30, 30 |
+| the last of 20 writes fails | 8 of 8 | 52, 52 |
+
+A body with 200 writes takes 1.45 to 1.63 ms per run with its edges in scope and 1.34 to 1.53 ms without (directed, 5 repeats). With 14,000 edges in scope (TARDIS's own files) a body with 500 writes takes 69 ms per run against 6.5.
+
+**Differences from the plan.** `trace-pc-guard` is not used: the inline counters are enough, and give each time an edge ran and not only the first. The frontier is not "lines partly run": the body of an `if` on a line of its own is on no such line. Attribution is not hashed into the digest, because code that initializes something in its first run would then be called nondeterministic.
+
+**Limits.** A counter has 8 bits, so an edge that runs a multiple of 256 times between two draws reads as not run. An optimized build turns small branches into code without an edge. The compiler gives some branches no counter. A draw of raw bits is not flipped. The counters are the process's, so runs beside another simulator are left out. On macOS this was compiled and not run.
+
+**Review** (a fresh reviewer, with experiments, twice). First: a double free when memory runs out; with several personas the first took every flip and edges only another could reach were filed as not reached; a scope of `src/root.zig` took in TARDIS's own file; a run with 14,000 edges took 350 ms; functions and edges that had run reported as not run; the counters mixed with another thread's check; eight faults put into the code that no test caught. Second: a simulator that ended during a run was not noticed; a flip spent on a run that was left out; scopes that fit nothing passed over in silence. All fixed, with tests, except the limit of 8 bits, which the report now states.
+
+**Verified.** On top of revision 203. Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries and the bug benchmark, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing (886 tests passed, 4 skipped); the same with `-Dsec` (871 passed, 19 skipped). Windows: `zig build test` and `zig build test -Dsec` pass. With edge counters on Linux: the 12 tests of `edge_directed.zig` in debug and release-safe builds, and in debug `edge_guided.zig` and Example 2, whose list of dead code uses the same scopes. Before the rebase onto 203, `edge_directed.zig` as it then was also passed as a position-independent program and in a glibc release build. Not run: macOS (compiled only), release builds of the suites, `-Dlibc`, the Rust crate, SQLite, CPython.
+
 ## Revision 201 (core: directed exploration looks at the disk only when it must)
 
 Revision 200 asks, at each file operation at which an armed crash could come, what a power loss there would lose. It compared every unsynced file with its synced contents each time. For files rewritten with the bytes they had, that made a directed iteration up to 20 times slower, and hundreds of times in a debug build. Nothing else changes: the same seeds, traces, targets, verdicts and replay tokens.

@@ -586,3 +586,24 @@ test "directed: a crash at a later operation of a site is a target of its own" {
     o.iterations = 100;
     try testing.expectError(error.Fifth, tardis.check(gpa, failsAtTheFifth, o));
 }
+
+test "directed: a priming run is not taken for the first run's" {
+    // Primed, it does what the campaign's runs do not.
+    const S = struct {
+        var runs: u32 = 0;
+        fn body(env: *Env) !void {
+            runs += 1;
+            if (runs == 1) env.dir.createDir(env.io, "primed", .default_dir) catch {};
+            var f = try env.dir.createFile(env.io, "log", .{});
+            f.close(env.io);
+        }
+    };
+    var report: tardis.TargetsReport = .{};
+    var o = with(rare, "explore", tardis.Explore.directed);
+    o.prime = true;
+    o.targets_report = &report;
+    S.runs = 0;
+    try tardis.check(gpa, S.body, o);
+    try testing.expect(report.has(.reached, .create, "/log", .{ .kind = .ok }));
+    for (report.list()) |*t| try testing.expect(t.kind != .mkdir);
+}

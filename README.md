@@ -199,8 +199,9 @@ Two other entry points:
   and did not, by replaying the run with that fault taken, and reports
   which were reached; with an armed crash, for every operation it could
   come at and what it could leave
-  ([guide](docs/guide.md#directed-exploration));
-  experimental.
+  ([guide](docs/guide.md#directed-exploration)). In a build with edge
+  counters it goes for the branches of your own code too
+  ([guide](docs/guide.md#edges)); experimental.
 
 ## Choosing a mode
 
@@ -336,7 +337,7 @@ worked example.
 | `zig build test-examples` | the examples: each finds its planted bug and passes its fix |
 | `zig build test-termancy` | the suite that tests the `termancy` library under simulation |
 | `zig build test-sqlite -Dsqlite` | SQLite under system-call mode (Linux x86_64; fetches SQLite's source) |
-| `zig build test-edges` | guided exploration fed by Zig's edge counters (Linux or macOS targets) |
+| `zig build test-edges` | guided and directed exploration with Zig's edge counters (Linux or macOS targets) |
 | `zig build evidence` | the certification campaigns, bundles in `zig-out/tardis-evidence` |
 | `zig build bench` | throughput benchmarks, always optimized |
 | `zig build bugbench` | the bug benchmark: each example's planted bug, whether a plain run sees it, whether a campaign finds it, what it shrinks to |

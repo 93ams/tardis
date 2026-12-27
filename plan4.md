@@ -81,7 +81,7 @@ A run's history exported through a user-written mapping (hidden variables includ
 
 ## P. Directed exploration
 
-**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Revision 200 added P0.4, crash points. Not done: edges (P0.1 and their attribution and frontier), pairs (P0.3), P3, persistence and source lines (P5), and hashing attribution into the digest.
+**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Revision 200 added P0.4, crash points. Revision 202 added P0.1, edges, with their attribution, frontier and report by source line. Not done: pairs (P0.3), P3, call sites and persistence (P5). Hashing attribution into the digest was dropped (see P1).
 
 Goal: drive runs toward targets not yet reached, and report each target as reached or open. "Unreachable within the bound" is claimed only by `exhaustive` (review: a window of one run is not a proof of anything; other prefixes, schedules and draws can still reach it).
 
@@ -90,6 +90,7 @@ Goal: drive runs toward targets not yet reached, and report each target as reach
 The guidance map is hashed and collides; targets get exact tables of their own, separate from it (review).
 
 1. **Edges**: every counter LLVM emitted for code that was compiled, in the user's `Scope`. Pruned branches and uncompiled functions are reported as unmeasured, not as covered. ELF and Mach-O only.
+   **Done** in revision 202 (`Options.edge_scope`, `src/search/edges.zig`). A branch without a counter cannot be told from the counters, so the report does not name it; a function with no edge is named.
 2. **Call site × outcome class**, for the classes the simulator can produce. Today that is success, `InputOutput` on read/write/sync, short and latency; R1 adds a keyed decision per (operation, error) for the environmental errors, and then those become classes. The denominator is "observed so far", not a known total.
 3. **Pairs** of (call site × class, edge) within a window, on request.
 4. **Crash point × survival class.** A crash point is today one countdown over all operations; P adds a keyed "crash here?" draw at each sync, rename and directory sync, and summarises survival as the journal prefix kept.
@@ -102,6 +103,7 @@ The guidance map is hashed and collides; targets get exact tables of their own, 
 - Edges: a dedicated build with `trace-pc-guard` records the first hit's key in O(1) (std and TARDIS excluded with `@disableInstrumentation` or a scope filter; whether Zig emits a PC table with it is to be checked). Fallback with `-ffuzz` alone: at each decision, sweep only the counters still unseen in the campaign, a set that shrinks.
 - A window is a **set of keys from the parent run's recorder**, each with its call site, so a key that drifted to another operation in the child is seen; the child is attributed afresh, not re-identified.
 - Re-runs for the determinism check do not attribute; first-hit keys are hashed into the run's digest when attributing, so a nondeterministic attribution is caught.
+- **Done** for edges in revision 202, with `-ffuzz` alone: every counter in scope is compared at each draw, so the first and last few times an edge ran in a run are known, not only the first in the campaign. Not hashed into the digest: a first run that initializes something would be called nondeterministic.
 
 ### P2. Flip
 
@@ -109,6 +111,7 @@ The guidance map is hashed and collides; targets get exact tables of their own, 
 - For a target, replay the parent with a full recorder and domain log, and force each key in its window to each other value of its domain, nearest first. Directed children keep all their forced keys (no random eviction).
 - Each target has a replay budget; one whose window holds no draw that could change it is filed as "no decision reaches", for a human.
 - `Options.explore = .directed`: one worker, no fork, cold start, with its throughput measured; edges from forked children (shared-memory counters from the fork server) later.
+- **Done** for edges in revision 202, with another frontier: an edge that has not run is gone for from the nearest edges of its function that have, since the body of an `if` on its own line is on no line partly run.
 
 ### P3. Outcome classes
 

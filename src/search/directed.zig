@@ -38,6 +38,10 @@
 //! (`crashAndReboot`, `crashNode`) has no operation; what it leaves is a
 //! target of its node.
 //!
+//! **Edges** (P0.1, revision 202): in a build with edge counters, the
+//! edges of the code `Options.edge_scope` names are targets too, with
+//! flips of their own (`edges.zig`), which take turns with the others.
+//!
 //! A run that failed offers nothing: its children would fail the same way.
 //!
 //! Only what the simulator can be seen to vary is a target: an outcome a
@@ -50,6 +54,7 @@ const Allocator = std.mem.Allocator;
 const decide = @import("../sim/decide.zig");
 const rules = @import("../sim/rules.zig");
 const explore = @import("explore.zig");
+const edges = @import("edges.zig");
 const vfs = @import("../model/vfs.zig");
 
 pub const Survival = vfs.Survival;
@@ -279,6 +284,11 @@ pub const Directed = struct {
     /// a fresh one.
     went_late: []bool,
     heads: []usize,
+    /// The edges' flips, when edges are measured; per persona: its last
+    /// run was one of them.
+    frontier: ?*edges.Frontier = null,
+    went_edge: []bool,
+    edge_plan: [forced_max]decide.Forced = undefined,
     /// The target the run under way goes for.
     trying: ?Key = null,
     /// Its forced keys: the run's own copy, which nothing frees while it
@@ -296,10 +306,13 @@ pub const Directed = struct {
         const heads = try gpa.alloc(usize, personas * 2);
         errdefer gpa.free(heads);
         const went_late = try gpa.alloc(bool, personas);
+        errdefer gpa.free(went_late);
+        const went_edge = try gpa.alloc(bool, personas);
         @memset(went_late, false);
+        @memset(went_edge, false);
         @memset(queues, .empty);
         @memset(heads, 0);
-        return .{ .gpa = gpa, .queues = queues, .heads = heads, .went_late = went_late };
+        return .{ .gpa = gpa, .queues = queues, .heads = heads, .went_late = went_late, .went_edge = went_edge };
     }
 
     pub fn deinit(d: *Directed) void {
@@ -310,6 +323,7 @@ pub const Directed = struct {
         d.gpa.free(d.queues);
         d.gpa.free(d.heads);
         d.gpa.free(d.went_late);
+        d.gpa.free(d.went_edge);
         d.* = undefined;
     }
 
@@ -323,6 +337,15 @@ pub const Directed = struct {
     /// valid until the next call.
     pub fn next(d: *Directed, persona_index: u8) !?Plan {
         d.trying = null;
+        // Edges have every other run while they have flips.
+        if (d.frontier) |f| if (!d.went_edge[persona_index]) {
+            if (try f.next(persona_index, &d.edge_plan)) |plan| {
+                d.went_edge[persona_index] = true;
+                d.flips += 1;
+                return .{ .seed = plan.seed, .iteration = plan.iteration, .forced = plan.forced };
+            }
+        };
+        d.went_edge[persona_index] = false;
         if (try d.nextIn(@as(usize, persona_index) * 2)) |plan| return plan;
         // Fresh runs go on too: they find what no known run leads to.
         if (!d.went_late[persona_index]) if (try d.nextIn(@as(usize, persona_index) * 2 + 1)) |plan| {
@@ -347,6 +370,7 @@ pub const Directed = struct {
             d.flips += 1;
             d.current.clearRetainingCapacity();
             try d.current.appendSlice(d.gpa, p.forced);
+            if (d.frontier) |f| try f.note(p.persona_index, p.seed, p.iteration, p.forced);
             return .{ .seed = p.seed, .iteration = p.iteration, .forced = d.current.items };
         }
         q.clearRetainingCapacity();
@@ -582,6 +606,9 @@ pub const Report = struct {
     /// the call recorder could not group (more than 256 sites, a path
     /// longer than 255 bytes) are not seen at all.
     dropped: u32 = 0,
+    /// The edges of the code under test (`Options.edge_scope`), counted
+    /// apart from the targets above.
+    edges: edges.Report = .{},
     /// The targets, open first, then not reached, then reached: the first
     /// `list_max`.
     listed: [list_max]Listed = undefined,
@@ -623,6 +650,7 @@ pub const Report = struct {
             try t.write(w);
             try w.writeByte('\n');
         }
+        try r.edges.write(w);
     }
 };
 
@@ -727,6 +755,38 @@ test "an untaken fault is an open target, flipped from its run; a flip that miss
     try d.observe(0, 79, 0, &.{}, &.{.{ .site = 1, .err = @intFromError(error.FileNotFound), .from = 0, .to = 0, .path = 1 }}, &.{}, false, false);
     d.settle();
     try std.testing.expect(d.table.contains(.{ .site = 1, .outcome = .{ .kind = .failed, .err = @intFromError(error.FileNotFound) } }));
+}
+
+test "edges have every other run, and what one kind of target ran the other does not run again" {
+    const gpa = std.testing.allocator;
+    var d = try Directed.init(gpa, 1);
+    defer d.deinit();
+    const list = [_]edges.Edge{ .{ .counter = 0, .line = 1, .function = 1 }, .{ .counter = 1, .line = 2, .function = 1 } };
+    var live: [2]u8 = @splat(0);
+    var w: edges.Watch = try .init(gpa, &live, &list);
+    defer w.deinit(gpa);
+    var f: edges.Frontier = try .init(gpa, &list, 1);
+    defer f.deinit();
+    d.frontier = &f;
+    // The site's two faults, and a third draw only the edge flips.
+    const other: decide.Domain = .{ .key = 12, .kind = .pick, .outcomes = 3, .stream = .schedule, .path = 1 };
+    const draws = [_]decide.Domain{ fault(10, .io_error, false, 1), fault(11, .short_io, false, 1), other };
+    w.begin();
+    live[0] += 1;
+    w.sweep(2);
+    try d.observe(0, 77, 0, &.{}, &.{.{ .site = 0, .err = 0, .from = 0, .to = 2, .path = 1 }}, &draws, false, false);
+    d.settle();
+    try f.observe(&w, 0, 77, 0, &.{}, &draws, false, false);
+    // An edge's (the nearest fault), the site's, the edge's, the site's
+    // second (which the edge's first was), and fresh ones between.
+    const want = [_]?u64{ 11, 10, 12, 11, 12, null, null };
+    for (want) |k| {
+        const plan = try d.next(0);
+        try std.testing.expectEqual(k, if (plan) |p| p.forced[0].key else null);
+        d.settle();
+    }
+    try std.testing.expectEqual(@as(u32, 3), f.flips);
+    try std.testing.expectEqual(@as(u32, 5), d.flips);
 }
 
 test "crash points: operations are counted afresh after a crash, and one without a site is left out" {

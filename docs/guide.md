@@ -1009,6 +1009,102 @@ few hundred iterations, and look at how many the report leaves open.
 Directed exploration runs one worker without forking,
 and keeps no corpus.
 
+#### Edges
+
+The targets above are the simulator's. A bug can need the same fault at
+one turn of a loop and not at another, or a branch on a choice the test
+made, and then every one of them is reached and the bug is not. In a build
+with Zig's edge counters the branches of your own code are targets too.
+Name the code in `Options.edge_scope`, by its path in the repository. As in
+[`src/sec/tests/edge_directed.zig`](../src/sec/tests/edge_directed.zig):
+
+```zig
+// Five records. Only the loss of the last one is not handled.
+for (0..5) |i| {
+    f.writePositionalAll(io, "x", i) catch {
+        if (i == 4) return error.LastLost;
+        sink +%= 1;
+    };
+}
+
+var report: tardis.TargetsReport = .{};
+try std.testing.expectError(error.LastLost, tardis.check(gpa, lastWrite, .{
+    .iterations = 400,
+    .faults = .{ .io_error_ppm = 1 },
+    .explore = .directed,
+    .edge_scope = &.{.{ .file = "src/store.zig" }},
+    .targets_report = &report,
+}));
+```
+
+An edge that has not run is gone for from the nearest code above it that
+has: a run that came by there is replayed with one of the draws around
+that moment given another outcome (a fault, which task goes first, a
+latency, a choice of the test's), and so on from what that reaches. Edges
+have every other run while they have something to try.
+`report.edges` counts and lists them:
+
+| Status | Meaning |
+|---|---|
+| `reached` | it ran in some run |
+| `open` | something is left to try, or no run has come by often enough |
+| `not_reached` | what there was to try was tried, or it runs a multiple of 256 times between two draws |
+| `no_decision` | the runs that came by made no draw that could be changed: the branch depends on something else |
+| `not_entered` | no edge of its function ran |
+
+`report.edges.functions` lists the functions in scope that have no edge at
+all: nothing calls them, they run only while compiling, or the compiler
+inlined them. None of these is a proof that code cannot
+run: only `tardis.exhaustive` and `tardis.verify` make such claims, within
+their bounds.
+
+The build needs an ELF or Mach-O target (Linux or macOS), LLVM, `fuzz =
+true` on both your module and TARDIS's, and a test runner that does not
+start Zig's fuzzer. In `build.zig`:
+
+```zig
+const dep = b.dependency("tardis", .{ .target = target, .optimize = optimize });
+const counted = dep.module("tardis");
+counted.fuzz = true; // in every test of this build that imports it
+const edge_tests = b.addTest(.{
+    .root_module = b.createModule(.{
+        .root_source_file = b.path("src/store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .fuzz = true,
+        .imports = &.{.{ .name = "tardis", .module = counted }},
+    }),
+    .use_llvm = true,
+    .use_lld = if (target.result.ofmt == .elf) true else null,
+    .test_runner = .{ .path = dep.path("src/sec/tests/edge_runner.zig"), .mode = .simple },
+});
+const run = b.addRunArtifact(edge_tests);
+run.setCwd(b.path(".")); // the sources are read by their paths
+b.step("test-edges", "Directed exploration with edges").dependOn(&run.step);
+```
+
+Without the counters the check runs as before, and the report says that
+edges were not measured and why (`report.edges.measured`). Things to know:
+
+- Use a debug build. An optimized one turns small branches into code
+  without a branch, which has no edge to reach.
+- The compiler gives no counter to a branch whose running follows from
+  others', so a branch can be missing from the list.
+- An integer from `env.fuzz(u32)` is drawn as raw bits, which have no list
+  of other outcomes: only its bounds are tried. A choice (`env.fuzz` of an
+  enum or a boolean) is tried whole when it has up to five outcomes, and
+  else at its neighbours and its ends.
+- The counters are 8 bits wide: an edge that runs 256 times, or a multiple
+  of it, between two draws (a loop over a page's bytes) reads as not run.
+- The counters are the process's. One directed campaign at a time reads
+  them, and it does not look at a run during which another simulator was
+  there (`report.edges.mixed`).
+- Reading the debug info takes about a second, once in a process. Each draw
+  compares every edge in scope: name the files you want explored, not all.
+- A path in `edge_scope` is the file under the current directory. A program
+  run elsewhere than where it was built is matched by the end of the path,
+  which must fit one file only.
+
 ### Keeping the corpus
 
 A campaign starts from nothing unless it is given a directory. With

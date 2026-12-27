@@ -200,3 +200,6 @@ Free to change in any release, and marked "Experimental
 - what revision 200 added: crash points as directed targets
   (`CrashSurvival`, `TargetOutcome.survival`, `nth`,
   `crashes` and `process`; `Target.persona`; a `Target.kind` that is null for a crash the body made).
+- what revision 202 added: edges as directed targets
+  (`Options.edge_scope`, `EdgeScope`, `TargetsReport.edges`,
+  `EdgesReport`, `EdgeTarget`, `EdgeStatus`, `edges_instrumented`).
