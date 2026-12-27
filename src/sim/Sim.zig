@@ -3023,6 +3023,12 @@ fn crashCountdown(s: *Sim) void {
 /// operation the running task begins.
 fn logCrashPoint(s: *Sim, l: *directed.OpLog, c: *const CrashArm) void {
     const site = if (s.recording()) |r| r.site(s.tasks[s.current].rec_pending) else null;
+    // What a power loss would leave is looked up only where one can be made
+    // to come, which is what `Directed.observeCrashes` asks it for: the
+    // crash comes here, or its place was drawn and could be this one; and
+    // it is a power loss, or that was drawn.
+    const here = c.left == 0 or (c.left_key != null and c.passed < c.within);
+    const power = c.proc == 0 and (c.mode == .power_loss or c.mode_key != null);
     l.addCrash(.{
         .site = site orelse directed.no_site,
         .node = c.node,
@@ -3033,7 +3039,7 @@ fn logCrashPoint(s: *Sim, l: *directed.OpLog, c: *const CrashArm) void {
         .mode = c.mode,
         .mode_key = c.mode_key,
         .keep_key = s.crashKeepKey(c.node),
-        .risk = if (c.proc != 0) .{} else s.nodes[c.node].vfs.atRisk(s.losesMetadata()),
+        .risk = if (here and power and l.crashes_len < l.crashes.len) s.nodes[c.node].vfs.atRisk(s.losesMetadata()) else null,
         // The process's death is all of it; a node's crash says what it
         // kept (`crashVfs`).
         .came = if (c.left == 0 and c.proc != 0) .process else null,

@@ -289,6 +289,15 @@ pub const Inode = struct {
     /// is set once: when the inode is made, or for a mount point when the
     /// device is mounted.
     device: u8 = 0,
+    /// What `Vfs.dataDiffers` last found, until the file's data changes in
+    /// either view (`Vfs.dataChanged`, `Vfs.dataSame`).
+    differs: enum(u8) { unknown, no, yes } = .unknown,
+    /// While the two lengths are the same, the pages that may differ: every
+    /// page not among these holds the same bytes in both views.
+    check_from: u32 = 0,
+    check_to: u32 = std.math.maxInt(u32),
+    /// The page `dataDiffers` last found to differ, looked at first.
+    differs_at: u32 = 0,
 };
 
 const Dentry = struct {
@@ -770,6 +779,32 @@ pub const Vfs = struct {
         v.pageUnref(p);
         slots[idx] = fresh;
         return fresh;
+    }
+
+    /// The bytes of `ino`'s current pages from `from` up to `to` may have
+    /// changed, and not its length: `dataDiffers` looks at them again.
+    /// Everything that writes a current page or length says so, or says
+    /// `dataReplaced` or `dataSame`.
+    fn dataChanged(v: *Vfs, ino: InodeId, from: usize, to: usize) void {
+        const i = &v.inodes[ino];
+        i.differs = .unknown;
+        if (from >= to) return;
+        const none_yet = i.check_from >= i.check_to;
+        i.check_from = if (none_yet) @intCast(from) else @min(i.check_from, @as(u32, @intCast(from)));
+        i.check_to = if (none_yet) @intCast(to) else @max(i.check_to, @as(u32, @intCast(to)));
+    }
+
+    /// `ino`'s length may have changed, or any of its bytes.
+    fn dataReplaced(v: *Vfs, ino: InodeId) void {
+        v.dataChanged(ino, 0, std.math.maxInt(u32));
+    }
+
+    /// The current and the durable view of `ino` were made one.
+    fn dataSame(v: *Vfs, ino: InodeId) void {
+        const i = &v.inodes[ino];
+        i.differs = .no;
+        i.check_from = 0;
+        i.check_to = 0;
     }
 
     /// Number of pages currently referenced (for conservation checks).
@@ -1668,6 +1703,7 @@ pub const Vfs = struct {
         const n = pagesFor(from.cur_len_bytes);
         if (n == 0) return;
         if (src == dst) return error.OperationUnsupported;
+        v.dataReplaced(dst);
         const src_slots = v.curSlots(src);
         const dst_slots = v.curSlots(dst);
         for (dst_slots[0..n], src_slots[0..n]) |*slot, want| {
@@ -1905,6 +1941,7 @@ pub const Vfs = struct {
             return error.FileTooBig;
         }
         const n: usize = @intCast(@min(data.len, cap - offset));
+        if (offset + n > v.inodes[ino].cur_len_bytes) v.dataReplaced(ino) else v.dataChanged(ino, @intCast(offset / page_bytes), pagesFor(offset + n));
         var done: usize = 0;
         while (done < n) {
             const pos = offset + done;
@@ -1935,6 +1972,7 @@ pub const Vfs = struct {
             return error.FileTooBig;
         }
         const i = &v.inodes[ino];
+        if (len_bytes != i.cur_len_bytes) v.dataReplaced(ino);
         if (len_bytes < i.cur_len_bytes) {
             // Keep the invariant: bytes at or beyond len in cur pages are zero.
             const keep = pagesFor(len_bytes);
@@ -1970,6 +2008,7 @@ pub const Vfs = struct {
             d.* = c;
         }
         i.dur_len_bytes = i.cur_len_bytes;
+        v.dataSame(ino);
     }
 
     /// `fsync`. Commits data, and metadata according to the persona.
@@ -2188,10 +2227,15 @@ pub const Vfs = struct {
         var r: Risk = .{ .names = metadata_loss and v.journal_len > 0 };
         for (v.inodes, 0..) |*i, idx| {
             if (i.kind != .file or (i.cur_links == 0 and i.dur_links == 0)) continue;
+            // One file is enough for each answer, so a file is looked at
+            // only for one not known yet.
+            const lost = i.dur_links > 0 and !r.data_names_lost;
+            const kept = i.cur_links > 0 and !r.data_names_kept;
+            if (!lost and !kept) continue;
             const ino: InodeId = @intCast(idx);
             if (!v.dataDiffers(ino)) continue;
-            if (i.dur_links > 0) r.data_names_lost = true;
-            if (i.cur_links > 0 and !v.flushedByRename(ino)) r.data_names_kept = true;
+            if (lost) r.data_names_lost = true;
+            if (kept and !v.flushedByRename(ino)) r.data_names_kept = true;
         }
         return r;
     }
@@ -2206,17 +2250,38 @@ pub const Vfs = struct {
     }
 
     /// Whether a file's unsynced contents are other bytes than the synced
-    /// ones (`isDirty`: other pages, perhaps with the same bytes).
+    /// ones (`isDirty`: other pages, perhaps with the same bytes). Asked at
+    /// each operation a directed run could crash at, so the answer is kept
+    /// until the file's data changes, and then only the pages written since
+    /// are compared.
     fn dataDiffers(v: *Vfs, ino: InodeId) bool {
+        const i = &v.inodes[ino];
+        if (i.differs == .unknown) i.differs = if (v.compareData(ino)) .yes else .no;
+        return i.differs == .yes;
+    }
+
+    fn compareData(v: *Vfs, ino: InodeId) bool {
         const i = &v.inodes[ino];
         if (i.cur_len_bytes != i.dur_len_bytes) return true;
         const n = pagesFor(i.cur_len_bytes);
-        for (v.curSlots(ino)[0..n], v.durSlots(ino)[0..n], 0..) |c, o, p| {
-            if (c == o) continue;
-            const len: usize = @intCast(@min(page_bytes, i.cur_len_bytes - @as(u64, p) * page_bytes));
-            if (!std.mem.eql(u8, v.pageData(c)[0..len], v.pageData(o)[0..len])) return true;
+        if (i.differs_at < n and v.pageDiffers(ino, i.differs_at)) return true;
+        while (i.check_from < @min(i.check_to, n)) : (i.check_from += 1) {
+            if (!v.pageDiffers(ino, i.check_from)) continue;
+            i.differs_at = i.check_from;
+            return true;
         }
+        v.dataSame(ino);
         return false;
+    }
+
+    /// Whether page `p` holds other bytes in the two views of `ino`, of one
+    /// length.
+    fn pageDiffers(v: *Vfs, ino: InodeId, p: usize) bool {
+        const c = v.curSlots(ino)[p];
+        const o = v.durSlots(ino)[p];
+        if (c == o) return false;
+        const len: usize = @intCast(@min(page_bytes, v.inodes[ino].cur_len_bytes - @as(u64, p) * page_bytes));
+        return !std.mem.eql(u8, v.pageData(c)[0..len], v.pageData(o)[0..len]);
     }
 
     pub fn crash(v: *Vfs, mode: CrashMode, d: *decide.Decider, torn_writes: bool, metadata_loss: bool) CrashReport {
@@ -2386,6 +2451,7 @@ pub const Vfs = struct {
         }
         i.cur_len_bytes = new_len;
         i.dur_len_bytes = new_len;
+        v.dataSame(ino);
         return mixed;
     }
 
@@ -2401,6 +2467,7 @@ pub const Vfs = struct {
             c.* = dp;
         }
         i.cur_len_bytes = i.dur_len_bytes;
+        v.dataSame(ino);
     }
 
     /// cur namespace := dur namespace; frees inodes unreachable from root.
@@ -3434,4 +3501,199 @@ test "crash: what atRisk says a power loss can leave is what one told to leave i
     }
     // Each was met often enough to say so.
     for ([_]Survival{ .clean, .kept, .lost, .names_only, .data_only }) |s| try testing.expect(seen[@backingInt(s)] >= 20);
+}
+
+/// Asks `dataDiffers` of every file, which also makes it keep the answers,
+/// and compares each with one that keeps nothing; and `atRisk` with a look
+/// at every file.
+fn checkDiffers(v: *Vfs, seen: *[2]u32, risks: *[8]u32) !void {
+    var want: Vfs.Risk = .{ .names = v.journal_len > 0 };
+    for (v.inodes, 0..) |*i, idx| {
+        if (i.kind != .file) continue;
+        const ino: InodeId = @intCast(idx);
+        const differs = i.cur_len_bytes != i.dur_len_bytes or for (0..Vfs.pagesFor(i.cur_len_bytes)) |p| {
+            if (v.pageDiffers(ino, p)) break true;
+        } else false;
+        seen[@intFromBool(differs)] += 1;
+        if (!differs) continue;
+        if (i.dur_links > 0) want.data_names_lost = true;
+        if (i.cur_links > 0 and !v.flushedByRename(ino)) want.data_names_kept = true;
+    }
+    // First, so that it finds the answers as the operations left them.
+    try testing.expectEqual(want, v.atRisk(true));
+    risks[@as(usize, @intFromBool(want.names)) | @as(usize, @intFromBool(want.data_names_kept)) << 1 | @as(usize, @intFromBool(want.data_names_lost)) << 2] += 1;
+    for (v.inodes, 0..) |*i, idx| {
+        if (i.kind != .file) continue;
+        const ino: InodeId = @intCast(idx);
+        const differs = i.cur_len_bytes != i.dur_len_bytes or for (0..Vfs.pagesFor(i.cur_len_bytes)) |p| {
+            if (v.pageDiffers(ino, p)) break true;
+        } else false;
+        try testing.expectEqual(differs, v.dataDiffers(ino));
+    }
+}
+
+test "crash: what is kept about a file's data, and atRisk, say what a full comparison says, after any operation" {
+    const names = [_][]const u8{ "a", "b", "c", "m/d", "m/e" };
+    var seen: [2]u32 = @splat(0);
+    var risks: [8]u32 = @splat(0);
+    var met: [19]u32 = @splat(0);
+    for (std.enums.values(Persona)) |persona| {
+        for (0..120) |seed| {
+            // Few pages in some: a write or a truncation that finds none.
+            var v = try Vfs.init(testing.allocator, .{ .pages_max = if (seed % 3 == 0) 14 else 64, .file_pages_max = 4, .inodes_max = 16, .dentries_max = 32, .journal_max = 8, .handles_max = 4 }, persona);
+            defer v.deinit();
+            v.devices[0].options.reflinks = seed % 2 == 0;
+            // `m` is a device of its own in half.
+            _ = try v.makePath(root_inode, "m");
+            v.sync(root_inode);
+            if (seed % 4 < 2) _ = try v.mountDevice(try v.lookup(root_inode, "m"), .{ .reflinks = true, .disk_pages = if (seed % 4 == 0) 4 else null });
+            if (seed % 5 == 0) v.resources.disk_pages = 6;
+            var d = decide.Decider.init(seed);
+            var sn: ?Vfs.Snapshot = null;
+            defer if (sn) |*s| s.deinit(testing.allocator);
+            var open: [4]u32 = undefined;
+            var open_len: usize = 0;
+            for (0..80) |_| {
+                const name = names[@intCast(d.uniform(.fuzz, names.len))];
+                const other = names[@intCast(d.uniform(.fuzz, names.len))];
+                // A file by its name, or an open one, perhaps deleted.
+                const ino: ?InodeId = if (open_len > 0 and d.uniform(.fuzz, 4) == 0)
+                    v.handles[try v.decodeHandle(open[@intCast(d.uniform(.fuzz, open_len))])].inode
+                else
+                    v.lookup(root_inode, name) catch null;
+                const to: ?InodeId = v.lookup(root_inode, other) catch null;
+                // Two bytes to choose from, so that a file often gets its
+                // own bytes again.
+                const bytes: [2 * page_bytes]u8 = @splat('a' + @as(u8, @intCast(d.uniform(.fuzz, 2))));
+                const op: usize = @intCast(d.uniform(.fuzz, met.len));
+                // What an operation that fails did counts too.
+                const done: Error!void = switch (op) {
+                    0 => if (v.createFile(root_inode, name, .{ .truncate = d.boolean(.fuzz) })) |_| {} else |e| e,
+                    1, 2, 3 => if (v.write(ino orelse continue, d.uniform(.fuzz, 8) * page_bytes / 2, bytes[0..@intCast(d.uniform(.fuzz, bytes.len + 1))])) |_| {} else |e| e,
+                    4 => v.setLength(ino orelse continue, d.uniform(.fuzz, 3 * page_bytes)),
+                    5 => v.sync(ino orelse continue),
+                    6 => v.dataSync(ino orelse continue),
+                    7 => v.rename(root_inode, name, root_inode, other),
+                    8 => v.deleteFile(root_inode, name),
+                    9 => v.hardLink(ino orelse continue, root_inode, other),
+                    10 => v.clone(ino orelse continue, to orelse continue),
+                    // A part of the file written again as it is.
+                    11, 17 => blk: {
+                        var buf: [4 * page_bytes]u8 = undefined;
+                        const at = if (op == 11) 0 else d.uniform(.fuzz, 4) * page_bytes;
+                        const n = v.read(ino orelse continue, at, buf[0..if (op == 11) buf.len else page_bytes]);
+                        if (n == 0) continue;
+                        break :blk if (v.write(ino.?, at, buf[0..n])) |_| {} else |e| e;
+                    },
+                    12 => v.sync(root_inode),
+                    // A few bytes here and there in a synced file, each its
+                    // own or not.
+                    16 => blk: {
+                        const len = v.inodes[ino orelse continue].cur_len_bytes;
+                        if (v.inodes[ino.?].kind != .file or len <= page_bytes) continue;
+                        v.sync(ino.?);
+                        for (0..2 + d.uniform(.fuzz, 2)) |_| {
+                            var one: [1]u8 = undefined;
+                            const at = d.uniform(.fuzz, len);
+                            _ = v.read(ino.?, at, &one);
+                            if (d.uniform(.fuzz, 3) == 0) one[0] ^= 1;
+                            _ = v.write(ino.?, at, &one) catch |e| break :blk e;
+                        }
+                    },
+                    13 => if (d.uniform(.fuzz, 3) == 0) {
+                        const keep: Keep = @fromBackingInt(@as(u8, @intCast(d.uniform(.fuzz, keep_count))));
+                        const mode: CrashMode = if (d.boolean(.fuzz)) .power_loss else .process_crash;
+                        _ = v.crashKeeping(mode, &d, d.boolean(.fuzz), d.boolean(.fuzz), keep);
+                        open_len = 0;
+                    } else continue,
+                    14 => if (sn == null and open_len == 0) {
+                        sn = try v.snapshot(testing.allocator);
+                        try v.savePages(&sn.?, testing.allocator);
+                    } else continue,
+                    // Another state in between, on the same pages.
+                    15 => if (sn) |*s| {
+                        v.reset(persona);
+                        const f = try v.createFile(root_inode, "z", .{});
+                        _ = try v.write(f, 0, &bytes);
+                        try testing.expect(v.dataDiffers(f));
+                        v.reset(persona);
+                        v.loadPages(s);
+                        v.restore(s);
+                        open_len = 0;
+                    } else continue,
+                    18 => if (open_len < open.len and d.boolean(.fuzz)) blk: {
+                        const i = ino orelse continue;
+                        if (v.inodes[i].kind != .file) continue;
+                        open[open_len] = v.openHandle(i, true, true) catch |e| break :blk e;
+                        open_len += 1;
+                    } else if (open_len > 0) {
+                        open_len -= 1;
+                        v.closeHandle(open[open_len]);
+                    } else continue,
+                    else => unreachable,
+                };
+                if (done) |_| met[op] += 1 else |_| {}
+                // Not after each, so that changes add up between two looks.
+                if (d.uniform(.fuzz, 3) != 0) try checkDiffers(&v, &seen, &risks);
+            }
+        }
+    }
+    for (met) |n| try testing.expect(n >= 30);
+    for (seen) |n| try testing.expect(n >= 1000);
+    // Data at risk in one case only (2: names kept, 4: lost) needs a name
+    // change that is not on disk.
+    for ([_]usize{ 0, 1, 3, 5, 6, 7 }) |r| try testing.expect(risks[r] >= 50);
+}
+
+test "crash: changes to a synced file add up until it is compared, in whatever order they came" {
+    const bytes: [8 * page_bytes]u8 = @splat('a');
+    for (0..8) |one| for (0..8) |two| for (0..8) |other| {
+        if (other != one and other != two) continue;
+        var v = try testVfs(.linux_xfs);
+        defer v.deinit();
+        const f = try v.createFile(root_inode, "f", .{});
+        _ = try v.write(f, 0, &bytes);
+        v.sync(f);
+        try testing.expect(!v.dataDiffers(f));
+        // Two pages written, `other` with another byte.
+        for ([_]usize{ one, two }) |p| _ = try v.write(f, p * page_bytes + 9, if (p == other) "b" else "a");
+        try testing.expect(v.dataDiffers(f));
+        // Its own byte again, by way of a page that never differed.
+        _ = try v.write(f, 7 * page_bytes, "a");
+        try testing.expect(v.dataDiffers(f));
+        _ = try v.write(f, other * page_bytes + 9, "a");
+        try testing.expect(!v.dataDiffers(f));
+    };
+}
+
+test "crash: atRisk looks on for data lost with the names after it found data lost with them kept" {
+    var v = try testVfs(.linux_xfs);
+    defer v.deinit();
+    const a = try v.createFile(root_inode, "a", .{});
+    const b = try v.createFile(root_inode, "b", .{});
+    v.sync(b);
+    v.sync(root_inode);
+    try v.deleteFile(root_inode, "a");
+    v.sync(root_inode);
+    _ = try v.write(b, 0, "x");
+    // Looked at before `b`, and without a name on disk.
+    const c = try v.createFile(root_inode, "c", .{});
+    try testing.expectEqual(a, c);
+    _ = try v.write(c, 0, "x");
+    try testing.expectEqual(Vfs.Risk{ .names = true, .data_names_kept = true, .data_names_lost = true }, v.atRisk(true));
+    // The other way round: the file on disk first, its data not at risk
+    // with the names kept, since the rename writes it out.
+    var w = try testVfs(.linux_ext4);
+    defer w.deinit();
+    const d = try w.createFile(root_inode, "d", .{});
+    _ = try w.createFile(root_inode, "e", .{});
+    w.sync(d);
+    w.sync(root_inode);
+    _ = try w.write(d, 0, "x");
+    try w.rename(root_inode, "d", root_inode, "e");
+    try testing.expectEqual(Vfs.Risk{ .names = true, .data_names_kept = false, .data_names_lost = true }, w.atRisk(true));
+    const f = try w.createFile(root_inode, "f", .{});
+    try testing.expect(f > d);
+    _ = try w.write(f, 0, "x");
+    try testing.expectEqual(Vfs.Risk{ .names = true, .data_names_kept = true, .data_names_lost = true }, w.atRisk(true));
 }

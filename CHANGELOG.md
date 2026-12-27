@@ -5,6 +5,48 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 201 (core: directed exploration looks at the disk only when it must)
+
+Revision 200 asks, at each file operation at which an armed crash could come, what a power loss there would lose. It compared every unsynced file with its synced contents each time. For files rewritten with the bytes they had, that made a directed iteration up to 20 times slower, and hundreds of times in a debug build. Nothing else changes: the same seeds, traces, targets, verdicts and replay tokens.
+
+- `Vfs.atRisk` stops at the answers it has: one file is enough for each, and the pending renames are searched only while the answer is open.
+- Whether a file's unsynced data differs from the synced is kept until its data changes, and then only the pages written since are compared (`Inode.differs`, `check_from`, `check_to`). A change of length or a clone onto the file has all of it compared again; a sync and a crash make the two the same.
+- Nothing is looked up where no power loss can be made to come: a crash whose place was given (`CrashAt.after_file_ops`) at the operations before it, a crash given as a process crash, and a process's own.
+
+Median milliseconds (smallest to largest) of a directed campaign's iteration on Windows, the versions in turn; 9 repeats in a release-safe build, 5 in a debug build:
+
+| Body, and where its crash comes | Build | Revision 199 | Revision 200 | Revision 201 |
+|---|---|---|---|---|
+| 200 operations on three small files, never reached | safe | 0.22 (0.20-0.25) | 0.34 (0.31-0.45) | 0.25 (0.24-0.32) |
+| 200 unsynced files, never reached | safe | 1.73 (1.50-2.10) | 5.94 (5.66-6.61) | 1.64 (1.56-2.03) |
+| 200 unsynced files, never reached | debug | 16.8 (15.1-19.0) | 56.1 (54.4-61.2) | 16.5 (15.6-17.2) |
+| 3 MiB rewritten as it was, never reached | safe | 4.36 (3.71-6.25) | 84.3 (74.9-103) | 4.73 (4.16-6.91) |
+| the same, drawn | safe | 2.61 (2.20-2.91) | 5.01 (4.15-5.83) | 1.46 (1.26-2.16) |
+
+The same per run, in a debug build (5 repeats; of revision 200, 2 or 3):
+
+| Body, and where its crash comes | Revision 199 | Revision 200 | Revision 201 |
+|---|---|---|---|
+| 3 MiB rewritten as it was, never reached | 11.0 (10.5-11.9) | 7807 (7763-7851) | 10.5 (10.1-14.5) |
+| the same, drawn | 35.5 (32.4-36.7) | 4524 (4503-4545) | 35.7 (33.6-37.3) |
+| 800 KiB rewritten as it was, 512 bytes at a time, drawn far off | 14.8 (14.6-16.1) | 7572 (7549-7595) | 188 (180-202) |
+| 800 KiB rewritten as it was, then 200 small writes, drawn far off | 7.7 (7.0-8.2) | 1898 (1857-1903) | 39.5 (37.0-40.0) |
+
+The last two still pay for one page compared at each operation. Where the crash is never reached the three versions make the same runs. Where it is drawn, revisions 200 and 201 make the same runs, and end more of them early than 199. Random exploration never made the comparison and did not change. Other builds were running at times: differences under a fifth mean little.
+
+Evidence:
+- 4,480 campaigns (439,484 runs, directed and random, every persona, seven ways to arm a crash) over random file programs gave the same trace hashes, verdicts, replay tokens and target lists as revision 200. The comparison was seen to notice a version that keeps an answer a write should have ended.
+- `src/model/vfs.zig`: over 80 random operations on each of 720 file systems, on every persona, what is kept about each file and what `atRisk` says are what a full comparison says. The operations include ones that fail for lack of room, clones, links, syncs, open and deleted files, a mounted device, crashes that keep each thing, snapshots and restores. Each of eleven faults put into the bookkeeping or `atRisk` fails this test or one of the two after it. A twelfth, a growing write that has only its own pages compared again, passes and is harmless: the lengths differ until something has all of it compared, or a sync.
+
+**Review** (a fresh reviewer, with experiments, twice). No difference in results, no stale answer and no panic, in its own random tests of the file system (devices, limits, open files and restores included) and in 350 campaigns of its own. It found, all fixed:
+- a synced file rewritten with its own bytes in small writes was still compared whole after each: 1 MiB in 256-byte writes took a minute per run in a debug build. This is why only the pages written since are compared now;
+- the tests let `atRisk` stop too early, and left out failed operations, devices, limits and open files;
+- setting a file's length to what it was had all of it compared again.
+
+It also named what is still slow, and no slower than in revision 200: a large file (1 MiB) rewritten with its own bytes and not synced, whose first and last page are then written between two looks, or which is made longer and cut back, is compared whole each time, 25 to 40 ms in a debug build.
+
+**Verified.** Linux (WSL Debian, x86_64-linux-musl cross build), all 42 test binaries and the bug benchmark, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing (844 tests passed, 4 skipped); the same with `-Dsec` (829 passed, 19 skipped). Windows: 694 passed and 145 skipped, with `-Dsec` 681 and 158. Not run: release builds of the suites, `-Dlibc`, the Rust crate, SQLite, CPython. Not measured: Linux, and system-call mode.
+
 ## Revision 200 (core: crash points and what they leave, as directed targets; plan4.md P0.4)
 
 `Env.crashAt` draws at which file operation a crash comes, and the crash then draws what of the unsynced data and names survives, one draw per name change and per sector. A bug that needs one operation and one outcome (the name kept, the data lost) waits for both to be drawn. Directed exploration (revision 197) went for faults only.

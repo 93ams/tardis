@@ -149,8 +149,9 @@ pub const CrashPoint = struct {
     mode_key: ?u64 = null,
     /// What says what is kept (`vfs.Keep`).
     keep_key: ?u64,
-    /// What a power loss here could lose.
-    risk: vfs.Vfs.Risk = .{},
+    /// What a power loss here could lose; null when none can be made to
+    /// come here (`Sim.logCrashPoint`), so that nobody asks.
+    risk: ?vfs.Vfs.Risk = null,
     /// The crash came here, and left this.
     came: ?Survival = null,
 };
@@ -429,9 +430,6 @@ pub const Directed = struct {
                     flips[0] = .{ .key = p.left_key.?, .value = decide.valueFor(.uniform, p.within, p.count) };
                     n = 1;
                 }
-                // What a power loss could leave here, worst first.
-                var leaves_buf: [4]vfs.Vfs.Leaves = undefined;
-                const leaves = p.risk.leaves(&leaves_buf);
                 for ([_]vfs.CrashMode{ .power_loss, .process_crash }) |mode| {
                     var m = n;
                     if (mode != p.mode) {
@@ -449,7 +447,9 @@ pub const Directed = struct {
                         if (m > 0) try d.offer(key, parent, forced, flips[0..m]);
                         continue;
                     }
-                    for (leaves) |leaf| {
+                    // What a power loss could leave here, worst first.
+                    var leaves_buf: [4]vfs.Vfs.Leaves = undefined;
+                    for (p.risk.?.leaves(&leaves_buf)) |leaf| {
                         key.outcome.survival = leaf.survival;
                         var k = m;
                         if (leaf.keep != .drawn) {
@@ -733,7 +733,7 @@ test "crash points: operations are counted afresh after a crash, and one without
     const gpa = std.testing.allocator;
     var d = try Directed.init(gpa, 1);
     defer d.deinit();
-    const point: CrashPoint = .{ .site = 4, .node = 0, .within = 9, .left_key = 70, .mode = .power_loss, .keep_key = 80 };
+    const point: CrashPoint = .{ .site = 4, .node = 0, .within = 9, .left_key = 70, .mode = .power_loss, .keep_key = 80, .risk = .{} };
     var points: [6]CrashPoint = @splat(point);
     for (&points, 0..) |*p, i| p.count = @intCast(i);
     // Its first and second operations, a crash at an operation with no
@@ -763,7 +763,7 @@ test "crash points: operations are counted afresh after a crash, and one without
 test "crash points: every persona takes its later ones in turn with fresh runs" {
     const gpa = std.testing.allocator;
     var points: [500]CrashPoint = undefined;
-    for (&points, 0..) |*p, i| p.* = .{ .site = 0, .node = 0, .count = @intCast(i), .within = 500, .left_key = 7, .mode = .power_loss, .keep_key = 8 };
+    for (&points, 0..) |*p, i| p.* = .{ .site = 0, .node = 0, .count = @intCast(i), .within = 500, .left_key = 7, .mode = .power_loss, .keep_key = 8, .risk = .{} };
     for (1..5) |personas| {
         var d = try Directed.init(gpa, personas);
         defer d.deinit();
@@ -782,7 +782,7 @@ test "crash points: a crash the log had no room for is not taken for the body's"
     var ops: [1]Op = undefined;
     var points: [1]CrashPoint = undefined;
     var l: OpLog = .init(&ops, &points);
-    const p: CrashPoint = .{ .site = 0, .node = 0, .mode = .power_loss, .keep_key = null };
+    const p: CrashPoint = .{ .site = 0, .node = 0, .mode = .power_loss, .keep_key = null, .risk = .{} };
     l.addCrash(p, true);
     l.crashed(0, null, .{}, .{}, .power_loss);
     try std.testing.expectEqual(@as(?Survival, .clean), l.points()[0].came);
