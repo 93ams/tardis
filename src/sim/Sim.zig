@@ -199,6 +199,9 @@ const Proc = struct {
     node: NodeId = 0,
     /// The child's standard streams (handle values).
     stdio: [3]u32 = @splat(pipe_mod.closed_value),
+    /// Those that are files the program has its own hold on
+    /// (`vfs.Handle.refs`): not one that was closed when it was given.
+    holds: [3]bool = @splat(false),
     argc: u8 = 0,
     argv: [proc_args_max][]const u8 = undefined,
     argv_bytes: [proc_argv_bytes]u8 = undefined,
@@ -208,6 +211,17 @@ const Proc = struct {
     envc: u8 = 0,
     env: [proc_env_max][2][]const u8 = undefined,
     env_bytes: [proc_env_bytes]u8 = undefined,
+    /// The process that spawned it (`Task.proc`), or that spawned the
+    /// program that did, and so on up.
+    parent: u8 = 0,
+    /// The program that spawned it, if one did: a slot of `procs`, and that
+    /// slot's generation.
+    parent_prog: u8 = no_prog,
+    parent_generation: u16 = 0,
+    /// `parent` is gone: once the program that spawned it is too, nobody
+    /// waits for it, and its end is not kept (`collectOrphans`), as `init`
+    /// waits for an orphan on Linux.
+    orphan: bool = false,
     /// How it ended, where not by an exit code (`Process.term`).
     term: ?std.process.Child.Term = null,
     /// Its program returned: nothing inherits from it any more.
@@ -271,6 +285,9 @@ const Task = struct {
     /// (revision 177). The task's own, since such an operation may wait
     /// and let others run.
     rules_quiet: u8 = 0,
+    /// Above 0 inside one of this task's emulated system calls: what it
+    /// opens belongs to a descriptor table (`opener`).
+    emulating: u8 = 0,
     /// Above 0 while this task's system call acts on a socket that has a
     /// descriptor already (`sysnet.zig`, revision 191): the simulated
     /// socket made for it is not one more (`descriptorsFree`).
@@ -640,6 +657,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
         heap.poison = config.poison_freed;
         heap.node = @intCast(i);
         heap.freed_written = .{ .ctx = s, .f = freedWrittenThunk };
+        heap.running = .{ .ctx = s, .f = runningThunk };
         heap.budget_hit = .{ .ctx = s, .f = heapLimitThunk };
         n.* = .{
             .vfs = try .init(gpa, limits.vfs, .linux_ext4),
@@ -1045,6 +1063,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.daemon = false;
     t.harness = false;
     t.rules_quiet = 0;
+    t.emulating = 0;
     t.fd_held = 0;
     t.fd_made = false;
     t.rule_draws = @splat(0);
@@ -2248,7 +2267,7 @@ fn finishCurrent(s: *Sim) noreturn {
     // it left open is closed, as Linux's exit closes it, here on this task,
     // which is the process's (it may wait, as a close may).
     if (t.proc != 0 and !t.reaper and !s.processHasOther(t.node, t.proc, id)) {
-        if (syscalls.supported) sysemu.reapProcess(s);
+        s.endProcess();
     }
     s.runq.remove(id);
     if (t.group) |g| s.secSync(.release, id, @intFromPtr(g)) else if (t.start != .daemon) s.secSync(.release, id, seam.futureKey(id));
@@ -2265,6 +2284,8 @@ fn finishCurrent(s: *Sim) noreturn {
     } else {
         t.state = .finished;
         if (t.awaiter) |a| s.wake(a);
+        // This may be an orphan, or the program an orphan had left.
+        if (t.prog != no_prog) s.collectOrphans();
     }
     s.reschedule();
     unreachable; // a finished task is never resumed
@@ -2447,11 +2468,21 @@ fn dropTasks(s: *Sim, node: ?NodeId, spare: ?TaskId) void {
         if (i == 0 or i == s.current or (spare != null and i == spare.?)) continue;
         if (t.state == .free) continue;
         if (node) |n| if (t.node != n) continue;
+        s.forgetAwaiter(@intCast(i));
         s.noteDropped(t);
         t.state = .free;
         s.runq.remove(@intCast(i));
     }
     s.rebuildFreeList();
+    s.collectOrphans();
+}
+
+/// Task `id` is dropped: what it waited for (a child, say) must not wake
+/// the slot's next task instead.
+fn forgetAwaiter(s: *Sim, id: TaskId) void {
+    for (s.tasks) |*t| if (t.awaiter == id) {
+        t.awaiter = null;
+    };
 }
 
 /// Crashes and immediately reboots one node: its tasks are dropped (except
@@ -2802,7 +2833,7 @@ fn processHasOther(s: *const Sim, node: NodeId, proc: u8, except: TaskId) bool {
 }
 
 /// The process's exit: a task of it, on its node, that closes what it had
-/// open (`sysemu.reapProcess`) and ends. It runs as the process's own, so
+/// open (`endProcess`) and ends. It runs as the process's own, so
 /// whatever it does goes to the process's node and table, and it may wait
 /// as any close may. Without room for a task, nothing is closed (named as
 /// `tasks_max`).
@@ -2817,7 +2848,106 @@ fn startReaper(s: *Sim, node: NodeId, proc: u8) void {
 }
 
 fn reapStart(_: *const anyopaque) void {
-    if (syscalls.supported) sysemu.reapProcess(active());
+    active().endProcess();
+}
+
+/// The process the running task belongs to, for something it opens: whose
+/// exit closes it (`endProcess`). 0 inside an emulated system call: the
+/// descriptor table says who has that open, and a descriptor passed to
+/// another process outlives the one that opened it.
+fn opener(s: *const Sim) u8 {
+    const t = &s.tasks[s.current];
+    return if (t.emulating != 0) 0 else t.proc;
+}
+
+/// `Task.emulating` of the running task (`sysemu.zig`).
+pub fn emulating(s: *Sim) *u8 {
+    return &s.tasks[s.current].emulating;
+}
+
+/// `Vfs.openHandle`, for the process of the running task.
+fn openHandle(s: *Sim, ino: vfs_mod.InodeId, readable: bool, writable: bool) vfs_mod.Error!u32 {
+    const v = try s.vfs.openHandle(ino, readable, writable);
+    (s.vfs.handle(v) catch unreachable).proc = s.opener();
+    return v;
+}
+
+/// The running task is the exit of its process, or its last task: what
+/// the process has open is closed, as its own closes would close it.
+/// First the descriptors of its system calls, then what it opened through
+/// `std.Io`: files and directories (their locks go), sockets, and its ends
+/// of its children's pipes. Its children live on, orphans.
+fn endProcess(s: *Sim) void {
+    if (syscalls.supported) sysemu.reapProcess(s);
+    const node = s.currentNode();
+    const proc = s.currentProc();
+    const ctx: *anyopaque = s;
+    for (s.vfs.handles, 0..) |*h, i| {
+        if (!h.used or h.proc != proc) continue;
+        const handle = toHandle(s.vfs.encodeHandle(@intCast(i)));
+        if (s.vfs.inodes[h.inode].kind == .dir) {
+            dirClose(ctx, &.{.{ .handle = handle }});
+        } else {
+            fileClose(ctx, &.{makeFile(handleValue(handle))});
+        }
+    }
+    for (s.net.sockets, 0..) |*k, i| {
+        if (k.kind == .free or k.node != node or k.proc != proc) continue;
+        netClose(ctx, &.{.{ .handle = toHandle(s.net.encode(@intCast(i))), .address = ip4(@splat(0), 0) }});
+    }
+    for (0..pipe_mod.pipes_max) |i| {
+        inline for (.{ .read, .write }) |end| {
+            const v = s.pipes.encode(@intCast(i), end);
+            if (s.pipes.decode(v)) |r| {
+                if (s.pipes.nodeOf(r) == node and s.pipes.holder(r).* == proc) s.ownPipeClose(v);
+            }
+        }
+    }
+    for (&s.procs) |*p| {
+        if (!p.used or p.node != node or p.parent != proc) continue;
+        p.orphan = true;
+    }
+    s.collectOrphans();
+}
+
+/// Orphans (`Proc.orphan`) that have ended, whose parent program is gone,
+/// and that no other task waits for all the same (the test may hold any
+/// process's child): their slots are free.
+fn collectOrphans(s: *Sim) void {
+    for (&s.procs, 0..) |*p, slot| {
+        if (!p.used or !p.orphan) continue;
+        const t = &s.tasks[p.task];
+        if (t.state != .finished or t.awaiter != null) continue;
+        if (p.parent_prog != no_prog) {
+            const q = &s.procs[p.parent_prog];
+            if (q.used and q.generation == p.parent_generation and s.tasks[q.task].state != .finished) continue;
+        }
+        const task = p.task;
+        s.procReap(slot);
+        s.freeTask(task);
+    }
+}
+
+/// `SutAllocator.running`: the running task's process.
+fn runningThunk(ctx: *anyopaque) usize {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    return procBit(s.currentNode(), s.currentProc());
+}
+
+fn procBit(node: NodeId, proc: u8) usize {
+    return @as(usize, node) * procs_per_node + proc;
+}
+
+/// Tasks of process `proc` were dropped: the memory it allocated is
+/// nobody's to free, and cannot be told from the rest of the heap it is
+/// in, so that heap (its node's, or another's it was given the allocator
+/// of) is not leak-checked for the rest of the run
+/// (`SutAllocator.crash_kept`). A process that allocated nothing changes
+/// nothing.
+fn memoryKept(s: *Sim, node: NodeId, proc: u8) void {
+    for (s.nodes) |*n| {
+        if (n.heap.procs_allocated.isSet(procBit(node, proc))) n.heap.crash_kept = true;
+    }
 }
 
 /// Kills process `proc` (from 1) of `node`, as `SIGKILL` would: its tasks
@@ -2833,6 +2963,7 @@ pub fn killProcess(s: *Sim, node: NodeId, proc: u8) void {
     const t = &s.tasks[s.current];
     if (t.node == node and t.proc == proc) @panic("tardis: killProcess called from a task of the process being killed");
     const dropped = s.dropTasksOf(node, proc);
+    if (dropped) s.memoryKept(node, proc);
     // One exit: a process killed again while its exit runs, or already
     // gone, has nothing more to close.
     if (dropped and !s.processHasOther(node, proc, 0)) s.startReaper(node, proc);
@@ -2863,6 +2994,7 @@ fn dropTasksOf(s: *Sim, node: NodeId, proc: u8) bool {
         if (t.state == .free or t.reaper) continue;
         if (t.node != node or t.proc != proc) continue;
         if (t.state != .finished) any = true;
+        s.forgetAwaiter(@intCast(i));
         s.noteDropped(t);
         systhread.dropTask(s, @intCast(i));
         t.state = .free;
@@ -2925,7 +3057,8 @@ pub fn leaks(s: *Sim, exclude: TaskId) LeakReport {
         if (i == 0 or i == s.current or i == exclude) continue;
         if (t.state == .free) continue;
         if (t.daemon) {
-            daemon_nodes |= @as(u128, 1) << @intCast(t.node);
+            // One that has ended, and that nobody awaited, runs nothing.
+            if (t.state != .finished) daemon_nodes |= @as(u128, 1) << @intCast(t.node);
         } else {
             r.tasks += 1;
         }
@@ -3055,6 +3188,7 @@ fn crashProcessFromTask(s: *Sim, node: NodeId, proc: u8) noreturn {
     s.crash_at = null;
     const id = s.current;
     _ = s.dropTasksOf(node, proc);
+    s.memoryKept(node, proc);
     s.record(.note, node, proc, 1, "process crashed");
     // Its exit, a task of its own: the process has no other now.
     s.startReaper(node, proc);
@@ -4736,7 +4870,7 @@ fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8
         s.record(.mkdir, 1, 0, 0, sub_path);
         return e;
     }
-    const h = s.vfs.openHandle(r.inode, true, false) catch |err| return vfsError(E, err);
+    const h = s.openHandle(r.inode, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.mkdir, 2, h, 0, sub_path);
     return .{ .handle = toHandle(h) };
@@ -4753,7 +4887,7 @@ fn dirOpenDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options:
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
     if (s.vfs.inodes[ino].kind != .dir) return vfsError(E, error.NotDir);
-    const h = s.vfs.openHandle(ino, true, false) catch |err| return vfsError(E, err);
+    const h = s.openHandle(ino, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, 1, 0, sub_path);
     return .{ .handle = toHandle(h) };
@@ -4822,7 +4956,7 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     s.vfs.handlesFree(1) catch |err| return vfsError(E, err);
     const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate }) catch |err|
         return vfsError(E, err);
-    const h = s.vfs.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
+    const h = s.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.create, h, ino, 0, sub_path);
     return makeFile(h);
@@ -4843,7 +4977,7 @@ fn dirOpenFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
     const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
     const is_dir = s.vfs.inodes[ino].kind == .dir;
     if (is_dir and (!options.allow_directory or options.mode != .read_only)) return vfsError(E, error.IsDir);
-    const h = s.vfs.openHandle(ino, options.mode != .write_only, options.mode != .read_only) catch |err|
+    const h = s.openHandle(ino, options.mode != .write_only, options.mode != .read_only) catch |err|
         return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, ino, 0, sub_path);
@@ -5007,7 +5141,7 @@ fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8,
         else
             s.vfs.lookup(parent, trimmed) catch |err| return vfsError(E, err);
         if (s.vfs.inodes[parent].kind != .dir) return vfsError(E, error.NotDir);
-        const dh = s.vfs.openHandle(parent, true, false) catch |err| return vfsError(E, err);
+        const dh = s.openHandle(parent, true, false) catch |err| return vfsError(E, err);
         s.ruleMarkHandle(dh, dir, trimmed);
         target_dir = .{ .handle = toHandle(dh) };
         close_dir = true;
@@ -5020,7 +5154,7 @@ fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8,
             error.PathAlreadyExists => continue,
             else => return vfsError(E, err),
         };
-        const h = s.vfs.openHandle(ino, true, true) catch |err| return vfsError(E, err);
+        const h = s.openHandle(ino, true, true) catch |err| return vfsError(E, err);
         s.ruleMarkHandle(h, dir, sub_path);
         s.record(.create, h, ino, 0, &name);
         return .{
@@ -5073,12 +5207,20 @@ fn fileClose(userdata: ?*anyopaque, files: []const File) void {
     const s = fromUserdata(userdata);
     for (files) |f| {
         const v = handleValue(f.handle);
+        // A program's own close of a standard stream: its exit has
+        // nothing left to close there.
+        // (`s.currentProc()`: a process a program started is not the
+        // program.)
+        if (s.currentProc() == 0) if (s.currentProg()) |p| {
+            if (std.mem.indexOfScalar(u32, &p.stdio, v)) |i| p.stdio[i] = pipe_mod.closed_value;
+        };
         if (pipe_mod.Pipes.isPipeValue(v)) {
-            s.pipeClose(v);
+            s.ownPipeClose(v);
             continue;
         }
         if (s.fileHandle(f)) |h| {
-            if (h.lock != .none) s.secFileLock(h.inode, false);
+            if (h.proc == s.currentProc()) h.proc = 0;
+            if (h.lock != .none and h.refs == 1) s.secFileLock(h.inode, false);
         } else |_| {}
         s.record(.close, v, 0, 0, "");
         s.vfs.closeHandle(v);
@@ -5484,6 +5626,7 @@ fn netListenIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: 
     const port = if (a.port == 0) s.net.ephemeralPort(node, false) orelse return error.AddressInUse else a.port;
     if (s.descriptorsFree(E, 1)) |e| return e;
     const slot = try s.net.listen(node, port, options.kernel_backlog);
+    s.net.sockets[slot].proc = s.opener();
     const v = s.net.encode(slot);
     s.record(.net_listen, node, port, v, "");
     return .{ .handle = toHandle(v), .address = ip4(a.bytes, port) };
@@ -5511,6 +5654,7 @@ fn netAcceptRaw(userdata: ?*anyopaque, server: ionet.Socket.Handle, options: ion
         if (ls.backlog_len != 0) if (s.descriptorsFree(E, 1)) |e| return e;
         if (s.net.popBacklog(l)) |sv| {
             const ss = &s.net.sockets[sv];
+            ss.proc = s.opener();
             const v = s.net.encode(sv);
             s.record(.net_accept, ss.node, ss.peer_node, v, "");
             const from: [4]u8 = if (ss.loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(ss.peer_node);
@@ -5762,12 +5906,18 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
     if (from) |b| s.net.releaseBound(b) else if (s.tasks[s.current].fd_held != 0) {
         s.tasks[s.current].fd_made = true;
     }
+    // Until the call returns no descriptor has it, in system-call mode
+    // either: the process's exit closes it if the process is killed before.
+    s.net.sockets[c].proc = s.currentProc();
     const loopback = a.bytes[0] == 127;
     s.net.sockets[c].loopback = loopback;
     s.net.sockets[s.net.sockets[c].peer].loopback = loopback;
     s.netWakeAll(); // acceptors
-    s.netDelay(); // SYN-ACK
     const v = s.net.encode(c);
+    s.netDelay(); // SYN-ACK
+    if (s.net.decode(v)) |k| {
+        s.net.sockets[k].proc = s.opener();
+    } else |_| {} // the node crashed meanwhile
     s.record(.net_connect, src, dst, v, "established");
     return .{ .handle = toHandle(v), .address = ip4(if (loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(src), port) };
 }
@@ -6156,6 +6306,7 @@ fn netBindIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: io
     const port = if (a.port == 0) s.net.ephemeralPort(node, true) orelse return error.AddressInUse else a.port;
     if (s.descriptorsFree(E, 1)) |e| return e;
     const slot = try s.net.bind(node, port);
+    s.net.sockets[slot].proc = s.opener();
     const v = s.net.encode(slot);
     s.touchInbox(node, port);
     s.record(.net_bind, node, port, v, "");
@@ -6266,13 +6417,32 @@ pub fn procView(s: *Sim, slot: u8) ProcView {
 pub fn procExited(s: *Sim, slot: u8, code: u8, err: ?anyerror, term: ?std.process.Child.Term) void {
     const p = &s.procs[slot];
     if (err) |e| s.record(.note, p.node, @intFromError(e), code, @errorName(e));
-    for (p.stdio) |v| {
-        if (s.pipes.decode(v) != null) s.pipeClose(v);
-    }
-    p.stdio = @splat(pipe_mod.closed_value);
+    s.closeStreams(p);
     s.procCloseCwd(p);
     p.term = term;
     p.exited = true;
+}
+
+/// The program's own hold on its standard streams ends.
+fn closeStreams(s: *Sim, p: *Proc) void {
+    for (p.stdio, p.holds) |v, holds| {
+        if (pipe_mod.Pipes.isPipeValue(v)) {
+            if (s.pipes.decode(v) != null) s.pipeClose(v);
+            continue;
+        }
+        if (!holds) continue;
+        // A file: its last holder's close is a close as any other.
+        const vfs = &s.nodes[p.node].vfs;
+        const h = vfs.handle(v) catch continue;
+        const last = h.refs == 1;
+        if (last) {
+            if (h.lock != .none) s.secFileLock(h.inode, false);
+            s.record(.close, v, 0, 0, "");
+        }
+        vfs.closeHandle(v);
+        if (last) s.wakeBlocked(.lock);
+    }
+    p.stdio = @splat(pipe_mod.closed_value);
 }
 
 fn procCloseCwd(s: *Sim, p: *Proc) void {
@@ -6305,11 +6475,21 @@ fn pipeClose(s: *Sim, v: u32) void {
     s.netWakeAll();
 }
 
+/// `pipeClose` by the program that has the end: its process no longer
+/// holds it, however many children still do.
+fn ownPipeClose(s: *Sim, v: u32) void {
+    if (s.pipes.decode(v)) |r| {
+        const holder = s.pipes.holder(r);
+        if (s.pipes.nodeOf(r) == s.currentNode() and holder.* == s.currentProc()) holder.* = 0;
+    }
+    s.pipeClose(v);
+}
+
 /// Closes the parent's ends of `child`'s pipes, as std's own wait does.
 fn closeChildStreams(s: *Sim, child: *std.process.Child) void {
     inline for (.{ "stdin", "stdout", "stderr" }) |name| {
         if (@field(child, name)) |f| {
-            s.pipeClose(handleValue(f.handle));
+            s.ownPipeClose(handleValue(f.handle));
             @field(child, name) = null;
         }
     }
@@ -6371,6 +6551,7 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     const node = s.tasks[s.current].node;
     // The child's end, then the parent's end, of each stream.
     var child_end: [3]u32 = undefined;
+    var holds: [3]bool = @splat(false);
     var parent_end: [3]?u32 = @splat(null);
     const streams = [3]std.process.SpawnOptions.StdIo{ options.stdin, options.stdout, options.stderr };
     // The ends the streams need, both of each pipe (the child is on
@@ -6394,28 +6575,39 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
             .file => |f| blk: {
                 const v = handleValue(f.handle);
                 if (s.pipes.decode(v)) |r| s.pipes.dup(r) catch {
-                    s.undoSpawnStreams(parent_end[0..i], child_end[0..i]);
+                    s.undoSpawnStreams(parent_end[0..i], child_end[0..i], &holds);
                     if (cwd != vfs_mod.root_handle_value) s.vfs.closeHandle(cwd);
                     return error.SystemResources;
-                };
+                } else if (!isPipe(f)) if (s.vfs.handle(v)) |h| {
+                    h.refs += 1; // at most three for each of `procs_max`
+                    holds[i] = true;
+                } else |_| {};
                 break :blk v;
             },
             .pipe => blk: {
                 const pipe = (s.pipes.create(node, node) catch null) orelse {
-                    s.undoSpawnStreams(parent_end[0..i], child_end[0..i]);
+                    s.undoSpawnStreams(parent_end[0..i], child_end[0..i], &holds);
                     if (cwd != vfs_mod.root_handle_value) s.vfs.closeHandle(cwd);
                     return error.SystemResources;
                 };
                 // stdin: the child reads; stdout and stderr: the child writes.
                 const child_reads = i == 0;
                 parent_end[i] = s.pipes.encode(pipe, if (child_reads) .write else .read);
+                s.pipes.holder(s.pipes.decode(parent_end[i].?).?).* = s.opener();
                 break :blk s.pipes.encode(pipe, if (child_reads) .read else .write);
             },
         };
     }
 
     // (`p` is not the spawning program's slot: that one is in use.)
-    p.* = .{ .used = true, .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .cwd = cwd };
+    p.* = .{ .used = true, .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .holds = holds, .cwd = cwd, .parent = s.currentProc() };
+    // A program is process 0's; a process it started spawns for itself.
+    if (s.currentProc() == 0) if (parent_prog) |pp| {
+        p.parent = pp.parent;
+        p.parent_prog = s.tasks[s.current].prog;
+        p.parent_generation = pp.generation;
+        p.orphan = pp.orphan;
+    };
     var at: usize = 0;
     for (options.argv, 0..) |a, i| {
         @memcpy(p.argv_bytes[at..][0..a.len], a);
@@ -6440,7 +6632,7 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     const id = s.spawn(.{ .future = s.programs[program].start }, std.mem.asBytes(&context), null, 1) orelse {
         s.procCloseCwd(p);
         p.used = false;
-        s.undoSpawnStreams(&parent_end, &child_end);
+        s.undoSpawnStreams(&parent_end, &child_end, &holds);
         return error.SystemResources;
     };
     p.task = id;
@@ -6471,9 +6663,11 @@ fn procEnvCopy(p: *Proc, at: *usize, text: []const u8) []const u8 {
 }
 
 /// A spawn that failed lets go of the streams it had made or duplicated.
-fn undoSpawnStreams(s: *Sim, parent_end: []const ?u32, child_end: []const u32) void {
+fn undoSpawnStreams(s: *Sim, parent_end: []const ?u32, child_end: []const u32, holds: *const [3]bool) void {
     for (parent_end) |pe| if (pe) |v| s.pipes.close(s.pipes.decode(v).?);
-    for (child_end) |ce| if (s.pipes.decode(ce)) |r| s.pipes.close(r);
+    for (child_end, 0..) |ce, i| {
+        if (s.pipes.decode(ce)) |r| s.pipes.close(r) else if (holds[i]) s.vfs.closeHandle(ce);
+    }
 }
 
 /// Waits for the program to return; its exit code is the term. A process
@@ -6494,6 +6688,7 @@ fn childWait(userdata: ?*anyopaque, child: *std.process.Child) std.process.Child
         s.block(.{ .await_task = task }, null, true);
         s.cancelPoint() catch |err| {
             t.awaiter = null;
+            s.collectOrphans();
             return err;
         };
     }
@@ -6531,10 +6726,7 @@ fn childKill(userdata: ?*anyopaque, child: *std.process.Child) void {
 /// killed before it ran never reached `procExited`.)
 fn procReap(s: *Sim, slot: usize) void {
     const p = &s.procs[slot];
-    for (p.stdio) |v| {
-        if (s.pipes.decode(v) != null) s.pipeClose(v);
-    }
-    p.stdio = @splat(pipe_mod.closed_value);
+    s.closeStreams(p);
     s.procCloseCwd(p);
     p.used = false;
 }

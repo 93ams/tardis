@@ -1384,7 +1384,13 @@ threads stop wherever they are, its descriptors close and its locks go,
 and what it wrote stays in the page cache while the node's other
 processes run on. The process is alive until its exit, which closes
 what it had open, has run; one whose last task returns exits the same
-way. That is how to test a process recovering what a dead
+way. Files, sockets and pipe ends it opened through `env.io` close too, in
+any mode; a file the test opened and gave to the process stays the
+test's. Programs it had spawned run on, and nobody has to wait for them.
+Memory a killed process allocated is no leak: a heap it allocated from
+(`env.allocator`, say) is then not leak-checked for the rest of the run.
+Do not use a file or socket handle a process left behind, not even to
+close it: it may be another's by now, as a descriptor number may. That is how to test a process recovering what a dead
 peer left, a SQLite hot journal or WAL say, without a crash taking
 every process at once. From
 [`src/tests/sysmode_test.zig`](../src/tests/sysmode_test.zig):

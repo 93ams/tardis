@@ -45,6 +45,11 @@ pub const Pipe = struct {
     /// The node of the process holding each end, for a node crash.
     read_node: u8 = 0,
     write_node: u8 = 0,
+    /// The process of that node (`Sim.spawnProcess`) that has the end open
+    /// and whose exit closes it: the one whose spawn made the pipe, until
+    /// it closes its end. 0: no process of its own has.
+    read_proc: u8 = 0,
+    write_proc: u8 = 0,
 };
 
 pub const Pipes = struct {
@@ -140,6 +145,23 @@ pub const Pipes = struct {
         };
         if (refs.* == std.math.maxInt(u8)) return error.SystemResources;
         refs.* += 1;
+    }
+
+    /// The process that has the end open, for its exit (`Pipe.read_proc`).
+    pub fn holder(p: *Pipes, r: Ref) *u8 {
+        const q = &p.pipes[r.slot];
+        return switch (r.end) {
+            .read => &q.read_proc,
+            .write => &q.write_proc,
+        };
+    }
+
+    pub fn nodeOf(p: *const Pipes, r: Ref) u8 {
+        const q = &p.pipes[r.slot];
+        return switch (r.end) {
+            .read => q.read_node,
+            .write => q.write_node,
+        };
     }
 
     /// One holder lets go of an end; the end closes with the last.

@@ -1724,12 +1724,14 @@ pub const Env = struct {
     /// test's, as a new process's are), its own `getpid` (`ProcessId.pid`),
     /// and owns its POSIX record locks, which conflict with every other
     /// process's as on Linux; every thread and task it starts is its own.
-    /// It shares the node's file system and page cache, its network
-    /// address, and its heap (`env.allocator`), with the node's other
-    /// processes. Its tasks are daemons, as `spawnOn`'s. A node crash ends
+    /// It shares the node's file system and page cache, and its network
+    /// address, with the node's other processes, and `env.allocator` with
+    /// the whole test. Its tasks are daemons, as `spawnOn`'s. A node crash ends
     /// it with the rest of the node; `killProcess` ends it alone. When its last
     /// task returns, it exits: what it left open is closed, its locks with
-    /// it. A task it starts with `spawnOn` on another node, or a program
+    /// it, and files, directories, sockets and pipe ends opened through
+    /// `env.io` too, in any mode, wherever their handles were kept. A task
+    /// it starts with `spawnOn` on another node, or a program
     /// it runs, belongs to that node's own process. Up to 15 per node in a
     /// run (`error.TooManyProcesses`); ids are not reused.
     /// Experimental (docs/stability.md).
@@ -1764,8 +1766,13 @@ pub const Env = struct {
     /// process is until its exit is done: give it a scheduling point (a
     /// sleep) before counting on its locks being gone. What it wrote is in
     /// the page cache, as it was: nothing is lost, nothing is synced, the
-    /// node does not reboot, and the node's other processes run on. Memory
-    /// it allocated stays allocated (the heap is the node's). A process
+    /// node does not reboot, and the node's other processes run on. What
+    /// it had open through `env.io` closes the same way, in any mode.
+    /// Programs it spawned run on, with the ends of the pipes it held
+    /// closed, and nobody has to wait for them. Memory it allocated stays
+    /// allocated, and cannot be told from the rest: a heap it allocated
+    /// from (`env.allocator`, say) is not leak-checked for the rest of the
+    /// run. A process
     /// already gone is left alone.
     /// Experimental (docs/stability.md).
     pub fn killProcess(env: *Env, process: ProcessId) void {
@@ -6054,6 +6061,7 @@ test {
     _ = @import("tests/corpus_test.zig");
     _ = @import("tests/diff_net_test.zig");
     _ = @import("tests/process_test.zig");
+    _ = @import("tests/kill_test.zig");
     _ = @import("tests/sync_test.zig");
     _ = @import("tests/device_test.zig");
     _ = @import("model/pipe.zig");

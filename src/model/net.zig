@@ -122,6 +122,8 @@ pub const Socket = struct {
     /// The fault was reported to a read or a write. Linux reports
     /// `sk_err` once; after it, reads end and writes break.
     fault_reported: bool,
+    /// The process whose exit closes it, as `vfs.Handle.proc`.
+    proc: u8 = 0,
     /// Non-zero while a sent segment is held by a cut link: the connection
     /// fails with `ConnectionTimedOut` at this time unless the link heals.
     rto_at: u64,
@@ -324,6 +326,7 @@ pub const Net = struct {
             s.shut_recv = false;
             s.fault = .none;
             s.fault_reported = false;
+            s.proc = 0;
             s.fault_at = 0;
             s.rto_at = 0;
             net.used = @max(net.used, @as(u16, @intCast(i + 1)));

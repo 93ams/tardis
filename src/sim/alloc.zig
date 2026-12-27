@@ -70,6 +70,14 @@ const unwind_stacks = builtin.os.tag == .linux and std.debug.sys_can_stack_trace
 
 const Quarantined = struct { ptr: [*]u8, len: usize, alignment: Alignment };
 
+/// A bit for each process of each node.
+pub const Procs = std.StaticBitSet(@import("../model/net.zig").nodes_limit * @import("Sim.zig").procs_per_node);
+
+pub const Running = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque) usize,
+};
+
 pub const SutAllocator = struct {
     arena: std.heap.ArenaAllocator,
     decider: *decide.Decider,
@@ -113,6 +121,12 @@ pub const SutAllocator = struct {
     /// blocks stay with the body's, which they cannot be told from, and
     /// the heap is not leak-checked until the next `reset`.
     crash_kept: bool = false,
+    /// The processes, of any node, that have allocated here since the last
+    /// `reset`, a bit each: once one of them is killed the heap is not
+    /// leak-checked either (`Sim.memoryKept`).
+    procs_allocated: Procs = .empty,
+    /// Which process runs now, as a bit of `procs_allocated`.
+    running: ?Running = null,
 
     pub fn init(backing: Allocator, decider: *decide.Decider, budget_bytes: u64) error{OutOfMemory}!SutAllocator {
         return .{
@@ -171,6 +185,7 @@ pub const SutAllocator = struct {
         s.quarantine_len = 0;
         s.quarantine_next = 0;
         s.crash_kept = false;
+        s.procs_allocated = .empty;
         if (s.sec) |a| a.provider.heap_reset(a.ctx, s.sec_node);
     }
 
@@ -312,6 +327,7 @@ pub const SutAllocator = struct {
         writeGuard(p, len);
         s.live_bytes += len;
         s.live_count += 1;
+        if (s.running) |r| s.procs_allocated.set(r.f(r.ctx));
         if (s.watch_mask != 0) s.updateWatches();
         if (s.tracking) s.trackAlloc(p, len, ret_addr);
         s.secAlloc(p[0..len]);

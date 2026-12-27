@@ -346,6 +346,13 @@ pub const Handle = struct {
     direct: bool = false,
     /// System-call mode: `O_PATH`, a descriptor only to name the file.
     path_only: bool = false,
+    /// The process (`Sim.spawnProcess`) whose exit closes it: the one that
+    /// opened it through `std.Io`. 0: no process's of its own, or system-call
+    /// mode's, whose descriptor tables say who has it open.
+    proc: u8 = 0,
+    /// Holders of it: a file given to a child as a standard stream is a
+    /// duplicate, and closes with its last holder.
+    refs: u8 = 1,
     /// The rules (`rules.zig`) of handle kinds whose path matched the one
     /// this handle was opened by, one bit per rule (revision 177).
     rules: u32 = 0,
@@ -2137,9 +2144,14 @@ pub const Vfs = struct {
         return &v.handles[slot];
     }
 
+    /// One holder lets go of the handle; it closes with the last.
     pub fn closeHandle(v: *Vfs, value: u32) void {
         const slot = v.decodeHandle(value) catch return;
         const h = &v.handles[slot];
+        if (h.refs > 1) {
+            h.refs -= 1;
+            return;
+        }
         const ino = h.inode;
         h.used = false;
         v.inodes[ino].open_count -= 1;

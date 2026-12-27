@@ -6350,6 +6350,94 @@ fn handsOverFile(l: usize) void {
     close(f);
 }
 
+/// The sender: a process that hands over its file and waits to be killed.
+fn processPasses() void {
+    const f = open("handed", o_creat | o_rdwr) catch return;
+    const c = ok(sys(.socket, 1, 1, 0, 0)) catch return;
+    var addr: extern struct { family: u16 = 1, path: [108]u8 = @splat(0) } = .{};
+    @memcpy(addr.path[0..5], "/sock");
+    if (sys(.connect, c, @intFromPtr(&addr), @sizeOf(@TypeOf(addr)), 0) != 0) return;
+    const u = ok(sys(.socket, 2, 1, 0, 0)) catch return;
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7300);
+    if (sys(.bind, u, @intFromPtr(&at), @sizeOf(SockaddrIn), 0) != 0) return;
+    if (sys(.listen, u, 4, 0, 0) != 0) return;
+    const conn = ok(sys(.socket, 2, 1, 0, 0)) catch return;
+    if (sys(.connect, conn, @intFromPtr(&at), @sizeOf(SockaddrIn), 0) != 0) return;
+    _ = sendFds(c, "here", &.{ @intCast(f), @intCast(u), @intCast(conn) });
+    while (true) sleepsMs(500);
+}
+
+/// A descriptor passed to another process outlives the one that opened
+/// it (revision 203: a file `std.Io` opened does not).
+fn passedOutlivesSender(env: *Env) !void {
+    const l = try ok(sys(.socket, 1, 1, 0, 0));
+    defer close(l);
+    var addr: extern struct { family: u16 = 1, path: [108]u8 = @splat(0) } = .{};
+    @memcpy(addr.path[0..5], "/sock");
+    _ = try ok(sys(.bind, l, @intFromPtr(&addr), @sizeOf(@TypeOf(addr)), 0));
+    _ = try ok(sys(.listen, l, 4, 0, 0));
+    const p = try env.spawnProcess(0, processPasses, .{});
+    const conn = try ok(sys(.accept, l, 0, 0, 0));
+    defer close(conn);
+    const r = recvFds(conn, 32);
+    try testing.expectEqual(@as(isize, 4), r.n);
+    env.killProcess(p);
+    sleepsMs(50);
+    try testing.expect(!env.processAlive(p));
+    const fd: usize = @intCast(r.control.fds[0]);
+    defer close(fd);
+    try writeAll(fd, "still open");
+    // The listener and the connection to it too.
+    const passed: usize = @intCast(r.control.fds[1]);
+    defer close(passed);
+    const joined: usize = @intCast(r.control.fds[2]);
+    defer close(joined);
+    const other = try ok(sys(.accept, passed, 0, 0, 0));
+    defer close(other);
+    try writeAll(joined, "h");
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), sys(.read, other, @intFromPtr(&buf), buf.len, 0));
+    const c = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(c);
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7300);
+    _ = try ok(sys(.connect, c, @intFromPtr(&at), @sizeOf(SockaddrIn), 0));
+}
+
+test "system-call mode: a descriptor passed to another process outlives the process that opened it" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, passedOutlivesSender, .{ .iterations = 20, .mode = .syscalls });
+}
+
+/// Connects over and over, to be killed in the middle of a `connect`.
+fn processConnectsMuch() void {
+    const l = ok(sys(.socket, 2, 1, 0, 0)) catch return;
+    const at = sockaddr(.{ 127, 0, 0, 1 }, 7200);
+    if (sys(.bind, l, @intFromPtr(&at), @sizeOf(SockaddrIn), 0) != 0) return;
+    if (sys(.listen, l, 8, 0, 0) != 0) return;
+    while (true) {
+        const c = ok(sys(.socket, 2, 1, 0, 0)) catch return;
+        if (sys(.connect, c, @intFromPtr(&at), @sizeOf(SockaddrIn), 0) != 0) return;
+        const s = ok(sys(.accept, l, 0, 0, 0)) catch return;
+        close(s);
+        close(c);
+    }
+}
+
+/// Found by review of revision 203: a socket whose `connect` a kill cut
+/// off had no descriptor yet, and stayed open.
+fn killedInConnect(env: *Env) !void {
+    const p = try env.spawnProcess(0, processConnectsMuch, .{});
+    try env.io.sleep(.fromMicroseconds(@as(i64, try env.fuzz(u16))), .awake);
+    env.killProcess(p);
+    sleepsMs(50);
+    try testing.expect(!env.processAlive(p));
+}
+
+test "system-call mode: a process killed inside a connect leaves no socket open" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, killedInConnect, .{ .iterations = 300, .mode = .syscalls });
+}
+
 /// Found by review: `readv` stops at a message with descriptors, as one
 /// `recvmsg` does; `MSG_CMSG_CLOEXEC` is reported back.
 fn readsVectorsToMessage(env: *Env) !void {

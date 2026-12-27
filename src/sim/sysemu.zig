@@ -986,6 +986,11 @@ pub fn reapProcess(s: *Sim) void {
 pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
     const s = Sim.activeOrNull() orelse return null;
     if (!s.config.emulate_syscalls) return null;
+    // What the call opens is the descriptor table's (`Sim.opener`). The
+    // task is the same one after the call, or the call does not return.
+    const depth = s.emulating();
+    depth.* += 1;
+    defer depth.* -= 1;
     return numbered(s, number, a);
 }
 

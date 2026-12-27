@@ -5,6 +5,36 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 203 (core: a process's end closes what it opened through std.Io)
+
+`Env.killProcess`, a crash of one process (`CrashAt.process`) and a process's last task returning are documented to close what the process had open. They closed the descriptors of its system calls. What it had opened through `env.io`, which is everything outside system-call mode, stayed open, and the check failed with `error.ResourceLeak` for what was no fault of the code.
+
+**Fixed:**
+- **Files, directories and sockets** opened through `env.io` record the process that opened (or accepted) them, and its exit closes them: locks go to whoever waits, peers see a close, ports are free. In system-call mode a descriptor passed to another process still outlives its opener, and a socket whose `connect` the kill cut off, which no descriptor had yet, closes too.
+- **Pipe ends** of the programs a process spawned close with it, so a child reading its standard input sees the end. An end it had also given to another child stays that child's.
+- **A file given to a child** as a standard stream (`StdIo.file`) is the child's own duplicate, as a pipe already was: it stays open when the parent closes its copy or dies. Before, the child's later output was lost, or went into the next file opened.
+- **A program that closes a standard stream itself** let go of it twice, once more as it returned, which could close a pipe its parent still read.
+- **Children** of a process that is gone are orphans, and so are the programs they spawned: once the program that could wait for one is gone, its end is collected, as `init` does it. Before, each held a slot (16 at once) for the rest of the run.
+- **Memory** a killed process allocated is no leak. It cannot be told from the rest of the heap it is in, so that heap is not leak-checked for the rest of that run, as already after a node crash the body lives through. A process that allocated nothing changes nothing, and one that returns without freeing still leaks.
+- **The leak check of a node was skipped** for the rest of the run once a daemon or a process on it had left a finished task or child unawaited. Only one still running stops it now.
+- **A process killed while it waited for a child or a future**: the end of what it waited for could wake the next task to run in its slot, and end that task's sleep early.
+
+**Changed behaviour.**
+- A file or socket a process opened is closed when the process returns, also where the test kept the handle (the documentation already said so). Using or closing such a handle later may reach another file that has its place now.
+- A child whose parent process is gone can still be waited for by the test while it runs; once it has ended, a wait says `.unknown`, where it gave the exit code.
+- A leak on a node whose daemon left an unawaited task is reported now.
+- Runs in which one of the above happened have other traces than before; all others are the same.
+
+**Evidence** (`src/tests/kill_test.zig`, most of it in the default mode and in system-call mode; two tests in `src/tests/sysmode_test.zig`): processes killed, crashed at a drawn operation and returned with files, sockets, locks, pipelines, children and grandchildren, on one node and two. Each of more than twenty faults put into the change makes a test fail.
+
+**Known gaps.** A program that returns while a task of its own still runs, and spawns from that task, leaves a child that is nobody's orphan. With every task slot taken (`limits.tasks_max`), a one-task process that `CrashAt.process` ends has no room for its exit, and what it had open stays open; the limit is reported.
+
+**Review** (a fresh reviewer, with experiments, twice). The first version closed a file under the child it had been given to, freed the slot of a child the test was waiting for, and could give up a leak check because of another node's task. The second version woke lock waiters for nothing, which changed the traces of runs with no process of their own, and closed another's file for a child given a closed one. All fixed and tested, with smaller ones. Its random stress (files, locks, sockets, pipelines, children, kills and node crashes, on Windows and Linux and in system-call mode) left nothing open. 3,000 runs with children, locks, sockets and a node crash, and no process of their own, have the same traces as in revision 201.
+
+Two older faults came up, not fixed here: `createFile` and `openFile` ignore their `lock` option, and a child killed while it reads its standard input may not end, so that `kill` deadlocks.
+
+**Verified.** Windows, plain and `-Dsec`: the suite passes. Linux x86_64 (WSL2), each of the 43 test programs built plain and with `-Dsec`, each run plain and with the system-call trap: 172 runs pass. Two needed a second try for reasons outside this change: the compiler twice could not read a file of its own standard library ("Unexpected") and built the program when run again, and the comparison of sockets with the kernel failed once, when the kernel gave a TCP and a UDP socket the same port number, which that test takes for a clash; the whole program passed when run again.
+
 ## Revision 201 (core: directed exploration looks at the disk only when it must)
 
 Revision 200 asks, at each file operation at which an armed crash could come, what a power loss there would lose. It compared every unsynced file with its synced contents each time. For files rewritten with the bytes they had, that made a directed iteration up to 20 times slower, and hundreds of times in a debug build. Nothing else changes: the same seeds, traces, targets, verdicts and replay tokens.
