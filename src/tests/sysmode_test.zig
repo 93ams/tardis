@@ -799,7 +799,8 @@ fn readsLinks(env: *Env) !void {
     // std's `realPathFile`, which reads the link of the file it opened.
     const made = try open("d/real", o_creat | o_rdwr);
     close(made);
-    var real: [64]u8 = undefined;
+    // With libc it is `realpath`, which std gives no less than `PATH_MAX`.
+    var real: [std.posix.PATH_MAX]u8 = undefined;
     const n = try std.Io.Dir.cwd().realPathFile(std.Options.debug_io, "d/real", &real);
     try testing.expectEqualStrings("/d/real", real[0..n]);
 }
@@ -7461,6 +7462,30 @@ test "system-call mode: a TCP echo, a pipe and a thread pass on several workers"
     try tardis.check(gpa, tcpEcho, .{ .iterations = 40, .mode = .syscalls, .workers = 4 });
     try tardis.check(gpa, selectsDescriptors, .{ .iterations = 20, .mode = .syscalls, .workers = 3 });
     if (tardis.syscallThreadsAvailable()) try tardis.check(gpa, locksPi, .{ .iterations = 20, .mode = .syscalls, .workers = 3 });
+}
+
+fn addsOne(n: *u32) void {
+    sleepsMs(1);
+    n.* += 1;
+}
+
+fn startsThreads(env: *Env) !void {
+    _ = env;
+    var n: u32 = 0;
+    for (0..3) |_| {
+        var two: [2]std.Thread = undefined;
+        for (&two) |*t| t.* = try std.Thread.spawn(.{}, addsOne, .{&n});
+        for (two) |t| t.join();
+    }
+    try testing.expectEqual(@as(u32, 6), n);
+}
+
+test "system-call mode: a body that starts threads passes on several workers, with a C library too" {
+    // With libc (`-Dlibc`) the workers' simulators shared its list of
+    // threads and the list's lock: `NonDeterministic` each time.
+    if (!supported or !tardis.syscallModeAvailable() or !tardis.syscallThreadsAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, startsThreads, .{ .iterations = 200, .mode = .syscalls, .workers = 4 });
+    try tardis.check(gpa, startsThreads, .{ .iterations = 200, .mode = .syscalls, .workers = 4, .explore = .guided });
 }
 
 /// Crashes, each of which rebuilds the file system's state with the

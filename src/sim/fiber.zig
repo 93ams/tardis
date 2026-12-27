@@ -278,7 +278,12 @@ test "each fiber stack has an inaccessible guard page below it" {
             const rc = linux.fork();
             try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
             if (rc == 0) {
-                _ = linux.close(2); // the crash report is expected: keep it quiet
+                // Dies of the fault itself, with no report. A handler would
+                // end in `abort`: with musl, whose copy of this thread's
+                // number is still the parent's after a raw `fork`, that
+                // killed the parent.
+                const dies: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+                _ = linux.sigaction(.SEGV, &dies, null);
                 st.guard(1)[page - 1] = 1;
                 linux.exit_group(0); // not reached
             }

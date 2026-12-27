@@ -202,7 +202,8 @@ Two things that look like exceptions and are not:
 
 - `Options.workers` runs a campaign on several real threads. Each has its
   own simulator, and no run is shared between them. The result does not
-  depend on the count.
+  depend on the count. (In system-call mode with libc it is one thread:
+  [c-libraries.md](c-libraries.md), section 5.)
 - `Options.mode = .syscalls` answers the threads the code starts, but
   does not run them as real threads: each `clone` of a thread becomes a
   simulated task on the one real thread, and the seed decides when it

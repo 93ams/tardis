@@ -133,6 +133,11 @@ no system call.)
 A C library's locks work between tasks: a wait for a `pthread` mutex is a
 `futex` call, which blocks the task and not the thread.
 
+They do not work between simulators: the library keeps one set of locks
+and statics for the process. So in system-call mode a program that links
+libc runs its campaign on one thread, whatever `Options.workers` says.
+(`Options.fork` has no effect in that mode.)
+
 There are two ways to run the library from more than one place at once.
 
 **Threads the code starts itself** (`pthread_create`, or `std.Thread.spawn`

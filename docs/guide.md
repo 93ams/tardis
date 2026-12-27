@@ -864,7 +864,9 @@ the next. `zig build` does not know when these variables change, so a
 cached test result is not run again for them.
 
 `Options.workers` runs the campaign on several threads, each with its own
-simulator. Which failure is reported does not depend on thread timing.
+simulator. Which failure is reported does not depend on thread timing. In
+system-call mode a program that links libc runs on one thread whatever it
+says ([c-libraries.md](c-libraries.md)).
 
 ### Verdicts
 
@@ -1032,7 +1034,8 @@ first, then the rest of its iterations, with the seeds an unbroken
 campaign gives them. One that ran to its end leaves nothing: the same
 campaign again runs no iteration, and says so. Progress is saved every
 10 seconds (`Options.resume_save_ns`) and when the campaign stops, on one
-worker only. It is off by default because a resumed campaign does not
+worker only (or, for a random campaign, where system-call mode with libc
+makes it one). It is off by default because a resumed campaign does not
 run again the iterations that passed before, perhaps against other code;
 and a resumed campaign does not check `sometimes`, which its earlier part
 may have seen true.

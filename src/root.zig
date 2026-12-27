@@ -566,7 +566,8 @@ pub const Options = struct {
     /// only: a campaign on several (`workers`), on the fork server (`fork`
     /// with `setup`), or under the security layer (whose evidence counts
     /// the runs of the process as the campaign's) starts at 0 and keeps no
-    /// progress. With `explore = .guided` the corpus is saved with the
+    /// progress. (A random campaign that runs on one thread whatever
+    /// `workers` says, in system-call mode with libc, keeps it.) With `explore = .guided` the corpus is saved with the
     /// progress, so it goes on too, though not in the very order an
     /// unbroken campaign's would; so are the failures `keep_going` found.
     /// A resumed campaign does not check `sometimes` (its earlier part may
@@ -649,6 +650,11 @@ pub const Options = struct {
     /// thread timing. Guided exploration with several workers runs in
     /// epochs (`epoch_iterations`) and gives the same results for any
     /// number of workers above one.
+    ///
+    /// In system-call mode a program that links libc runs on one thread,
+    /// whatever this says: the C library is the process's, not a
+    /// simulator's (`campaignThreads`). `fork` is no way round it: it is
+    /// off in that mode.
     workers: u32 = 1,
     /// Guided exploration on several workers: each epoch's iterations are
     /// planned from one corpus snapshot. Smaller epochs feed new coverage
@@ -3671,12 +3677,25 @@ const Regressions = struct {
     }
 };
 
+/// The threads a campaign runs on in this process. In system-call mode
+/// with libc, one: a C library keeps its locks, its list of threads and its
+/// statics once for the process. A lock that a task of one simulator holds
+/// would make a task of another wait for a wake it cannot get, and each
+/// simulator numbers its threads alike, so that musl's `__tl_lock` takes
+/// two holders for one and its list of threads breaks (revision 199:
+/// `NonDeterministic` from a body that starts threads).
+fn campaignThreads(options: Options) u32 {
+    if (builtin.link_libc and options.mode == .syscalls) return 1;
+    return options.workers;
+}
+
 fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) anyerror!void {
     if (keep) |k| try runKept(gpa, s, body, options, k);
     var resumed = false;
     var progress: ?*Keeping = null;
     const fork_server = options.fork and forkserver.supported and options.setup != null;
-    if (options.workers > 1 and options.explore == .random and !fork_server) {
+    const threads = campaignThreads(options);
+    if (threads > 1 and options.explore == .random and !fork_server) {
         if (try runParallel(gpa, s, body, options)) |failed_at| {
             // Re-run the lowest failing iteration on this thread to report
             // and shrink it exactly as a one-thread campaign would.
@@ -3699,7 +3718,7 @@ fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opt
         // On one worker, in this process, and not under the security layer
         // (whose evidence counts the runs of this process as the whole
         // campaign's): a campaign kept may go on where it stopped.
-        const one = options.workers <= 1 and !fork_server and s.sec == null and options.explore != .directed;
+        const one = threads <= 1 and !fork_server and s.sec == null and options.explore != .directed;
         const first: u32 = if (keep) |k| (if (one) k.start(options) else 0) else 0;
         resumed = first > 0;
         if (keep) |k| k.at = first;
@@ -4323,7 +4342,9 @@ fn GuidedWorker(comptime body: fn (*Env) anyerror!void) type {
 }
 
 fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) !void {
-    const workers = options.workers;
+    // One is an epoch's worth at a time all the same: the results are those
+    // of any number of workers above one.
+    const workers = campaignThreads(options);
     // Before the helpers are spawned, given back after they are joined
     // (defers run last to first).
     const vdso_held = holdVdso(options);

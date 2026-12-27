@@ -167,7 +167,7 @@ path from a failed CI run to a local replay, and what must match.
 | `nodes` | 1 | simulated machines, each with its own files, heap and network address |
 | `faults`, `net` | on | fault and network rates (loss, latency, short I/O) |
 | `explore` | `.random` | `.guided` keeps runs that reach new coverage and mutates them |
-| `workers` | 1 | threads; the result does not depend on the count |
+| `workers` | 1 | threads; the result does not depend on the count (one in system-call mode with libc) |
 | `setup`, `fork` | off | a warm-up, then each iteration from a copy of what it left: a snapshot when setup only wrote files, a forked process with `fork` on Linux, else setup again |
 | `shrink` | on | reduce a failure to the decisions that cause it |
 | `chaos` | off | a schedule of partitions, crashes and clock steps |

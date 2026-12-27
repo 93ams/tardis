@@ -5,6 +5,20 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 199 (core: system-call mode with libc runs a campaign on one thread)
+
+Two tests failed when the suite was built with `-Dlibc`, which the usual runs do not do. One was a mistake in the test, one a fault in the design.
+
+- **`Options.workers` in system-call mode with libc** now runs the campaign on one thread, in this process. Each worker is a simulator on a real thread of its own, but a C library keeps its locks, statics and list of threads once for the process. A body that started threads failed as `NonDeterministic` in five campaigns of five: one simulator's task waited for a lock another's held, for a wake that could not come. Simulators also number their threads alike, and musl tells the holder of its list's lock by that number, so two could hold it at once. The rule is for all C code, not only threads: any lock can do it. Guided campaigns keep their epochs, so what they find does not change. There is no way yet to use more processors within one such check: `Options.fork` is off in system-call mode.
+- The `readlink` test gave std's `realPathFile` a 64-byte buffer; with libc std asks for `PATH_MAX`.
+- The guard page test's child died in a crash handler that, with musl, sent `abort`'s signal to the parent: the whole binary stopped there. The child now takes the fault with no handler.
+
+**Review** (a fresh reviewer, with experiments): no path is left that runs system-call simulators on several threads of a program with libc; guided results are the same for 2 and 4 workers, with and without libc; and the new test fails without the change. It found the documentation wrong in saying that `fork` helps, and out of date on resuming: both corrected.
+
+**Verified.** Linux (WSL Debian, x86_64-linux-musl cross build), all 43 test binaries, with and without `TARDIS_TRAP_SYSCALLS=1`, every one passing (826 tests passed, 4 skipped); the same with `-Dsec` (811 passed, 19 skipped); Windows, plain and with `-Dsec`. With a C library: the core tests with musl, 600 of 608 passed and 8 skipped; the system-call mode tests with glibc 2.41, 114 passed and 1 skipped. Not run: release builds, the Rust crate, SQLite, CPython. `-Dlibc` is still not part of CI or of the usual runs.
+
+**Changed behaviour.** Seeds and results are the same. A campaign of this kind with several workers takes longer. A random one is now kept and resumed like one on one worker.
+
 ## Revision 198 (core: pipes, pairs, events, timers, epoll and futexes against the Linux kernel; plan4.md M4)
 
 System-call mode's own objects had no differential test: files and IPv4 sockets were compared with the kernel (revisions 75 and 81), these were written from its documentation. Random sequences of calls now run in both and are compared call by call, and every difference found is fixed.
