@@ -81,7 +81,7 @@ A run's history exported through a user-written mapping (hidden variables includ
 
 ## P. Directed exploration
 
-**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Revision 200 added P0.4, crash points. Revision 202 added P0.1, edges, with their attribution, frontier and report by source line. Not done: pairs (P0.3), P3, call sites and persistence (P5). Hashing attribution into the digest was dropped (see P1).
+**Done so far** (revision 197): P0.2, P1 and P2 for the simulator's faults, and P5's report, as `Options.explore = .directed` and `Options.targets_report`. A site is a call-recorder group (kind, node, path or peer), not yet a call site. Every untaken fault draw inside an operation is an open target with its run as parent; the child keeps all the parent's forced keys and forces the one; a target is tried three times and then filed as not reached. Revision 200 added P0.4, crash points. Revision 202 added P0.1, edges, with their attribution, frontier and report by source line. Revision 222 added pairs (P0.3), call sites by line, and what one campaign keeps for the next (P5): runs and hashes of runs, not targets, so nothing is keyed by a counter's index. Not done: P3. Hashing attribution into the digest was dropped (see P1).
 
 Goal: drive runs toward targets not yet reached, and report each target as reached or open. "Unreachable within the bound" is claimed only by `exhaustive` (review: a window of one run is not a proof of anything; other prefixes, schedules and draws can still reach it).
 
@@ -126,6 +126,8 @@ Merging outcomes whose runs reach the same targets in the following window is a 
 - The claim: polynomial in the number of steps for fixed k, number of tasks and fault budget.
 
 ### P5. Report and persistence
+
+**Done** in revision 222, otherwise than below: the runs that reached something are kept and made again, and tell their targets themselves.
 
 - Per class: reached and open, listed by source line and call site; edges also unmeasured. In the evidence bundle.
 - Persisted targets are keyed by (file, function, line, ordinal on the line), not by counter index, which changes with every build; a new corpus file version; edge bits dropped on a build-id mismatch.

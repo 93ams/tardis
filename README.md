@@ -204,7 +204,8 @@ Two other entry points:
   come at and what it could leave
   ([guide](docs/guide.md#directed-exploration)). In a build with edge
   counters it goes for the branches of your own code too
-  ([guide](docs/guide.md#edges)); experimental.
+  ([guide](docs/guide.md#edges)), and on request for two faults in one run
+  ([guide](docs/guide.md#two-faults-in-one-run)); experimental.
 
 ## Choosing a mode
 

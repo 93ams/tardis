@@ -31,6 +31,7 @@ const net_mod = @import("../model/net.zig");
 const pipe_mod = @import("../model/pipe.zig");
 const explore = @import("../search/explore.zig");
 const directed = @import("../search/directed.zig");
+const places_mod = @import("../search/places.zig");
 const edges = @import("../search/edges.zig");
 const persist = @import("../search/persist.zig");
 const seam = @import("sec_seam.zig");
@@ -357,6 +358,9 @@ const Task = struct {
     /// The expectations this task's operation under way matched, counted
     /// if it succeeds (`expecting`; revision 182).
     expect_pending: u32 = 0,
+    /// System-call mode, directed exploration by line: the frame of the
+    /// call the task is in (`syscalls.zig`).
+    call_context: ?*anyopaque = null,
     /// While operations are recorded: the groups of the operation under
     /// way, counted if it succeeds (as `expect_pending`).
     rec_pending: rules_mod.Recorder.Pair = rules_mod.Recorder.nothing,
@@ -1239,6 +1243,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.rule_draws = @splat(0);
     t.net_short_op = null;
     t.expect_pending = 0;
+    t.call_context = null;
     t.rec_pending = rules_mod.Recorder.nothing;
     t.expect_held = false;
     t.block = .none;
@@ -4478,6 +4483,7 @@ fn logCrashPoint(s: *Sim, l: *directed.OpLog, c: *const CrashArm) void {
     const power = c.proc == 0 and (c.mode == .power_loss or c.mode_key != null);
     l.addCrash(.{
         .site = site orelse directed.no_site,
+        .stack = if (site != null) s.callStack(l) else 0,
         .node = c.node,
         .proc = c.proc,
         .count = c.passed,
@@ -5490,7 +5496,29 @@ fn drawsSoFar(s: *const Sim) u32 {
 fn logOp(s: *Sim, site: u16, err: u16, from: u32, whole: bool) void {
     const l = s.op_log orelse return;
     const cut = !whole or if (s.domain_log) |d| d.overflowed else true;
-    l.add(.{ .site = site, .err = err, .from = from, .to = s.drawsSoFar(), .path = s.tasks[s.current].keys.path, .cut = cut });
+    l.add(.{ .site = site, .err = err, .from = from, .to = s.drawsSoFar(), .path = s.tasks[s.current].keys.path, .cut = cut, .stack = s.callStack(l) });
+}
+
+/// The running task is in the system call with this frame, or (null) in none
+/// any more. True if that is of use to somebody.
+pub fn noteCallContext(s: *Sim, context: ?*anyopaque) bool {
+    const l = s.op_log orelse return false;
+    if (l.places == null) return false;
+    s.tasks[s.current].call_context = context;
+    return true;
+}
+
+/// Directed exploration by line (`Options.directed.lines`): the running
+/// task's stack; 0 when that is not asked for or there is none.
+fn callStack(s: *Sim, l: *directed.OpLog) u16 {
+    const p = l.places orelse return 0;
+    if (!std.debug.sys_can_stack_trace or !std.options.allow_stack_tracing) return 0;
+    var buf: [places_mod.depth_max]usize = undefined;
+    // As an allocation's stack is taken (`alloc.zig`).
+    const saved = syscalls.untrap();
+    defer syscalls.selectorRestore(saved);
+    const t = syscalls.callerStack(s.tasks[s.current].call_context, &buf);
+    return p.note(t);
 }
 
 /// An operation a rule is about to fail: noted for its site alone (a

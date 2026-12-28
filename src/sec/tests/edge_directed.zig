@@ -315,3 +315,24 @@ test "edges: a scope that fits nothing is named beside one that does" {
     try std.testing.expectEqual(1, report.edges.functions);
     try std.testing.expectEqualStrings("ensd", report.edges.functionList()[0].name());
 }
+
+/// A rare choice, thirty others, and a write: its failure is wrong only
+/// after the branch the rare choice takes.
+noinline fn afterBranch(env: *Env) !void {
+    var g = env.sim.generator();
+    const rarely = g.uniform(1000) == 999;
+    if (rarely) sink +%= 1;
+    for (0..30) |_| sink +%= @intCast(g.uniform(7));
+    if (rarely) sink +%= 2;
+    env.dir.writeFile(env.io, .{ .sub_path = "log", .data = "x" }) catch {
+        if (rarely) return error.Both;
+    };
+}
+
+test "edges: a fault right after a branch is a pair with it" {
+    var report: tardis.TargetsReport = .{};
+    var o = directed("afterBranch", &report);
+    try tardis.check(gpa, afterBranch, o);
+    o.directed.pairs = true;
+    try std.testing.expectError(error.Both, tardis.check(gpa, afterBranch, o));
+}

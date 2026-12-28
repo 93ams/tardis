@@ -253,7 +253,9 @@ fn onSigsys(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
                 gregs[@backingInt(Reg.r9)],
             };
             // May switch fibers and come back much later, on this stack.
+            const by_line = if (Sim.activeOrNull()) |s| s.noteCallContext(context) else false;
             const answer = emulate(number, &args);
+            if (by_line) _ = Sim.activeOrNull().?.noteCallContext(null);
             if (answer) |value| if (value != refused) {
                 gregs[@backingInt(Reg.rax)] = value;
                 if (Sim.activeOrNull()) |s| {
@@ -345,6 +347,16 @@ fn noteCaller(context: *anyopaque) void {
     const trace = std.debug.captureCurrentStackTrace(.{ .context = &native }, &stray_trace);
     stray_trace_len = trace.return_addresses.len;
     stray_trace_cut = trace.skipped != .none;
+}
+
+/// The stack of the code that called, from the innermost: of the system
+/// call whose frame `context` is, or, with null, of this function's caller.
+pub fn callerStack(context: ?*anyopaque, buf: []usize) []const usize {
+    if (supported) if (context) |c| {
+        const native = std.debug.cpu_context.fromPosixSignalContext(c) orelse return &.{};
+        return std.debug.captureCurrentStackTrace(.{ .context = &native }, buf).return_addresses;
+    };
+    return std.debug.captureCurrentStackTrace(.{}, buf).return_addresses;
 }
 
 threadlocal var unwinder_warm = false;

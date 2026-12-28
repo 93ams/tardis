@@ -1225,8 +1225,8 @@ try std.testing.expectError(error.Lost, tardis.check(gpa, spareLog, .{
 ```
 
 `report` lists each target as reached, open (a run that could reach it
-is known, and the iterations ran out) or not reached (three flips did not
-reach it). With `report` on, the check prints a summary and the open
+is known, and the iterations ran out) or not reached (every run known that
+could, three at most, was made and did not). With `report` on, the check prints a summary and the open
 targets at the end. Only what a rate in `.faults` or a rule's
 `chance_ppm` can draw is a target: set the rates of the faults you want
 explored above 0.
@@ -1245,8 +1245,65 @@ where the crash can come. Each operation gives up to five targets, and
 the third and later ones at a site are gone for last, so give the check a
 few hundred iterations, and look at how many the report leaves open.
 
-Directed exploration runs one worker without forking,
-and keeps no corpus.
+Directed exploration runs one worker without forking.
+
+#### Two faults in one run
+
+A target is done once it was reached, so two faults that are each handled
+are never met together unless one leads to the other. With
+`.directed = .{ .pairs = true }` they are gone for as well: every fault
+with every fault, crash or later one that follows it in the same run, the
+same fault twice, and a fault near each branch of the code in
+`Options.edge_scope`. From
+[`src/tests/directed_more_test.zig`](../src/tests/directed_more_test.zig):
+
+```zig
+/// Two copies: either may fail, not both.
+fn copies(env: *Env) !void {
+    var failed: u32 = 0;
+    for ([_][]const u8{ "a", "b" }) |name| {
+        env.dir.writeFile(io, .{ .sub_path = name, .data = "x" }) catch {
+            failed += 1;
+        };
+    }
+    if (failed == 2) return error.BothLost;
+}
+```
+
+Every target of it is reached and nothing is found; with pairs the loss is
+found within sixty runs. `report.pairs` counts and lists them. There are about
+as many as the square of the targets, so a test with a hundred needs some
+thousand iterations. Targets that are not in a pair go first. At most
+65,536 pairs are kept, and the report says when there were more.
+
+#### Calls told apart by line
+
+Two calls that do the same thing to the same file are one site, and a
+fault met at the first is not looked for at the second. With
+`.directed = .{ .lines = true }` a site is also the line of your code that
+made the call: the innermost line of its stack that is not std's or
+TARDIS's. The report then names the line. When your calls all go through a
+helper of your own, that line is the helper's for each of them. It needs debug info, and walks
+the stack at every operation. With system-call mode it works for calls the
+program makes itself or through a library.
+
+#### Going on in the next campaign
+
+With `Options.corpus_dir` ([below](#keeping-the-corpus)) the runs that
+reached something new are kept, and which runs were made. The next
+campaign makes the kept runs first, beside its own iterations, and goes
+on with what was left open. When the program has changed, all runs count
+as not made, since they may do something else now; the kept ones are still
+where it starts. What a target needs may have moved with the change, and
+it is then found again as at first. The same holds when the test's faults,
+nodes or `Options.directed` have changed.
+
+The fresh runs go on too, with the iterations after the last campaign's:
+`env.iteration` can be past `Options.iterations`, so do not index a table of
+that length by it. The file is written when the campaign ends. One that is
+killed, by a job's time limit for example, keeps what the campaign before it
+kept: give a nightly job more campaigns of fewer iterations rather than one
+of many.
 
 #### Edges
 
@@ -1353,7 +1410,9 @@ keeps one file there:
 - the runs that failed. The next campaign runs them first, and drops
   each once it passes;
 - with guided exploration, the corpus and the coverage it reached, so
-  the next campaign goes on where this one stopped.
+  the next campaign goes on where this one stopped;
+- with directed exploration, the runs that reached a target first, and
+  which runs were made.
 
 From [`src/tests/corpus_test.zig`](../src/tests/corpus_test.zig):
 

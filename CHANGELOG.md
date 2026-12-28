@@ -5,6 +5,24 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 222 (search: directed exploration finished; plan5.md item 16)
+
+Directed exploration went for each fault alone, took two calls that do the same for one, and began at nothing every time.
+
+- **Two faults in one run**: with `Options.directed.pairs`, every fault with every one that can follow it, a crash after a fault and a fault after the crash, the same fault twice, and a fault near each branch of `Options.edge_scope`. `TargetsReport.pairs` counts and lists them.
+- **Calls told apart by line**: with `Options.directed.lines` a site is also the line of the code under test that made the call, and the report names it. In system-call mode too.
+- **Kept between campaigns**: with `Options.corpus_dir` the runs that reached something and the runs that were made are kept, and the next campaign goes on from there. With another build of the program the kept runs are made again.
+
+**Changed behaviour.** Fewer runs are made twice in a directed campaign, so it reaches more in as many iterations, in another order. A target no run is known for any more is reported as not reached, not as open. What a seed or a replay token means is as before. A corpus file with this part reads as damaged in a build from before it, which starts afresh.
+
+**Limits.** At most 65,536 pairs, 4,096 kept runs and 131,072 hashes of runs. Without debug info `lines` changes nothing, and the report says so. A campaign that is killed keeps nothing of its own.
+
+**Evidence** (`src/tests/directed_more_test.zig`, `src/sec/tests/edge_directed.zig`): a loss that needs two handled faults, the same fault twice and a fault in the recovery after a crash are each found with pairs and not without; two writes to one file are told apart by their lines; a hundred campaigns of three iterations reach what one long campaign does, in as many flips. Of 18 faults planted in the search, the tests found 15 at first and two more after tests were added. The last leaves the name of the body out of what tells two programs apart, which the name of the kept file does as well.
+
+**Review.** By a fresh agent, which compared 120 campaigns without the new options with revision 221 (the same), damaged 60 kept files and split one campaign into a hundred. Fixed: a crash was paired with itself elsewhere, so that most pair runs of a test with one armed crash went for two; targets with no run left to try were called open; a campaign with other options could make a later one leave pairs untried for good; plans that failed were made again with `keep_going`; after 131,072 kept runs the newest were forgotten instead of the oldest; the report gave a wrong reason when the table of pairs was full, and none when no line was known; `Options.directed` without `explore = .directed` was ignored in silence; and a failure could be "iteration 26/10".
+
+**Verified.** On Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 221 (system-call mode: io_uring; plan5.md item 14)
 
 A program over `io_uring` could not run in system-call mode: its first call failed the run. Databases, runtimes and servers that use it could be tested only with their other backend.

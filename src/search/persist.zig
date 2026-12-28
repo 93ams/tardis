@@ -16,7 +16,10 @@
 //! persona's name, the seed, the forced decisions, the sampled keys); the
 //! failed runs (`u32` count; each: the persona's name, the seed, the forced
 //! decisions); the progress, if kept (`u8` 1, the campaign's key as `u64`,
-//! the next iteration as `u32`; absent in a file written before it); and a
+//! the next iteration as `u32`; absent in a file written before it); what
+//! directed exploration keeps, if anything (`u8` 2, the program's hash and
+//! the campaign seed as `u64`, the next fresh iteration as `u32`, the runs
+//! that brought something new, and the hashes of those made); and a
 //! Wyhash of everything before it. A persona is kept by
 //! name, so a file outlives a reordered `personas` list.
 
@@ -52,6 +55,36 @@ pub const Failed = struct {
 /// and exploration), and the first of its iterations not yet run.
 pub const Progress = struct { key: u64, next: u32 };
 
+/// Runs directed exploration keeps, and hashes of runs.
+pub const runs_max = 4096;
+pub const hashes_max = 1 << 17;
+
+/// What directed exploration keeps (`directed.zig`).
+pub const Directed = struct {
+    /// Of the program's file: with another, no run counts as made. 0: it
+    /// could not be read.
+    program: u64 = 0,
+    campaign_seed: u64 = 0,
+    /// The first iteration no fresh run has had.
+    fresh: u32 = 0,
+    runs: std.ArrayList(Run) = .empty,
+    ran: std.ArrayList(u64) = .empty,
+
+    pub const Run = struct { persona: Persona, seed: u64, iteration: u32, forced: [explore.forced_max]decide.Forced = undefined, forced_len: u8 = 0 };
+
+    /// `r`: a `directed.Directed.Run`.
+    pub fn add(d: *Directed, gpa: Allocator, personas: []const Persona, r: anytype) Allocator.Error!void {
+        if (d.runs.items.len == runs_max) return;
+        try d.runs.append(gpa, .{ .persona = personas[r.persona_index], .seed = r.seed, .iteration = r.iteration, .forced = r.forced, .forced_len = r.forced_len });
+    }
+
+    pub fn deinit(d: *Directed, gpa: Allocator) void {
+        d.runs.deinit(gpa);
+        d.ran.deinit(gpa);
+        d.* = undefined;
+    }
+};
+
 pub const Kept = struct {
     /// Corpus entries with their persona by name (`persona_index` unused).
     entries: std.ArrayList(Entry) = .empty,
@@ -66,12 +99,14 @@ pub const Kept = struct {
     /// `SometimesNeverTrue`. A build from before it reads a file that has
     /// one as damaged, and starts empty.
     progress: ?Progress = null,
+    directed: ?Directed = null,
 
     pub const Entry = struct { persona: Persona, entry: explore.Entry };
 
     pub fn deinit(k: *Kept, gpa: Allocator) void {
         k.entries.deinit(gpa);
         if (k.seen) |m| gpa.destroy(m);
+        if (k.directed) |*d| d.deinit(gpa);
         k.* = undefined;
     }
 
@@ -174,6 +209,21 @@ fn encodeTo(w: *std.Io.Writer, k: *const Kept) std.Io.Writer.Error!void {
         try w.writeInt(u64, p.key, .little);
         try w.writeInt(u32, p.next, .little);
     }
+    if (k.directed) |*d| {
+        try w.writeByte(2);
+        try w.writeInt(u64, d.program, .little);
+        try w.writeInt(u64, d.campaign_seed, .little);
+        try w.writeInt(u32, d.fresh, .little);
+        try w.writeInt(u32, @intCast(d.runs.items.len), .little);
+        for (d.runs.items) |*r| {
+            try writePersona(w, r.persona);
+            try w.writeInt(u64, r.seed, .little);
+            try w.writeInt(u32, r.iteration, .little);
+            try writeForced(w, r.forced[0..r.forced_len]);
+        }
+        try w.writeInt(u32, @intCast(d.ran.items.len), .little);
+        for (d.ran.items) |h| try w.writeInt(u64, h, .little);
+    }
 }
 
 fn writePersona(w: *std.Io.Writer, p: Persona) !void {
@@ -242,10 +292,32 @@ pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Kept {
             k.failures_len += 1;
         }
     }
-    if (r.at != body.len) {
-        if (try r.int(u8) != 1) return error.Malformed;
+    var tag: u8 = if (r.at != body.len) try r.int(u8) else 0;
+    if (tag == 1) {
         k.progress = .{ .key = try r.int(u64), .next = try r.int(u32) };
+        tag = if (r.at != body.len) try r.int(u8) else 0;
     }
+    if (tag == 2) {
+        k.directed = .{};
+        const d = &k.directed.?;
+        d.program = try r.int(u64);
+        d.campaign_seed = try r.int(u64);
+        d.fresh = try r.int(u32);
+        const runs = try r.int(u32);
+        if (runs > runs_max) return error.Malformed;
+        for (0..runs) |_| {
+            const persona = try r.persona();
+            var x: Directed.Run = .{ .persona = .linux_ext4, .seed = try r.int(u64), .iteration = try r.int(u32) };
+            x.forced_len = try r.forced(&x.forced);
+            if (persona) |p| {
+                x.persona = p;
+                try d.runs.append(gpa, x);
+            }
+        }
+        const hashes = try r.int(u32);
+        if (hashes > hashes_max) return error.Malformed;
+        for (0..hashes) |_| try d.ran.append(gpa, try r.int(u64));
+    } else if (tag != 0) return error.Malformed;
     if (r.at != body.len) return error.Malformed;
     return k;
 }
@@ -361,4 +433,52 @@ test "a campaign's progress is kept, and a file without one still decodes" {
     std.mem.writeInt(u64, &sum, std.hash.Wyhash.hash(0, cut), .little);
     try fixed.appendSlice(gpa, &sum);
     try std.testing.expectError(error.Malformed, decode(gpa, fixed.items));
+}
+
+test "what directed exploration keeps survives encoding, and one cut short or too long does not decode" {
+    const gpa = std.testing.allocator;
+    var k: Kept = .{ .progress = .{ .key = 1, .next = 2 }, .directed = .{ .program = 11, .campaign_seed = 12, .fresh = 13 } };
+    defer k.deinit(gpa);
+    const d = &k.directed.?;
+    var run: Directed.Run = .{ .persona = .windows_ntfs, .seed = 14, .iteration = 15, .forced_len = 2 };
+    run.forced[0] = .{ .key = 16, .value = 17 };
+    run.forced[1] = .{ .key = 18, .value = 19 };
+    try d.runs.append(gpa, run);
+    try d.ran.appendSlice(gpa, &.{ 20, 21, 22 });
+    const bytes = try encode(gpa, &k);
+    defer gpa.free(bytes);
+    var back = try decode(gpa, bytes);
+    defer back.deinit(gpa);
+    try std.testing.expectEqual(k.progress, back.progress);
+    const b = &back.directed.?;
+    try std.testing.expectEqual(11, b.program);
+    try std.testing.expectEqual(12, b.campaign_seed);
+    try std.testing.expectEqual(13, b.fresh);
+    try std.testing.expectEqualSlices(u64, d.ran.items, b.ran.items);
+    try std.testing.expectEqual(1, b.runs.items.len);
+    const r = &b.runs.items[0];
+    try std.testing.expectEqual(Persona.windows_ntfs, r.persona);
+    try std.testing.expectEqual(14, r.seed);
+    try std.testing.expectEqual(15, r.iteration);
+    try std.testing.expectEqualSlices(decide.Forced, run.forced[0..2], r.forced[0..r.forced_len]);
+
+    // With a right checksum and a wrong length anywhere after the header.
+    const body = bytes[0 .. bytes.len - 8];
+    for (body.len - 100..body.len + 1) |n| for ([_]bool{ false, true }) |longer| {
+        // The whole, and the whole with another last byte.
+        if (n == body.len and !longer or n == body.len - 1 and longer) continue;
+        var fixed: std.ArrayList(u8) = .empty;
+        defer fixed.deinit(gpa);
+        try fixed.appendSlice(gpa, body[0..n]);
+        if (longer) try fixed.append(gpa, 0x7f);
+        var sum: [8]u8 = undefined;
+        std.mem.writeInt(u64, &sum, std.hash.Wyhash.hash(0, fixed.items), .little);
+        try fixed.appendSlice(gpa, &sum);
+        if (decode(gpa, fixed.items)) |ok| {
+            // Cut where the part begins, it is a file without one.
+            var x = ok;
+            defer x.deinit(gpa);
+            try std.testing.expect(!longer and x.directed == null);
+        } else |err| try std.testing.expectEqual(error.Malformed, err);
+    };
 }

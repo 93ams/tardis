@@ -143,13 +143,14 @@ pub const Measured = enum(u8) {
 };
 
 /// When an edge ran in a run: before the draw logged at each index.
-const Hits = struct {
+pub const Hits = struct {
     first: [half]u32,
     /// A ring: the hit number `i` (from `half`) at `i % half`.
     last: [half]u32,
     len: u32 = 0,
 
     const half = 4;
+    pub const most = 2 * half;
 
     fn add(h: *Hits, at: u32) void {
         if (h.len < half) h.first[h.len] = at else h.last[h.len % half] = at;
@@ -158,7 +159,7 @@ const Hits = struct {
 
     /// In the order they came, those between the first and the last few
     /// left out.
-    fn slice(h: *const Hits, buf: *[2 * half]u32) []const u32 {
+    pub fn slice(h: *const Hits, buf: *[2 * half]u32) []const u32 {
         const firsts: u32 = @min(h.len, half);
         @memcpy(buf[0..firsts], h.first[0..firsts]);
         if (h.len <= half) return buf[0..firsts];
@@ -347,6 +348,8 @@ pub const Frontier = struct {
     /// no more keys.
     flips: u32 = 0,
     dropped: u32 = 0,
+    /// The run looked at last ran an edge none before it had.
+    news: bool = false,
     /// The plans run so far, by what they replay: the same one again would
     /// do the same.
     tried: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -417,7 +420,7 @@ pub const Frontier = struct {
     }
 
     /// A plan's run, whichever target it is for.
-    fn planHash(persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced) u64 {
+    pub fn planHash(persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced) u64 {
         var h = decide.mix(decide.mix(seed, persona_index), iteration);
         for (forced) |k| h = decide.mix(decide.mix(h, k.key), k.value);
         return h;
@@ -478,6 +481,7 @@ pub const Frontier = struct {
         const flip_of = f.flip_of;
         f.under_way = null;
         f.flip_of = null;
+        f.news = false;
         if (w.mixed) {
             f.mixed += 1;
             // Its flip is still to be made.
@@ -498,6 +502,7 @@ pub const Frontier = struct {
             s.depth = @intCast(forced.len);
             newly = true;
         }
+        f.news = newly;
         if (newly) f.findAnchors();
         if (failed) return;
         // In the table's order, not the order they ran in, so that the
