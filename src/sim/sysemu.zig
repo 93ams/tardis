@@ -1836,6 +1836,12 @@ fn fsync(s: *Sim, fd: i32, data_only: bool) u64 {
     } else {
         fileOf(fd).sync(s.io()) catch |err| return fail(errnoOf(err));
     }
+    // A page the disk put wrong is wrong in the mappings too: they are of
+    // the page cache, which has let go of it.
+    if (s.damaged) |d| if (backingFor(s, fd)) |b| {
+        syncIn(s, b, @as(u64, d.page) * page, page);
+        if (d.onto) |o| syncIn(s, b, @as(u64, o) * page, page);
+    };
     return 0;
 }
 
@@ -1929,6 +1935,8 @@ const Backing = struct {
     size: u64 = 0,
     /// The simulated file's length when the memory file last took it.
     len: u64 = 0,
+    /// The place its `msync` is (`Handle.omit`).
+    omit: u16 = std.math.maxInt(u16),
 };
 pub const backings_max = 16;
 threadlocal var backings: [backings_max]Backing = @splat(.{});
@@ -2064,6 +2072,8 @@ fn resizeNode(s: *Sim) void {
 /// mappings' hold on their files goes with the process, before the crash
 /// closes the file system's handles.
 pub fn beforeCrash(s: *Sim, node: ?u16, mode: Sim.CrashMode) void {
+    // What is still mapped then is an earlier run's, of another simulator.
+    if (!s.config.emulate_syscalls) return;
     for (&backings) |*b| {
         if (!b.used or (node != null and b.node != node.?)) continue;
         if (mode == .process_crash) _ = syncOut(s, b);
@@ -2098,7 +2108,7 @@ fn mapFile(s: *Sim, a: *const [6]u64) ?u64 {
         };
         const memfd = real(319, @intFromPtr("tardis-map"), 1, 0, 0, 0, 0); // memfd_create, MFD_CLOEXEC
         if (failed(memfd)) return memfd;
-        slot.* = .{ .used = true, .node = node, .inode = h.inode, .memfd = memfd };
+        slot.* = .{ .used = true, .node = node, .inode = h.inode, .memfd = memfd, .omit = h.omit };
         syncIn(s, slot, 0, s.vfs.inodes[h.inode].cur_len_bytes);
         made = true;
         break :blk slot;
@@ -2137,7 +2147,7 @@ fn msync(s: *Sim, addr: u64, len: u64, flags: u32) u64 {
         done[m.backing] = true;
         const b = &backings[m.backing];
         if (syncOut(s, b)) |e| return fail(e);
-        if (flags & 4 != 0) vfsOf(s, b).dataSync(b.inode); // MS_SYNC
+        if (flags & 4 != 0 and !s.omitsMark(.sync, b.omit)) vfsOf(s, b).dataSync(b.inode); // MS_SYNC
     }
     return 0;
 }
@@ -2393,6 +2403,7 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
     const exclusive = fl.type == f_wrlck;
     if (fl.type == f_rdlck and !h.readable) return fail(.BADF);
     if (exclusive and !h.writable) return fail(.BADF);
+    if (fl.type != f_unlck and s.omits(.file_lock, h)) return 0;
     if (fl.type != f_unlck and conflict(node, value, inode, lo, end, exclusive, false) != null) {
         if (cmd == 37) return fail(.AGAIN);
         const w = for (&waiters) |*w| {
@@ -2510,6 +2521,7 @@ fn flock(s: *Sim, fd: i32, operation: u64) u64 {
     const value = valueOf(fd);
     const inode = if (fd == root_fd) vfs_mod.root_inode else (handleOf(s, fd) orelse return fail(.BADF)).inode;
     const exclusive = kind == lock_ex;
+    if (kind != lock_un and fd != root_fd and s.omits(.file_lock, handleOf(s, fd).?)) return 0;
     // Set when the call has waited: the waiter it is.
     var waiter: ?*Waiter = null;
     defer if (waiter) |w| {

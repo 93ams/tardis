@@ -264,6 +264,9 @@ pub const DrawClass = enum(u8) {
     /// Any other fault, and the parameters of faults (how short a
     /// transfer, when an armed crash strikes, what chaos does next).
     fault_other,
+    /// `disk_lost_ppm`, `disk_misplaced_ppm`, `disk_flip_ppm`,
+    /// `read_flip_ppm`.
+    disk_damage,
 
     fn of(kind: DomainKind, stream: Stream) DrawClass {
         return switch (kind) {

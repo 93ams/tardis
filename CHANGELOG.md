@@ -5,6 +5,61 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 206 (core: what a test would not notice; plan5.md item 2)
+
+A test that never crashes the machine passes with every `sync` deleted from the code. Nothing said so.
+
+- **`tardis.strength(gpa, body, options, .{})`** runs the check as it is, noting each sync, set-length, delete, rename and file lock the code makes, by kind and path; then runs it once for each with that operation left out: it does nothing and says it succeeded, as if the line were missing or its error ignored. It returns each with how the check failed, and prints those it did not notice. When the loss of all calls of one is noticed, it is also left out one call at a time (`nth_max`). A run that never ends without one is stopped, and counts as noticed.
+- Writes, and the locks of `tardis.sync`, are left out when asked (`StrengthOptions.kinds`): without them programs often end the process.
+- Code that ends the process without an operation ends the run of `strength` too; the message gives the line to add to `StrengthOptions.ends_process` to go on past it.
+- **`zig build bugbench-strength`** prints the same for the benchmark's fixed programs (`docs/measurements.md`).
+
+**Limits.** A place is a kind and a path: two syncs of one file at two lines are told apart only by their order in a run. `std.Io.Mutex` is not seen (`tardis.sync.Mutex` is). In system-call mode the sync inside a write to a file opened with `O_SYNC` is not left out. A loop that makes no operation is not stopped. What is not noticed depends on the filesystems asked for: a sync ext4 does not need is not missed on ext4.
+
+**Evidence.** `src/tests/strength_test.zig`: a file replaced by rename, with and without a power cut; the sync of the new file is missed on xfs and not on ext4, which writes it out itself. In the benchmark, on Windows (without `syscall_rename`), 24 of 42 omissions are noticed; `docs/measurements.md` lists the other 18 and why. The faults planted in it are each caught by a test.
+
+**Review.** A fresh adversarial review found that a delete left out made `Dir.deleteTree` loop for ever; that an expectation (`Calls.expect`) counted an operation left out as made; that `Options.task_locals` with several workers panicked; that `flock`, `fcntl` locks and `msync` were not seen; that `OutOfMemory` from the code under test ended `strength`; that a delete or rename that would have failed succeeded; and that a shared lock taken twice was given back once. All fixed, each with a test, as are the planted faults its tests let through.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 205 (core: a disk that lies; plan5.md item 1)
+
+Until now the simulated disk failed loudly or lost what was not synced. A real one also does wrong and says nothing, and code that keeps checksums or copies for that had no test.
+
+- **`FaultOptions.disk_lost_ppm`, `disk_misplaced_ppm`, `disk_flip_ppm`**: a `sync` of a file succeeds, and one of the 4 KiB pages it writes keeps what the disk held, is written over another page of the file, or has one bit changed. Reads see it from then on. **`read_flip_ppm`**: a read returns one changed bit, the file unharmed. All are 0 by default, in a swarm class of their own (`disk_damage`), drawn only in a check that sets one.
+- **`Calls.damage`** and **`Calls.flip`** do the same to chosen files at a chosen moment, with a rule's `skip`, `times` and `chance_ppm`.
+- In system-call mode a mapping of the file sees the damage as a read does.
+- `DrawClass.disk_damage`, so that a counterexample says it relies on one.
+
+**Limits.** One page a `sync`; never a file's length, a name, or a file that is not synced; a misplaced page stays in its file. In system-call mode `msync` is never damaged, `fsync` of the file is. A crash that keeps part of what was not synced keeps it whole.
+
+**Evidence** (`src/tests/disk_damage_test.zig`): a store of two copies returns wrong values under each of the four, and none when it checks what it reads; the shrunk failure is at most two decisions and its token replays. The faults planted in it are each caught by a test.
+
+**Review.** A fresh adversarial review ran 2,000 random histories of writes, truncations, clones and damaged syncs against a byte model and found every wrong page to be one the docs allow. It asked for the `msync` limit to be stated and for a test of flipped streaming reads.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 204 (core: the lock an open asks for, and a cancel that came just before a wait)
+
+Two older faults that the work on revision 203 turned up.
+
+**Fixed:**
+- **`CreateFileOptions.lock` and `OpenFileOptions.lock` were ignored**, and `lock_nonblocking` with them: two opens that each asked for an exclusive lock both succeeded, and a test of code that relies on it passed while testing nothing. The open now takes the lock, waits for it, or closes the file again and says `WouldBlock`.
+- **What a refused create leaves behind** is modelled too. On Linux and Windows std takes the lock in a call after the open, so `createFile` with `truncate` (the default) has emptied the file by the time it is refused the lock, or waits for it: a second instance of a program that locks its data file this way wipes it. Measured on NTFS and on Linux 6.18 with the same program. On `macos_apfs` and `freebsd_zfs` the kernel takes the lock inside the open (`O_EXLOCK`) and truncates after it; that is from their sources, not measured. An open canceled while it waits for its lock says `Canceled` on every persona; on Windows, by reading, std's open does not expect that status from the system and would say `Unexpected`.
+- **A cancel could be lost.** A task canceled after its operation had looked for a cancel and before it began to wait (another task ran in between) was woken by nobody, and waited for ever: `Child.kill` of a child about to read its input, or `Future.cancel` of a task about to accept, connect, read or write a socket or a pipe, lock a file, or wait in a batch or a system call, ended in `error.Deadlock`. Such a wait now does not begin. (Waits for a futex, a sleep, a group or a child had no such moment.)
+- **A process that ended while it held a lock on a directory** woke nobody that waited for it (found by the review; since revision 203).
+- **A mapping (`mmap`) that a run in system-call mode left behind** was looked at by a crash in a later run without that mode, in the same process, though it belongs to another simulator.
+
+**Changed behaviour.** Code that asked for a lock in an open and was never refused can be refused or wait now. Runs with such an open, and runs in which a cancel arrived in that moment, have other traces than before; all others are the same.
+
+**Evidence** (`src/tests/open_lock_test.zig`): on every persona, the lock is had, waited for or refused, for shared and exclusive locks, with nothing left open by a refusal or a cancel; what a refused create leaves; the time of the truncation on the BSD personas. A child killed at any moment of a read, in 4,000 runs over both schedules; a cancel just before each of six kinds of wait, in 3,000; a wait protected from cancels, and one that cannot be canceled, run their course. 6,000 random runs compared with revision 203: 5,974 never meet the lost cancel and have the same trace. Of 18 faults planted, each is caught by a test.
+
+**Review.** By an agent that did not write it. It found the wait itself sound, and: the lock of a directory above; a truncation on the BSD personas stamped with the time the wait began; four planted faults the tests missed, one of which made a protected wait spin for ever; and a sentence here that claimed too much. All fixed. Not changed: the security layer's lock order does not see locks taken without waiting (`tryLock`, `lock_nonblocking`), as before.
+
+`src/tests/sysnet_diff_test.zig` runs a sequence again when the kernel happened to give a TCP and a UDP socket one port number, which it had reported as a disagreement (seen once in the full run of revision 203); more than eight such sequences fail it.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 203 (core: a process's end closes what it opened through std.Io)
 
 `Env.killProcess`, a crash of one process (`CrashAt.process`) and a process's last task returning are documented to close what the process had open. They closed the descriptors of its system calls. What it had opened through `env.io`, which is everything outside system-call mode, stayed open, and the check failed with `error.ResourceLeak` for what was no fault of the code.

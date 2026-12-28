@@ -66,6 +66,10 @@ fn scenario(env: *Env, variant: Variant) !void {
     }
 }
 
+/// Without it the entry read back is empty, and indexing it ends the
+/// process (`zig build bugbench-strength`).
+pub const ends_process = [_][]const u8{"the sync of /index"};
+
 pub fn buggy(env: *Env) !void {
     return scenario(env, .buggy);
 }

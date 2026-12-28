@@ -159,6 +159,7 @@ pub const CrashMode = vfs.CrashMode;
 pub const OpKind = fault.OpKind;
 /// Rules on operations (`Env.calls`, revision 177). Experimental (docs/stability.md).
 pub const rules = @import("sim/rules.zig");
+const omit = @import("sim/omit.zig");
 pub const CallKind = rules.Kind;
 pub const CallMatch = rules.Match;
 pub const CallCount = rules.Count;
@@ -190,6 +191,8 @@ pub const CallAfter = struct {
     each: bool = false,
 };
 pub const FaultOptions = fault.FaultOptions;
+/// What `Calls.damage` does to a page. Experimental (docs/stability.md).
+pub const DiskDamage = rules.Damage;
 pub const Limits = Sim.Limits;
 pub const Schedule = Sim.Schedule;
 pub const Ppm = decide.Ppm;
@@ -257,6 +260,29 @@ pub const Calls = struct {
         comptime if (kind != .read and kind != .write and kind != .recv and kind != .send) @compileError("tardis: a short rule is for .read, .write, .recv or .send");
         checkRuleMatch(kind, m);
         c.sim.addRule(kind, m, .short, count);
+    }
+
+    /// A `sync` that `m` matches, of a file with changed pages, puts one
+    /// of them wrong on the disk and succeeds (`DiskDamage`; the rates
+    /// are `FaultOptions.disk_lost_ppm` and the two after it). Which page
+    /// is drawn. A `sync` with nothing to write is not counted.
+    /// Experimental (docs/stability.md).
+    ///
+    /// ```zig
+    /// env.calls().damage(.{ .path = "data/*.db" }, .lost, .{ .times = 1 });
+    /// ```
+    pub fn damage(c: Calls, m: CallMatch, how: DiskDamage, count: CallCount) void {
+        checkRuleMatch(.sync, m);
+        c.sim.addRule(.sync, m, .{ .damage = how }, count);
+    }
+
+    /// A read of a file that `m` matches returns its bytes with one bit
+    /// changed, the file unharmed (the rate is
+    /// `FaultOptions.read_flip_ppm`). A read of no bytes is not counted.
+    /// Experimental (docs/stability.md).
+    pub fn flip(c: Calls, m: CallMatch, count: CallCount) void {
+        checkRuleMatch(.read, m);
+        c.sim.addRule(.read, m, .{ .damage = .flipped }, count);
     }
 
     /// Expects the operations of `kind` that `m` matches and that succeed
@@ -785,6 +811,8 @@ pub const Options = struct {
     /// threads; not for callers. Internal: not covered by
     /// docs/stability.md.
     task_locals_resolved: ?tasktls.Resolved = null,
+    /// Set by `strength` alone.
+    omit: ?omit.Job = null,
     /// An optional security layer such as `tardis_sec` (plan2.md §2.2).
     /// A violation it reports fails the run with `error.SecurityViolation`.
     security: ?sec_seam.Security = null,
@@ -1137,6 +1165,7 @@ fn simConfig(o: Options) Sim.Config {
         .trace_always = o.trace_dir != null,
         .trace_io = o.corpus_io orelse (if (builtin.is_test) std.testing.io else null),
         .security = o.security orelse sec_default.default_security,
+        .omit = o.omit,
     };
 }
 
@@ -3396,6 +3425,202 @@ pub fn check(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Op
         });
     }
     return result;
+}
+
+/// What `strength` leaves out. Experimental (docs/stability.md).
+pub const OmitKind = omit.Kind;
+/// A place `strength` found. Experimental (docs/stability.md).
+pub const OmitSite = omit.Site;
+
+/// Experimental (docs/stability.md).
+pub const StrengthOptions = struct {
+    /// What is left out. Two have to be asked for, since without them
+    /// programs often end the process: `.write` (what was never written is
+    /// read back) and `.mutex` (a lock of `tardis.sync`; a
+    /// `std.Io.Condition` given the inner mutex of one its task does not
+    /// hold fails an assertion).
+    kinds: std.EnumSet(OmitKind) = .initMany(&.{ .sync, .set_length, .delete, .rename, .file_lock }),
+    /// Omissions that make the code under test end the process, as the
+    /// message of such an end names them ("the sync of /db"): not tried,
+    /// and counted as noticed (`error.EndsTheProcess`).
+    ends_process: []const []const u8 = &.{},
+    /// A place called more than once in a run, whose loss altogether is
+    /// noticed, is also left out one call at a time: the first so many.
+    nth_max: u32 = 4,
+    /// Print what was not noticed.
+    report: bool = true,
+};
+
+/// What `strength` found; `deinit` frees it. Experimental
+/// (docs/stability.md).
+pub const Strength = struct {
+    gpa: Allocator,
+    entries: []Entry,
+    /// Calls that had no place in the table (it holds 256), or no path.
+    dropped: u64,
+
+    pub const Entry = struct {
+        site: OmitSite,
+        /// Which call of it in a run was left out, from 0; null: all.
+        nth: ?u32,
+        /// How the check failed without it; null: it passed.
+        err: ?anyerror,
+
+        pub fn noticed(e: *const Entry) bool {
+            return e.err != null;
+        }
+
+        /// "the sync of /db", "call 2 of the sync of /db".
+        pub fn describe(e: *const Entry, buf: []u8) []const u8 {
+            var w: std.Io.Writer = .fixed(buf);
+            e.write(&w) catch {};
+            return w.buffered();
+        }
+
+        fn write(e: *const Entry, w: *std.Io.Writer) !void {
+            if (e.nth) |n| try w.print("call {d} of ", .{n + 1});
+            switch (e.site.kind) {
+                .mutex => {
+                    var name: [256]u8 = undefined;
+                    try w.print("the lock taken in {s}", .{callerName(e.site.address, &name) orelse "?"});
+                },
+                .rename => try w.print("the rename to {s}", .{e.site.path()}),
+                else => |k| try w.print("the {s} of {s}", .{ switch (k) {
+                    .set_length => "set-length",
+                    .file_lock => "file lock",
+                    else => @tagName(k),
+                }, e.site.path() }),
+            }
+        }
+    };
+
+    pub fn deinit(r: *Strength) void {
+        r.gpa.free(r.entries);
+        r.* = undefined;
+    }
+
+    /// How many omissions the check did not notice.
+    pub fn unnoticed(r: *const Strength) usize {
+        var n: usize = 0;
+        for (r.entries) |*e| n += @intFromBool(!e.noticed());
+        return n;
+    }
+
+    /// The entry of every call of `kind` on `path` (a rename: to it).
+    pub fn find(r: *const Strength, kind: OmitKind, path: []const u8) ?*const Entry {
+        for (r.entries) |*e| {
+            if (e.nth == null and e.site.kind == kind and std.mem.eql(u8, e.site.path(), path)) return e;
+        }
+        return null;
+    }
+};
+
+/// Asks what `check` with these options would not notice: runs the campaign
+/// once as it is, noting each sync, set-length, delete, rename and file
+/// lock the runs make (writes and mutexes when asked), then once for each of them with that operation
+/// left out: it does nothing and says it succeeded, as if the line were
+/// missing, or its error ignored. An omission after which the campaign
+/// still passes is one the test does not notice: the operation is not
+/// needed, or the test does not test it.
+///
+/// Takes a campaign for each omission, so give it fewer iterations than a
+/// check. The campaigns explore at random, and neither shrink, print, keep
+/// a corpus nor replay. A run that takes a hundred times the steps of the
+/// longest one with nothing left out (and 100,000) is ended and counts as
+/// noticed (`error.Livelock`); a loop that makes no operation is not seen.
+/// Fails with the check's own error if it fails with
+/// nothing left out. Code that ends the process without an operation (a
+/// failed assertion) ends it here too: the message names the omission, for
+/// `StrengthOptions.ends_process`. Experimental
+/// (docs/stability.md).
+pub fn strength(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: StrengthOptions) !Strength {
+    if (skippedByOnly(gpa)) return error.SkipZigTest;
+    var o = options;
+    campaignFromEnv(gpa, &o);
+    o.explore = .random;
+    o.report = false;
+    o.shrink = false;
+    o.shrink_report = null;
+    o.keep_going = null;
+    o.trace_dir = null;
+    // A state restored would keep counts of an earlier run's calls.
+    o.fork = false;
+    o.warm_restore = false;
+    if (o.mode == .syscalls and !syscalls.available()) return error.SyscallModeUnsupported;
+    // As in `check`: found on this thread, for every worker.
+    var task_local_ranges: [tasktls.ranges_max]tasktls.Range = undefined;
+    const tl_ranges = try tasktls.ranges(o.task_locals, &task_local_ranges);
+    const tl_home = try gpa.alloc(u8, tasktls.length(tl_ranges));
+    defer gpa.free(tl_home);
+    tasktls.snapshot(tl_ranges, tl_home);
+    o.task_locals_resolved = .{ .ranges = tl_ranges, .home = tl_home };
+    crash.install();
+
+    const sites = try gpa.create(omit.Sites);
+    defer gpa.destroy(sites);
+    sites.* = .{};
+    {
+        var first = o;
+        first.workers = 1;
+        first.omit = .{ .collect = sites };
+        omissionCampaign(gpa, body, first) catch |err| {
+            if (x.report) std.debug.print("tardis: strength: the check fails with nothing left out: {s}\n", .{@errorName(err)});
+            return err;
+        };
+    }
+    // The seeds were seen to repeat; without an operation they are others,
+    // but no less the simulator's.
+    o.determinism_check_every = 0;
+
+    var entries: std.ArrayList(Strength.Entry) = .empty;
+    errdefer entries.deinit(gpa);
+    for (sites.sites[0..sites.len]) |*site| {
+        if (!x.kinds.contains(site.kind)) continue;
+        try entries.append(gpa, try leaveOut(gpa, body, o, x, sites.steps, site, null));
+        if (site.most < 2 or !entries.items[entries.items.len - 1].noticed()) continue;
+        for (0..@min(site.most, x.nth_max)) |n| try entries.append(gpa, try leaveOut(gpa, body, o, x, sites.steps, site, @intCast(n)));
+    }
+    const r: Strength = .{ .gpa = gpa, .entries = try entries.toOwnedSlice(gpa), .dropped = sites.dropped };
+    if (x.report) {
+        const n = r.unnoticed();
+        std.debug.print("tardis: strength: {d} of {d} omissions noticed\n", .{ r.entries.len - n, r.entries.len });
+        var buf: [768]u8 = undefined;
+        for (r.entries) |*e| if (!e.noticed()) std.debug.print("tardis: strength: not noticed without {s}\n", .{e.describe(&buf)});
+        if (r.dropped > 0) std.debug.print("tardis: strength: {d} calls not tried: more than {d} places, or a path unknown or over {d} bytes\n", .{ r.dropped, omit.sites_max, omit.path_max });
+    }
+    return r;
+}
+
+fn leaveOut(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: StrengthOptions, steps: u64, site: *const omit.Site, nth: ?u32) !Strength.Entry {
+    var o = options;
+    // Room for a run that goes on for longer without it, and an end for
+    // one that never would.
+    o.omit = .{ .leave_out = .{ .site = site, .nth = nth, .steps_max = 100 * steps + 100_000 } };
+    var e: Strength.Entry = .{ .site = site.*, .nth = nth, .err = null };
+    var buf: [768]u8 = undefined;
+    const what = e.describe(&buf);
+    for (x.ends_process) |named| if (std.mem.eql(u8, named, what)) {
+        e.err = error.EndsTheProcess;
+        return e;
+    };
+    crash.left_out = what;
+    defer crash.left_out = "";
+    // `OutOfMemory` too is how the check failed: code that allocates by a
+    // length it read back asks for any amount without the write of it.
+    omissionCampaign(gpa, body, o) catch |err| {
+        e.err = err;
+    };
+    return e;
+}
+
+fn omissionCampaign(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options) !void {
+    var o = options;
+    var ignored: ShrinkReport = .{};
+    o.shrink_report = &ignored;
+    const s = try Sim.create(gpa, simConfig(o));
+    defer s.destroy();
+    applySetup(s, o);
+    return campaign(gpa, s, body, o, null);
 }
 
 /// Whether the process has started its one real thread (`startOneThread`).
@@ -6113,6 +6338,10 @@ test {
     _ = @import("tests/diff_net_test.zig");
     _ = @import("tests/process_test.zig");
     _ = @import("tests/kill_test.zig");
+    _ = @import("tests/open_lock_test.zig");
+    _ = @import("tests/disk_damage_test.zig");
+    _ = @import("tests/strength_test.zig");
+    _ = omit;
     _ = @import("tests/sync_test.zig");
     _ = @import("tests/device_test.zig");
     _ = @import("model/pipe.zig");

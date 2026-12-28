@@ -160,12 +160,27 @@ pub const Count = struct {
     chance_ppm: ?u32 = null,
 };
 
+/// What a disk does to a page without saying so (`Calls.damage`;
+/// `FaultOptions.disk_lost_ppm` and the two after it). Experimental
+/// (docs/stability.md).
+pub const Damage = enum(u8) {
+    /// The page keeps what it held at the file's last `sync`.
+    lost,
+    /// The page is written over another page of the file.
+    misplaced,
+    /// The page is written with one bit changed.
+    flipped,
+};
+
 pub const Action = union(enum) {
     fail: anyerror,
     delay_ns: u64,
     /// A read or write moves half the bytes asked for, at least one
     /// (revision 178).
     short,
+    /// A file's `sync` puts a page wrong on the disk (`Calls.damage`), or
+    /// a read returns a changed bit (`Calls.flip`); revision 205.
+    damage: Damage,
     /// Never acts: counts (revision 182).
     expect: Expect,
 };
@@ -234,6 +249,8 @@ pub const Table = struct {
     kinds: u32 = 0,
     /// Entries that are expectations (revision 182).
     expects: u8 = 0,
+    /// Some rule damages (`Action.damage`).
+    damages: bool = false,
 
     pub fn add(t: *Table, kind: Kind, m: Match, action: Action, count: Count) u8 {
         if (t.len == rules_max) @panic("tardis: more than 32 rules and expectations in one run (env.calls(); an expectation with .after takes two; rules forgotten at a crash count)");
@@ -257,6 +274,7 @@ pub const Table = struct {
             },
             .delay_ns => |ns| h.update(std.mem.asBytes(&ns)),
             .short => {},
+            .damage => |d| h.update(&.{@backingInt(d)}),
             .expect => |e| h.update(std.mem.asBytes(&[_]u64{ e.at_least, e.at_most, e.after, @intFromBool(e.each), @intFromBool(e.per_boot), @intFromBool(e.witness) })),
         }
         h.update(r.path());
@@ -274,6 +292,7 @@ pub const Table = struct {
         t.len += 1;
         t.kinds |= @as(u32, 1) << @intCast(@backingInt(kind));
         if (action == .expect) t.expects += 1;
+        if (action == .damage) t.damages = true;
         return index;
     }
 
@@ -281,6 +300,7 @@ pub const Table = struct {
         t.len = 0;
         t.kinds = 0;
         t.expects = 0;
+        t.damages = false;
     }
 
     /// Forgets the rules marked `until_reboot`. Every rule keeps its index,

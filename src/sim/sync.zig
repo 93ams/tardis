@@ -30,6 +30,20 @@ pub fn point(io: Io) void {
     s.yieldPoint();
 }
 
+/// Whether the lock being taken is left out (`tardis.strength`). `address`:
+/// where it is taken from, which names it.
+fn leftOut(io: Io, address: usize, lock: *const anyopaque) bool {
+    if (Sim.fromIo(io) == null) return false;
+    const s = Sim.activeOrNull() orelse return false;
+    return s.omit != null and s.omitsLock(address, @intFromPtr(lock));
+}
+
+fn neverHeld(io: Io, lock: *const anyopaque) bool {
+    if (Sim.fromIo(io) == null) return false;
+    const s = Sim.activeOrNull() orelse return false;
+    return s.omit != null and s.omittedLock(@intFromPtr(lock));
+}
+
 /// `std.Io.Mutex` with a scheduling point before `lock` and after `unlock`.
 pub const Mutex = struct {
     inner: Io.Mutex = .init,
@@ -43,16 +57,18 @@ pub const Mutex = struct {
 
     pub fn lock(m: *Mutex, io: Io) Io.Cancelable!void {
         point(io);
+        if (leftOut(io, @returnAddress(), m)) return;
         return m.inner.lock(io);
     }
 
     pub fn lockUncancelable(m: *Mutex, io: Io) void {
         point(io);
+        if (leftOut(io, @returnAddress(), m)) return;
         m.inner.lockUncancelable(io);
     }
 
     pub fn unlock(m: *Mutex, io: Io) void {
-        m.inner.unlock(io);
+        if (!neverHeld(io, m)) m.inner.unlock(io);
         point(io);
     }
 };
@@ -71,16 +87,18 @@ pub const RwLock = struct {
 
     pub fn lock(rl: *RwLock, io: Io) Io.Cancelable!void {
         point(io);
+        if (leftOut(io, @returnAddress(), rl)) return;
         return rl.inner.lock(io);
     }
 
     pub fn lockUncancelable(rl: *RwLock, io: Io) void {
         point(io);
+        if (leftOut(io, @returnAddress(), rl)) return;
         rl.inner.lockUncancelable(io);
     }
 
     pub fn unlock(rl: *RwLock, io: Io) void {
-        rl.inner.unlock(io);
+        if (!neverHeld(io, rl)) rl.inner.unlock(io);
         point(io);
     }
 
@@ -91,16 +109,18 @@ pub const RwLock = struct {
 
     pub fn lockShared(rl: *RwLock, io: Io) Io.Cancelable!void {
         point(io);
+        if (leftOut(io, @returnAddress(), rl)) return;
         return rl.inner.lockShared(io);
     }
 
     pub fn lockSharedUncancelable(rl: *RwLock, io: Io) void {
         point(io);
+        if (leftOut(io, @returnAddress(), rl)) return;
         rl.inner.lockSharedUncancelable(io);
     }
 
     pub fn unlockShared(rl: *RwLock, io: Io) void {
-        rl.inner.unlockShared(io);
+        if (!neverHeld(io, rl)) rl.inner.unlockShared(io);
         point(io);
     }
 };

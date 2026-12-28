@@ -56,6 +56,14 @@ pub const Persona = enum {
     pub fn renameComparesKindsFirst(p: Persona) bool {
         return p == .macos_apfs or p == .freebsd_zfs;
     }
+    /// Whether an open that asks for a lock (`OpenFileOptions.lock`) has it
+    /// before it truncates: the BSD kernels take it inside the open
+    /// (`O_EXLOCK`). On Linux and Windows the lock is a call after the
+    /// open, and a create that is then refused the lock, or waits for it,
+    /// has emptied the file already.
+    pub fn locksInOpen(p: Persona) bool {
+        return p == .macos_apfs or p == .freebsd_zfs;
+    }
     pub fn backslashSeparator(p: Persona) bool {
         return p == .windows_ntfs;
     }
@@ -360,6 +368,8 @@ pub const Handle = struct {
     /// revision 184): the recorded group that holds the path this handle
     /// was opened by.
     rec: u16 = 0xffff,
+    /// While operations are left out (`omit.zig`): the place's path.
+    omit: u16 = 0xffff,
     /// System-call mode: where a `getdents64` listing has got to (entries
     /// passed, first slot, stride).
     list: [3]u32 = @splat(0),
@@ -1255,7 +1265,7 @@ pub const Vfs = struct {
         return null;
     }
 
-    fn hasChildren(v: *Vfs, dir: InodeId) bool {
+    pub fn hasChildren(v: *Vfs, dir: InodeId) bool {
         for (v.cur_dentries[0..v.cur_hwm]) |*d| {
             if (d.used and d.parent == dir) return true;
         }
@@ -2064,6 +2074,65 @@ pub const Vfs = struct {
             if (op.parent == ino or op.parent2 == ino) last = k + 1;
         }
         v.commitJournal(last);
+    }
+
+    /// How many of the file's pages the next `sync` writes: those, inside
+    /// its length, that are not the durable ones.
+    pub fn changedPages(v: *Vfs, ino: InodeId) usize {
+        const n = pagesFor(v.inodes[ino].cur_len_bytes);
+        var count: usize = 0;
+        for (v.curSlots(ino)[0..n], v.durSlots(ino)[0..n]) |c, d| count += @intFromBool(c != d);
+        return count;
+    }
+
+    /// The `k`th of `changedPages`.
+    pub fn changedPage(v: *Vfs, ino: InodeId, k: usize) usize {
+        const n = pagesFor(v.inodes[ino].cur_len_bytes);
+        var left = k;
+        for (v.curSlots(ino)[0..n], v.durSlots(ino)[0..n], 0..) |c, d, i| {
+            if (c == d) continue;
+            if (left == 0) return i;
+            left -= 1;
+        }
+        unreachable; // k < changedPages
+    }
+
+    /// The pages the file's length takes, and the bytes of it in `page`.
+    pub fn filePages(v: *const Vfs, ino: InodeId) usize {
+        return pagesFor(v.inodes[ino].cur_len_bytes);
+    }
+    pub fn bytesInPage(v: *const Vfs, ino: InodeId, page: usize) usize {
+        return @intCast(@min(page_bytes, v.inodes[ino].cur_len_bytes - @as(u64, page) * page_bytes));
+    }
+
+    /// The current page `page` of `ino` put back to what the disk holds
+    /// there: a write of it that never arrived. For just before a `sync`.
+    /// `error.NoSpaceLeft`: no page is free to do it with, and nothing
+    /// changed.
+    pub fn revertPage(v: *Vfs, ino: InodeId, page: usize) Error!void {
+        const p = try v.writablePage(ino, page, false);
+        const n = v.bytesInPage(ino, page);
+        const held = v.pageData(v.durSlots(ino)[page]);
+        const data = v.pageData(p);
+        @memcpy(data[0..n], held[0..n]);
+        @memset(data[n..], 0);
+        v.dataChanged(ino, page, page + 1);
+    }
+
+    /// The current page `from` copied over the current page `to`, inside
+    /// the file's length.
+    pub fn copyPage(v: *Vfs, ino: InodeId, from: usize, to: usize) Error!void {
+        const p = try v.writablePage(ino, to, false);
+        const n = v.bytesInPage(ino, to);
+        @memcpy(v.pageData(p)[0..n], v.pageData(v.curSlots(ino)[from])[0..n]);
+        v.dataChanged(ino, to, to + 1);
+    }
+
+    /// One bit of the current page `page` changed.
+    pub fn flipBit(v: *Vfs, ino: InodeId, page: usize, bit: usize) Error!void {
+        const p = try v.writablePage(ino, page, false);
+        v.pageData(p)[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+        v.dataChanged(ino, page, page + 1);
     }
 
     pub fn isDirty(v: *Vfs, ino: InodeId) bool {

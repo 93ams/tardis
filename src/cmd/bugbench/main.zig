@@ -30,6 +30,10 @@
 //! at depths 1, 2 and 3, and whether the fixed program passes under
 //! priorities. Two programs at its end are not examples: they are the
 //! two shapes of ordering bug that tell the schedules apart.
+//!
+//! `zig build bugbench-strength` prints the strength table (plan5.md item
+//! 2): for each fixed program, which of its syncs, writes, renames,
+//! deletes and locks its own test would not miss (`tardis.strength`).
 
 const std = @import("std");
 const tardis = @import("tardis");
@@ -40,6 +44,33 @@ fn Run(comptime body: fn (*tardis.Env) anyerror!void) type {
             return tardis.check(gpa, body, options);
         }
     };
+}
+
+/// `--only=<name>`: the one row of the strength table to print.
+var only: ?[]const u8 = null;
+
+fn strengthRow(gpa: std.mem.Allocator, _: std.Io, comptime name: []const u8, comptime _: []const u8, comptime module: type) !bool {
+    if (only) |o| if (!std.mem.eql(u8, o, name)) return true;
+    if (@hasDecl(module, "supported") and (!module.supported or !tardis.syscallModeAvailable())) {
+        std.debug.print("| `{s}` | not run: no system-call mode on this system | | |\n", .{name});
+        return true;
+    }
+    const options: tardis.Options = if (@hasDecl(module, "options")) module.options else .{ .iterations = 200 };
+    var r = tardis.strength(gpa, module.fixed, options, .{ .report = false, .kinds = .initMany(&.{ .sync, .set_length, .delete, .rename, .file_lock, .mutex }), .ends_process = if (@hasDecl(module, "ends_process")) &module.ends_process else &.{} }) catch |err| {
+        std.debug.print("| `{s}` | fails with nothing left out: {s} | | |\n", .{ name, @errorName(err) });
+        return false;
+    };
+    defer r.deinit();
+    std.debug.print("| `{s}` | {d} | {d} |", .{ name, r.entries.len, r.entries.len - r.unnoticed() });
+    var first = true;
+    for (r.entries) |*e| if (!e.noticed()) {
+        var buf: [768]u8 = undefined;
+        std.debug.print("{s} {s}", .{ if (first) "" else ";", e.describe(&buf) });
+        first = false;
+    };
+    if (r.dropped > 0) std.debug.print(" ({d} calls had no place)", .{r.dropped});
+    std.debug.print(" |\n", .{});
+    return true;
 }
 
 fn row(gpa: std.mem.Allocator, io: std.Io, comptime name: []const u8, comptime class: []const u8, comptime module: type) !bool {
@@ -415,12 +446,20 @@ pub fn main(init: std.process.Init) !void {
     _ = args.skip();
     var mode: []const u8 = "";
     while (args.next()) |arg| {
-        if (std.mem.startsWith(u8, arg, "--without=")) without = arg["--without=".len..] else mode = arg;
+        if (std.mem.startsWith(u8, arg, "--only=")) only = arg["--only=".len..] else if (std.mem.startsWith(u8, arg, "--without=")) without = arg["--without=".len..] else mode = arg;
     }
     if (std.mem.eql(u8, mode, "--baselines")) {
         std.debug.print("| Program | The example's own trouble | No faults | No preemption | Neither | Default | Failing run of the default |\n|---|---|---|---|---|---|---|\n", .{});
         if (!try all(gpa, io, baselineRow)) {
             std.debug.print("\nbugbench: the default campaign missed a planted bug, or a fix failed\n", .{});
+            std.process.exit(1);
+        }
+        return;
+    }
+    if (std.mem.eql(u8, mode, "--strength")) {
+        std.debug.print("| Fixed program | Omissions tried | Noticed | Not noticed without |\n|---|---|---|---|\n", .{});
+        if (!try all(gpa, io, strengthRow)) {
+            std.debug.print("\nbugbench: a fixed program failed with nothing left out\n", .{});
             std.process.exit(1);
         }
         return;

@@ -563,10 +563,23 @@ test "system-call mode: random sequences of socket calls answer as the Linux ker
     var ops: [ops_max]Op = undefined;
     var real: [ops_max]Result = undefined;
     var compared: usize = 0;
+    var reruns: usize = 0;
     for (records, 0..) |*record, sequence| {
         if (!record.ran) continue;
         generate(record.seed, &ops);
-        run(true, &ops, &real);
+        // A call is skipped when two of the kernel's ephemeral ports happen
+        // to be one number (TCP and UDP ports are apart), about once in
+        // 28,000 sequences. Then the sequence is run again: the kernel
+        // picks others.
+        for (0..5) |again| {
+            if (again > 0) reruns += 1;
+            run(true, &ops, &real);
+            const clash = for (real, record.results) |want, got| {
+                if (want.skipped != got.skipped) break true;
+                if (want.rc != got.rc or want.digest != got.digest) break false;
+            } else false;
+            if (!clash) break;
+        }
         for (real, record.results, 0..) |want, got, i| {
             if (want.rc == got.rc and want.digest == got.digest and want.skipped == got.skipped) continue;
             std.debug.print("sequence {d} (seed 0x{x}), call {d}: the kernel gave {d} (digest {x}{s}), the simulator {d} (digest {x}{s})\n", .{
@@ -579,4 +592,9 @@ test "system-call mode: random sequences of socket calls answer as the Linux ker
         compared += 1;
     }
     try testing.expect(compared > 0);
+    // More than chance would give: something else skips calls.
+    if (reruns > 8) {
+        std.debug.print("{d} sequences run again: more calls are skipped than two equal ports explain\n", .{reruns});
+        return error.SkipsTooOften;
+    }
 }

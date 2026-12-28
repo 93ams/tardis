@@ -248,6 +248,11 @@ pub fn build(b: *std.Build) void {
     run_baselines.addArg("--baselines");
     const baselines_step = b.step("bugbench-baselines", "Print whether each planted bug is still found without faults, and without preemption");
     baselines_step.dependOn(&run_baselines.step);
+    // `zig build bugbench-strength`: the strength table (plan5.md item 2).
+    const run_strength = b.addRunArtifact(bugbench);
+    run_strength.addArg("--strength");
+    const strength_step = b.step("bugbench-strength", "Print which syncs, writes, renames and locks each fixed program's test would not miss");
+    strength_step.dependOn(&run_strength.step);
     // `zig build bugbench-schedules`: the schedule table (plan3.md E5).
     const run_schedules = b.addRunArtifact(bugbench);
     run_schedules.addArg("--schedules");

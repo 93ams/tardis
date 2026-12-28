@@ -23,6 +23,9 @@ pub const FaultClass = enum(u8) {
     /// check that sets one of them, so that others' runs stay what they
     /// were.
     resource,
+    /// `disk_lost_ppm`, `disk_misplaced_ppm`, `disk_flip_ppm` and
+    /// `read_flip_ppm` (revision 205). Drawn as `resource` is.
+    disk_damage,
 };
 
 pub const class_count = @typeInfo(FaultClass).@"enum".field_names.len;
@@ -78,6 +81,33 @@ pub const FaultOptions = struct {
     /// `ProcessFdQuotaExceeded` (`EMFILE`), as in a process at its limit
     /// of open files (swarm class `resource`).
     fd_quota_ppm: Ppm = 0,
+    /// What a disk does without saying so (swarm class `disk_damage`;
+    /// revision 205, experimental: docs/stability.md). No operation fails;
+    /// the bytes read back are not those written. Off by default: only
+    /// code that checks what it reads (checksums, page numbers, replicas)
+    /// can pass with them on.
+    ///
+    /// The first three are chances for each `sync` of a file with changed
+    /// pages (4 KiB each) that one of those pages does not reach its place
+    /// though the `sync` succeeds. The page cache forgets the page as it
+    /// is written, so that reads see at once what is on the disk; a real
+    /// one may keep it for a while. A file never synced is not touched.
+    ///
+    /// Lost: the page keeps what it held at the file's last `sync`.
+    disk_lost_ppm: Ppm = 0,
+    /// Misplaced: the page is written over another page of the file, and
+    /// its own place keeps what it held. In a file of one page it lands
+    /// outside the file: lost.
+    disk_misplaced_ppm: Ppm = 0,
+    /// Flipped: the page is written with one bit changed.
+    disk_flip_ppm: Ppm = 0,
+    /// Probability that a read of a file returns its bytes with one bit
+    /// changed. The file is unharmed: reading again may give them right.
+    read_flip_ppm: Ppm = 0,
+
+    pub fn damagesDisk(o: *const FaultOptions) bool {
+        return o.disk_lost_ppm != 0 or o.disk_misplaced_ppm != 0 or o.disk_flip_ppm != 0 or o.read_flip_ppm != 0;
+    }
 };
 
 pub const Targeted = struct {
@@ -108,6 +138,7 @@ pub const Plan = struct {
             // No draw for a class with nothing to turn off: a check that
             // sets neither rate runs as it did before the class was.
             if (i == @backingInt(FaultClass.resource) and p.options.no_space_ppm == 0 and p.options.fd_quota_ppm == 0) continue;
+            if (i == @backingInt(FaultClass.disk_damage) and !p.options.damagesDisk()) continue;
             e.* = d.boolean(.swarm);
         }
     }
@@ -194,6 +225,18 @@ test "the resource class is drawn only when one of its rates is set" {
     try std.testing.expectEqualSlices(bool, off.enabled[0..resource], on.enabled[0..resource]);
     try std.testing.expect(off.enabled[resource]);
     try std.testing.expectEqual(a.boolean(.swarm), on.enabled[resource]);
+}
+
+test "the disk_damage class is drawn only when one of its rates is set" {
+    var a = decide.Decider.init(99);
+    var b = decide.Decider.init(99);
+    var off = Plan.init(.{});
+    var on = Plan.init(.{ .read_flip_ppm = 1 });
+    off.drawSwarm(&a);
+    on.drawSwarm(&b);
+    const class = @backingInt(FaultClass.disk_damage);
+    try std.testing.expect(off.enabled[class]);
+    try std.testing.expectEqual(a.boolean(.swarm), on.enabled[class]);
 }
 
 test "castError" {

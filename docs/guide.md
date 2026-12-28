@@ -408,11 +408,38 @@ The simulator injects faults by itself. `Options.faults` is a
 | `datagram_corrupt_ppm` | 0 | a datagram arrives changed: a bit flipped, a byte, or a run of up to eight bytes, at a drawn place, its length kept |
 | `no_space_ppm` | 0 | a write to a file, making a file, a directory or a link whose name is not there yet, or a rename to such a name, fails with `NoSpaceLeft` (`ENOSPC`), nothing written, made or moved |
 | `fd_quota_ppm` | 0 | opening or creating a file, opening a directory (`createDirPathOpen` too, once its directories are made), accepting or connecting fails with `ProcessFdQuotaExceeded` (`EMFILE`) |
+| `disk_lost_ppm` | 0 | a `sync` of a file succeeds, and one of the 4 KiB pages it writes keeps what the disk held before |
+| `disk_misplaced_ppm` | 0 | the same, and the page is written over another page of the file |
+| `disk_flip_ppm` | 0 | a `sync` succeeds, and one of the pages it writes has one bit changed |
+| `read_flip_ppm` | 0 | a read of a file returns one changed bit; the file is unharmed |
 
 So by default a test sees short reads and writes, spurious wake-ups,
 latency, datagram loss and duplication, and lossy power cuts. It does not
-see I/O errors, allocation failures, connection resets or corrupted
-datagrams until you ask for them.
+see I/O errors, allocation failures, connection resets, corrupted
+datagrams or a disk that lies until you ask for them.
+
+**A disk that lies.** Real disks now and then lose a write they
+acknowledged, put it in the wrong place, or return other bytes than were
+written, and report no error. Code that keeps checksums, or copies to
+repair from, is written for this; the last four rates test it
+(experimental; swarm class `disk_damage`, drawn only in a check that sets
+one of them). The damage happens at a `sync` that has something to write,
+and reads see it from then on, because the page cache lets go of the page
+as it is written; a real cache may hide it until later. The length and the
+names of a file are never damaged, nor is a file that is not synced, nor
+what `msync` writes in system-call mode (`fsync` of the file is). To
+damage one file at one moment, make a rule:
+
+```zig
+env.calls().damage(.{ .path = "data/*.db" }, .misplaced, .{ .times = 1 });
+env.calls().flip(.{ .path = "data/*.db" }, .{ .skip = 3, .times = 1 });
+```
+
+Most code trusts its disk and fails with these on, rightly: what such a
+failure tells you is what the code would do with a bad disk, not that it
+is wrong. A checksum kept in the page itself does not find a lost write,
+since the old page and its old checksum agree; one kept elsewhere, or a
+second copy with a version, does.
 
 **Corrupted datagrams.** UDP's checksum is 16 bits, optional over IPv4,
 and an attacker on the path recomputes it, so a protocol that must not
@@ -917,6 +944,52 @@ Proofs are for small configurations. To get one:
 Pass `check` the same options to replay a counterexample's token.
 `Schedule.pct` is refused, since a token would not replay under it
 (revision 196; experimental, [stability.md](stability.md)).
+
+### What a test would not notice
+
+A check passes when the code is right, and also when the test never asks.
+`tardis.strength` tells the two apart (experimental): it runs the check as
+it is, noting each sync, set-length, delete, rename and file lock the code
+makes, and then once for each of them with that operation left out. The
+operation does nothing and says it succeeded, as if the line were missing
+or its error ignored. If the check still passes, it would pass without
+that line.
+
+```zig
+test "what the store's test would not notice" {
+    var r = try tardis.strength(std.testing.allocator, body, .{
+        .iterations = 200,
+        .personas = &.{ .linux_ext4, .linux_xfs },
+    }, .{});
+    defer r.deinit();
+    try std.testing.expect(r.find(.sync, "/data/wal").?.noticed());
+}
+```
+
+```
+tardis: strength: 4 of 6 omissions noticed
+tardis: strength: not noticed without call 1 of the sync of /wal
+tardis: strength: not noticed without the sync of /
+```
+
+A line it prints is a question, not a bug. Either the operation is not
+needed on the filesystems the check names (ext4 commits a new file's name
+with its `fsync`; name every persona the code is for), or the test does
+not look: it never cuts the power, cuts it at another moment, or accepts
+the old state.
+
+It takes a campaign for each omission. When an operation is made several
+times in a run and the check notices that all of them are gone, it is also
+left out one call at a time, the first four (`nth_max`). A place is a kind
+of operation and a path; every file whose name is 16 hexadecimal digits,
+as `Dir.createFileAtomic` names its own, counts as one, "(temporary
+file)", in any directory. Code that repeats an operation until it has
+worked never ends without it (`Dir.deleteTree`): such a run is stopped and
+counts as noticed (`error.Livelock`). Writes and the locks of `tardis.sync` are tried only when
+asked for (`.kinds`), because a program without them often fails an
+assertion of its own, which ends the process and `strength` with it. When
+that happens the message names the omission; add it to `.ends_process` and
+the next run goes on past it, counting it as noticed.
 
 ## 8. Guided exploration and the corpus directory
 

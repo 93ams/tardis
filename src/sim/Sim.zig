@@ -19,6 +19,7 @@ const decide = @import("decide.zig");
 const trace_mod = @import("trace.zig");
 const fault = @import("fault.zig");
 const rules_mod = @import("rules.zig");
+const omit_mod = @import("omit.zig");
 const oracle = @import("../check/oracle.zig");
 const alloc_mod = @import("alloc.zig");
 const fiber = @import("fiber.zig");
@@ -137,6 +138,8 @@ pub const Config = struct {
     trace_always: bool = false,
     trace_io: ?Io = null,
     trace_caller: usize = 0,
+    /// An operation to leave out, or the places to note (`tardis.strength`).
+    omit: ?omit_mod.Job = null,
     /// Fail a run whose code makes a real system call (`syscalls.zig`).
     trap_syscalls: bool = false,
     /// Answer the code's own system calls from the simulation
@@ -415,6 +418,8 @@ holds: rules_mod.Holds = .{},
 /// Counts the operations of a check's runs (`Options.record_calls`,
 /// revision 184); the caller's.
 call_recorder: ?*rules_mod.Recorder = null,
+/// Operations left out (`Config.omit`, revision 206).
+omit: ?omit_mod.State = null,
 /// Directed exploration (`Options.explore = .directed`, revision 197):
 /// each operation of the run with its site, its error and its draws.
 op_log: ?*directed.OpLog = null,
@@ -505,6 +510,9 @@ sec_scratch: []u8,
 /// A datagram's corrupted copy (`Faults.datagram_corrupt_ppm`): one
 /// datagram long, allocated only when that fault is on.
 corrupt_scratch: []u8,
+/// What the last file `sync` put wrong; read at once, by the call that
+/// made it.
+damaged: ?Damaged = null,
 fuzz_arena: std.heap.ArenaAllocator,
 
 now_ns: u64,
@@ -641,6 +649,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.strays = .{};
     s.holds = .{};
     s.call_recorder = null;
+    s.omit = if (config.omit) |j| .{ .job = j } else null;
     s.op_log = null;
     s.edge_watch = null;
     s.targets = null;
@@ -874,6 +883,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.prev_kind = 0;
     s.plan = .init(s.config.faults);
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
+    if (s.omit) |*o| o.beginRun();
     s.rules.clear();
     s.strays.clear();
     s.holds.clear();
@@ -911,6 +921,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.crash_count = 0;
     s.deadlocked = false;
     s.watchReset();
+    if (s.omit) |*o| s.promiseArm(0x6f6d_6974_7465_6421, "the run ends", 0, 0, o.stepsMax());
     s.procs_next = @splat(1);
     s.control = 0;
     s.root_bounds = fiber.currentBounds();
@@ -1048,6 +1059,7 @@ fn pctFair(s: *Sim) void {
 
 pub fn endRun(s: *Sim) void {
     assert(s.current == 0);
+    if (s.omit) |*o| o.endRun(s.sched_points);
     // A daemon parked in `accept` or `read` when a run ends is normal for
     // a server, so these drops are not noted (`noteDropped`): only a
     // crash's are. What such a daemon's C library holds is still the
@@ -1062,6 +1074,7 @@ pub fn endRun(s: *Sim) void {
 
 fn resetTask(s: *Sim, id: TaskId) void {
     const t = &s.tasks[id];
+    if (s.omit) |*o| o.newTask(@intCast(id));
     t.node = 0;
     t.proc = 0;
     t.prog = no_prog;
@@ -2067,6 +2080,14 @@ fn block(s: *Sim, reason: Block, deadline_ns: ?u64, cancelable: bool) void {
     const id = s.current;
     const t = &s.tasks[id];
     assert(t.state == .runnable);
+    // Canceled between the operation's cancelation point and here, while
+    // another task ran: that cancel woke nobody, so do not begin a wait it
+    // would have ended. Every caller looks for the cancel next.
+    if (cancelable and t.cancel_requested and t.cancel_protection == .unblocked) {
+        t.woke_by_timeout = false;
+        t.woke_by_futex = false;
+        return;
+    }
     t.state = .blocked;
     t.block = reason;
     t.cancelable_block = cancelable;
@@ -3681,6 +3702,68 @@ fn rulesFailHandle(s: *Sim, comptime E: type, kind: rules_mod.Kind, h: *const vf
     return null;
 }
 
+/// The state of `Config.omit` for an operation of the code under test.
+inline fn omitting(s: *Sim) ?*omit_mod.State {
+    const o = if (s.omit) |*o| o else return null;
+    const t = &s.tasks[s.current];
+    return if (t.rules_quiet != 0 or t.harness) null else o;
+}
+
+/// Whether this operation is left out: it does nothing and says it
+/// succeeded. Asked once an operation, after its fault points.
+pub fn omits(s: *Sim, kind: omit_mod.Kind, h: *const vfs_mod.Handle) bool {
+    return s.omitsMark(kind, h.omit);
+}
+
+/// `omits`, of what a handle with the mark `mark` was open on.
+pub fn omitsMark(s: *Sim, kind: omit_mod.Kind, mark: u16) bool {
+    const o = s.omitting() orelse return false;
+    return s.leftOut(o.atHandle(kind, mark, s.vfs.persona.caseInsensitive()));
+}
+
+/// An operation left out was not made: no expectation or recording counts it.
+fn leftOut(s: *Sim, out: bool) bool {
+    if (out) {
+        const t = &s.tasks[s.current];
+        t.expect_pending = 0;
+        t.rec_pending = rules_mod.Recorder.nothing;
+    }
+    return out;
+}
+
+/// `omitsAt` of a delete, once it is known to succeed: what is at `sub` is
+/// of the kind it deletes. (A directory that is not empty fails later, as
+/// it would.)
+fn omitsDelete(s: *Sim, dir: Dir, sub: []const u8, of_dir: bool) bool {
+    if (s.omit == null) return false;
+    const parent = s.dirInode(dir) catch return false;
+    const ino = s.vfs.lookupEx(parent, sub, false) catch return false;
+    if ((s.vfs.inodes[ino].kind == .dir) != of_dir or (of_dir and s.vfs.hasChildren(ino))) return false;
+    return s.omitsAt(.delete, dir, sub);
+}
+
+fn omitsRename(s: *Sim, old_dir: Dir, old_sub: []const u8, new_dir: Dir, new_sub: []const u8) bool {
+    return s.omit != null and s.pathNamesSomething(old_dir, old_sub) and s.omitsAt(.rename, new_dir, new_sub);
+}
+
+fn omitsAt(s: *Sim, kind: omit_mod.Kind, dir: Dir, sub: []const u8) bool {
+    const o = s.omitting() orelse return false;
+    var buf: [512]u8 = undefined;
+    return s.leftOut(o.atPath(kind, s.rulePathInto(&buf, dir, sub), s.vfs.persona.caseInsensitive()));
+}
+
+/// `tardis.sync`'s locks: whether the one taken from `address` is left out.
+pub fn omitsLock(s: *Sim, address: usize, lock: usize) bool {
+    const o = s.omitting() orelse return false;
+    return o.atLock(address, lock, @intCast(s.current));
+}
+
+/// ... and whether the running task only thinks it holds it.
+pub fn omittedLock(s: *Sim, lock: usize) bool {
+    const o = if (s.omit) |*o| o else return false;
+    return o.unlocked(lock, @intCast(s.current));
+}
+
 fn ruleDraw(s: *Sim) rules_mod.Table.Draw {
     return .{ .d = &s.decider, .per_rule = &s.tasks[s.current].rule_draws };
 }
@@ -3690,12 +3773,13 @@ fn ruleDraw(s: *Sim) rules_mod.Table.Draw {
 fn ruleMarkHandle(s: *Sim, value: u32, dir: Dir, sub: []const u8) void {
     const marked = s.rules.anyHandlePath();
     const rec = s.recording();
-    if (!marked and rec == null) return;
+    if (!marked and rec == null and s.omit == null) return;
     if (marked) s.touchGlobal();
     const h = s.vfs.handle(value) catch return;
     var buf: [512]u8 = undefined;
     const p = s.rulePathInto(&buf, dir, sub) orelse return;
     if (marked) h.rules = s.rules.handleBits(p, s.vfs.persona.caseInsensitive());
+    if (s.omit) |*o| h.omit = o.mark(p, s.vfs.persona.caseInsensitive());
     if (rec) |r| h.rec = r.pathGroup(s.tasks[s.current].node, p, s.vfs.persona.caseInsensitive());
 }
 
@@ -4958,14 +5042,25 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     if (!options.exclusive) if (s.heldByAnother(E, dir, sub_path, true, true, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secPath(.create, sub_path);
+    const lock_first = options.lock != .none and s.vfs.persona.locksInOpen();
     // No file is made or truncated by a create that cannot open it.
     s.vfs.handlesFree(1) catch |err| return vfsError(E, err);
-    const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate }) catch |err|
+    const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate and !lock_first }) catch |err|
         return vfsError(E, err);
     const h = s.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.create, h, ino, 0, sub_path);
-    return makeFile(h);
+    const file = makeFile(h);
+    if (options.lock != .none) try s.lockOpened(E, file, options.lock, options.lock_nonblocking);
+    if (lock_first and options.truncate) {
+        errdefer fileClose(userdata, &.{file});
+        const opened = s.fileHandle(file) catch |err| return vfsError(E, err);
+        // Now, not when the wait for the lock began.
+        s.syncClock();
+        s.vfs.setLength(opened.inode, 0) catch |err| return vfsError(E, err);
+        s.record(.set_length, opened.inode, 0, 0, "");
+    }
+    return file;
 }
 
 const dirOpenFile = expecting(dirOpenFileRaw);
@@ -4987,7 +5082,19 @@ fn dirOpenFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
         return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, ino, 0, sub_path);
-    return makeFile(h);
+    const file = makeFile(h);
+    if (options.lock != .none) try s.lockOpened(E, file, options.lock, options.lock_nonblocking);
+    return file;
+}
+
+/// The lock an open asked for (`OpenFileOptions.lock`): a call of its own
+/// after the open, as std makes it on Linux and Windows, which closes the
+/// file if it cannot have the lock.
+fn lockOpened(s: *Sim, comptime E: type, file: File, lock: File.Lock, nonblocking: bool) E!void {
+    errdefer fileClose(s, &.{file});
+    if (nonblocking) {
+        if (!try fileTryLock(s, file, lock)) return error.WouldBlock;
+    } else try fileLock(s, file, lock);
 }
 
 fn dirClose(userdata: ?*anyopaque, dirs: []const Dir) void {
@@ -4995,8 +5102,16 @@ fn dirClose(userdata: ?*anyopaque, dirs: []const Dir) void {
     for (dirs) |d| {
         const v = handleValue(d.handle);
         if (v == vfs_mod.root_handle_value) continue;
+        // A directory opened as a file can hold a lock, and a process's end
+        // closes it here.
+        var unlocks = false;
+        if (s.vfs.handle(v)) |h| {
+            unlocks = h.lock != .none and h.refs == 1;
+            if (unlocks) s.secFileLock(h.inode, false);
+        } else |_| {}
         s.record(.close, v, 1, 0, "");
         s.vfs.closeHandle(v);
+        if (unlocks) s.wakeBlocked(.lock);
     }
 }
 
@@ -5011,6 +5126,7 @@ fn dirDeleteFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.D
     // A delete does not try again.
     if (s.heldByAnother(E, dir, sub_path, false, false, error.FileBusy)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
+    if (s.omitsDelete(dir, sub_path, false)) return;
     s.secPath(.delete, sub_path);
     s.vfs.deleteFile(parent, sub_path) catch |err| return vfsError(E, err);
     s.record(.delete, 0, 0, 0, sub_path);
@@ -5024,6 +5140,7 @@ fn dirDeleteDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.De
     s.syncClock();
     if (s.rulesAtPath(E, .delete, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
+    if (s.omitsDelete(dir, sub_path, true)) return;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.vfs.deleteDir(parent, sub_path) catch |err| return vfsError(E, err);
     s.record(.delete, 1, 0, 0, sub_path);
@@ -5050,6 +5167,7 @@ fn dirRenameRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, n
     }
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
+    if (s.omitsRename(old_dir, old_sub_path, new_dir, new_sub_path)) return;
     s.secPath(.rename, old_sub_path);
     s.secPath(.rename, new_sub_path);
     s.vfs.rename(old_parent, old_sub_path, new_parent, new_sub_path) catch |err| return vfsError(E, err);
@@ -5115,6 +5233,7 @@ fn dirRenamePreserveRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []con
         error.FileNotFound => {},
         else => return vfsError(E, err),
     }
+    if (s.omitsRename(old_dir, old_sub_path, new_dir, new_sub_path)) return;
     s.vfs.rename(old_parent, old_sub_path, new_parent, new_sub_path) catch |err| return vfsError(E, err);
     s.record(.rename, 1, 0, 0, old_sub_path);
 }
@@ -5278,6 +5397,7 @@ fn fileWritePositionalRaw(userdata: ?*anyopaque, file: File, header: []const u8,
     const ino = h.inode;
     if (s.rulesFailHandle(E, .write, h)) |e| return e;
     if (s.injected(E, .write)) |e| return e;
+    if (s.omits(.write, h)) return vectorsLen(header, data, splat);
     s.syncClock();
     // An appending descriptor (system-call mode) writes at the end
     // whatever offset it is given, as `pwrite` does on Linux.
@@ -5285,6 +5405,77 @@ fn fileWritePositionalRaw(userdata: ?*anyopaque, file: File, header: []const u8,
     const n = try s.writeVectors(E, ino, header, data, splat, at);
     s.record(.write, ino, at, n, "");
     return n;
+}
+
+/// Whether this run may put a page wrong or flip a bit it reads.
+fn damagesDisk(s: *const Sim) bool {
+    return s.config.faults.damagesDisk() or s.rules.damages;
+}
+
+/// A page a `sync` put wrong (`Sim.damaged`), and the one it was written
+/// over, for the mappings of system-call mode.
+pub const Damaged = struct { page: usize, onto: ?usize };
+
+/// A file about to be synced: one of its changed pages may be put wrong
+/// (`FaultOptions.disk_lost_ppm` and the two after it, `Calls.damage`).
+/// The current page is changed, and the `sync` makes it durable so.
+fn damageBeforeSync(s: *Sim, h: *const vfs_mod.Handle, ino: vfs_mod.InodeId) void {
+    if (s.vfs.inodes[ino].kind != .file) return;
+    const changed = s.vfs.changedPages(ino);
+    if (changed == 0) return;
+    const f = &s.config.faults;
+    const on = f.damagesDisk() and s.plan.isEnabled(.disk_damage);
+    const how: rules_mod.Damage = s.damageRule(.sync, h) orelse
+        if (on and f.disk_lost_ppm != 0 and s.decider.chanceOf(.fault, .disk_damage, f.disk_lost_ppm)) .lost else if (on and f.disk_misplaced_ppm != 0 and s.decider.chanceOf(.fault, .disk_damage, f.disk_misplaced_ppm)) .misplaced else if (on and f.disk_flip_ppm != 0 and s.decider.chanceOf(.fault, .disk_damage, f.disk_flip_ppm)) .flipped else return;
+    const page = s.vfs.changedPage(ino, @intCast(s.decider.uniform(.fault, changed)));
+    const pages = s.vfs.filePages(ino);
+    var onto: ?usize = null;
+    // No page is free to do it with: the disk behaves.
+    switch (how) {
+        .lost => s.vfs.revertPage(ino, page) catch return,
+        .misplaced => {
+            if (pages > 1) {
+                const k: usize = @intCast(s.decider.uniform(.fault, pages - 1));
+                onto = if (k >= page) k + 1 else k;
+                s.vfs.copyPage(ino, page, onto.?) catch return;
+            }
+            s.vfs.revertPage(ino, page) catch {};
+        },
+        .flipped => s.vfs.flipBit(ino, page, @intCast(s.decider.uniform(.fault, s.vfs.bytesInPage(ino, page) * 8))) catch return,
+    }
+    s.damaged = .{ .page = page, .onto = onto };
+    s.record(.fault, ino, page, if (onto) |o| o else page, switch (how) {
+        .lost => "disk: page lost",
+        .misplaced => "disk: page misplaced",
+        .flipped => "disk: bit flipped",
+    });
+}
+
+/// The damage rule due for an operation on `h`, if any.
+fn damageRule(s: *Sim, kind: rules_mod.Kind, h: *const vfs_mod.Handle) ?rules_mod.Damage {
+    if (!s.rules.damages) return null;
+    var op = s.ruleOp(kind) orelse return null;
+    op.handle_bits = h.rules;
+    return if (s.rules.take(op, .damage, s.ruleDraw())) |a| a.damage else null;
+}
+
+/// A read of a file about to return `n` bytes: one bit of them may be
+/// wrong (`FaultOptions.read_flip_ppm`, `Calls.flip`).
+fn damageRead(s: *Sim, h: *const vfs_mod.Handle, ino: vfs_mod.InodeId, data: []const []u8, n: usize) void {
+    if (n == 0) return;
+    const ppm = s.config.faults.read_flip_ppm;
+    if (s.damageRule(.read, h) == null and
+        !(ppm != 0 and s.plan.isEnabled(.disk_damage) and s.decider.chanceOf(.fault, .disk_damage, ppm))) return;
+    const bit = s.decider.uniform(.fault, @as(u64, n) * 8);
+    var at: usize = @intCast(bit / 8);
+    for (data) |d| {
+        if (at < d.len) {
+            d[at] ^= @as(u8, 1) << @intCast(bit % 8);
+            break;
+        }
+        at -= d.len;
+    }
+    s.record(.fault, ino, bit, n, "disk: bit flipped in a read");
 }
 
 fn readVectors(s: *Sim, ino: vfs_mod.InodeId, data: []const []u8, offset: u64) usize {
@@ -5321,6 +5512,7 @@ fn fileReadPositionalRaw(userdata: ?*anyopaque, file: File, data: []const []u8, 
     if (s.rulesFailHandle(E, .read, h)) |e| return e;
     if (s.injected(E, .read)) |e| return e;
     const n = s.readVectors(ino, data, offset);
+    if (s.damagesDisk()) s.damageRead(h, ino, data, n);
     s.record(.read, ino, offset, n, "");
     return n;
 }
@@ -5365,10 +5557,20 @@ fn syncFileRaw(s: *Sim, file: File, data_only: bool) File.SyncError!void {
     const ino = h.inode;
     if (s.rulesFailHandle(E, .sync, h)) |e| return e;
     if (s.injected(E, .sync)) |e| return e;
+    if (s.omits(.sync, h)) return;
     s.syncClock();
+    s.damaged = null;
+    if (s.damagesDisk()) s.damageBeforeSync(h, ino);
     if (data_only) s.vfs.dataSync(ino) else s.vfs.sync(ino);
     s.stats.disk_syncs += 1;
     s.record(.sync, ino, s.vfs.journalPending(), 0, "");
+}
+
+/// The bytes a write asks for.
+fn vectorsLen(header: []const u8, data: []const []const u8, splat: usize) usize {
+    var n = header.len;
+    for (data, 1..) |d, i| n += d.len * (if (i == data.len) splat else 1);
+    return n;
 }
 
 const fileSetLength = expecting(fileSetLengthRaw);
@@ -5383,6 +5585,7 @@ fn fileSetLengthRaw(userdata: ?*anyopaque, file: File, length: u64) File.SetLeng
     const ino = h.inode;
     if (s.rulesFailHandle(E, .set_length, h)) |e| return e;
     if (s.injected(E, .write)) |e| return e;
+    if (s.omits(.set_length, h)) return;
     s.syncClock();
     s.vfs.setLength(ino, length) catch |err| return vfsError(E, err);
     s.record(.set_length, ino, length, 0, "");
@@ -5405,6 +5608,7 @@ fn readStreamingRaw(s: *Sim, op: Io.Operation.FileReadStreaming) Io.Operation.Fi
     for (op.data) |d| total += d.len;
     const pos = h.pos;
     const n = s.readVectors(ino, op.data, pos);
+    if (s.damagesDisk()) s.damageRead(h, ino, op.data, n);
     s.record(.read, ino, pos, n, "stream");
     if (n == 0 and total > 0) return error.EndOfStream;
     h.pos = pos + n;
@@ -5423,6 +5627,11 @@ fn writeStreamingRaw(s: *Sim, op: Io.Operation.FileWriteStreaming) Io.Operation.
     const ino = h.inode;
     if (s.rulesFailHandle(E, .write, h)) |e| return e;
     if (s.injected(E, .write)) |e| return e;
+    if (s.omits(.write, h)) {
+        const n = vectorsLen(op.header, op.data, op.splat);
+        h.pos += n;
+        return n;
+    }
     s.syncClock();
     const pos = if (h.append) s.vfs.inodes[ino].cur_len_bytes else h.pos;
     const n = try s.writeVectors(E, ino, op.header, op.data, op.splat, pos);
@@ -5528,6 +5737,7 @@ fn fileLock(userdata: ?*anyopaque, file: File, lock: File.Lock) File.LockError!v
     _ = s.fileHandle(file) catch |err| return vfsError(E, err);
     const want = toLockKind(lock);
     const first = s.fileHandle(file) catch |err| return vfsError(E, err);
+    if (want != .none and s.omits(.file_lock, first)) return;
     const taking = want != .none and first.lock == .none;
     const ino = first.inode;
     if (taking) s.secFileLock(ino, true);
@@ -5545,8 +5755,9 @@ fn fileTryLock(userdata: ?*anyopaque, file: File, lock: File.Lock) File.LockErro
     const s = fromUserdata(userdata);
     const E = File.LockError;
     try s.enter(E);
-    _ = s.fileHandle(file) catch |err| return vfsError(E, err);
+    const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     const want = toLockKind(lock);
+    if (want != .none and s.omits(.file_lock, h)) return true;
     if (want != .none and s.vfs.lockConflicts(handleValue(file.handle), want)) return false;
     s.setLock(file, want);
     return true;

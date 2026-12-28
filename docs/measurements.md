@@ -468,3 +468,33 @@ million. In all, 5.81 to 5.20 billion instructions, 10.5% fewer.
 
 Measured at revision 116 and with the first change; the second, from
 revision 118.
+
+## What the benchmark's tests would not notice
+
+`zig build bugbench-strength` (revision 206): each fixed program's test
+with one operation left out at a time (`tardis.strength`), on the
+program's own options, which for these is the `linux_ext4` persona and
+200 iterations. The programs not listed make no sync, set-length,
+delete, rename or file lock.
+
+| Fixed program | Omissions tried | Noticed | Not noticed without |
+|---|---|---|---|
+| `dir_sync` | 2 | 2 | |
+| `id_reuse` | 6 | 5 | the sync of / |
+| `in_place_rewrite` | 4 | 1 | the sync of /; the sync of /document.new; the rename to /document |
+| `index_before_data` | 11 | 5 | call 1 of the sync of /data; call 1 of the sync of /index; call 2 of the sync of /index; call 3 of the sync of /index; call 4 of the sync of /index; the sync of / |
+| `jobs` | 7 | 5 | the sync of /; the sync of /done |
+| `rename_unsynced` | 6 | 2 | the sync of /settings; call 1 of the sync of /; call 2 of the sync of /; the rename to /settings |
+| `wal_kv` | 6 | 4 | call 1 of the sync of /wal; the sync of / |
+
+24 of 42 are noticed. The rest are of three kinds:
+
+- **ext4 does it anyway.** An `fsync` of a new file commits its name with
+  it, and a rename over a file writes the new content out first: hence
+  "the sync of /" and the syncs of `/document.new` and `/settings`. A
+  persona without these rules needs them (`linux_xfs`, `posix_strict`).
+- **The test does not ask.** `rename_unsynced` and `in_place_rewrite`
+  accept the old file or the new one, whole, after the crash, so losing
+  the rename altogether passes.
+- **A later call covers it.** The first syncs of a run make an empty file
+  durable, or one that is synced again before the crash.

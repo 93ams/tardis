@@ -54,6 +54,8 @@ var reported: std.atomic.Value(bool) = .init(false);
 /// The command a replay line names (`TARDIS_REPLAY_COMMAND`); set before
 /// the first run, read only by the handlers.
 pub var replay_command: []const u8 = "zig build test";
+/// What `tardis.strength` has left out of the runs under way, or empty.
+pub var left_out: []const u8 = "";
 
 /// This thread begins `run`.
 pub fn enter(run: Run) void {
@@ -78,6 +80,7 @@ fn write(w: *std.Io.Writer, run: Run, what: []const u8) std.Io.Writer.Error!void
     } else {
         try w.print("\ntardis: {s} in a run that is not a campaign iteration (shrinking, a replay, the kept corpus, setup)  persona={s}  seed=0x{x:0>16}\n", .{ what, run.persona, run.seed });
     }
+    if (left_out.len > 0) try w.print("tardis: tardis.strength left out {s}: the code under test noticed, by ending the process. To go on past it, add \"{s}\" to StrengthOptions.ends_process\n", .{ left_out, left_out });
     if (run.overlay) |o| {
         // One writer at a time (`reported`): a buffer of the process's own.
         if (shrink.formatToken(&token_buf, run.persona, run.seed, o.keep, o.forced)) |t| {

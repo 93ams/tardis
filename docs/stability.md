@@ -203,3 +203,8 @@ Free to change in any release, and marked "Experimental
 - what revision 202 added: edges as directed targets
   (`Options.edge_scope`, `EdgeScope`, `TargetsReport.edges`,
   `EdgesReport`, `EdgeTarget`, `EdgeStatus`, `edges_instrumented`).
+- what revision 205 added: a disk that lies (`faults.disk_lost_ppm`,
+  `disk_misplaced_ppm`, `disk_flip_ppm`, `read_flip_ppm`,
+  `Calls.damage`, `Calls.flip`, `DiskDamage`, `DrawClass.disk_damage`).
+- what revision 206 added: `tardis.strength` (`StrengthOptions`,
+  `Strength`, `OmitKind`, `OmitSite`).
