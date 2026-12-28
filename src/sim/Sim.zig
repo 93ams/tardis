@@ -126,6 +126,8 @@ pub const Config = struct {
     faults: fault.FaultOptions = .{},
     limits: Limits = .{},
     epoch_offset_ns: u64 = 1_700_000_000 * std.time.ns_per_s,
+    /// `Options.permissions`.
+    permissions: bool = false,
     /// Number of simulated nodes, each with its own filesystem and address.
     nodes: u8 = 1,
     net: net_mod.Options = .{},
@@ -377,6 +379,8 @@ pub const Node = struct {
     real_offset_ns: i64,
     /// `Env.slowDisk`: what each read, write and sync takes on top.
     disk_extra_ns: u64 = 0,
+    /// `Env.slowNode`: what each operation takes on top.
+    op_extra_ns: u64 = 0,
     crash_count: u32,
     /// The node's volatile heap: wiped when the node crashes.
     heap: alloc_mod.SutAllocator,
@@ -489,6 +493,9 @@ chaos_active: bool,
 /// A run is being set up (`beginRun`): its clock and trace are not its own
 /// yet.
 starting: bool = false,
+/// What starts a node's services again after the nemesis crashed it or
+/// killed one (`tardis.Cluster`); of the running iteration.
+services: ?Services = null,
 chaos_generation: u32,
 /// `Options.chaos`: started before every body, healed after a drawn duration.
 auto_chaos: ?@import("../root.zig").Chaos,
@@ -584,6 +591,14 @@ child_abort: ?*const fn (s: *Sim, err: anyerror) noreturn = null,
 stalled: ?Watch = null,
 /// The number the next process of each node gets (`spawnProcess`).
 procs_next: [net_mod.nodes_limit]u8 = @splat(1),
+/// Whose program each process is (`Env.setUser`), `procs_per_node` for
+/// each node; empty unless `Config.permissions`.
+users: []vfs_mod.User = &.{},
+/// A process runs as another user than it began the run with.
+users_set: bool = false,
+/// The access the next `dirCreateFile` wants of a file that is there, if
+/// not what its options say (`O_CREAT|O_RDONLY`, which they cannot).
+create_want: ?vfs_mod.Want = null,
 /// The `std.Io` calls this run made that the simulator does not model
 /// (the first `refused.len` distinct names) and how many such calls.
 refused: [4][]const u8 = undefined,
@@ -698,6 +713,11 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     for (s.nodes) |*n| n.vfs.limit_hook = .{ .ctx = s, .f = vfsLimitThunk };
     for (s.nodes) |*n| n.vfs.resource_hook = .{ .ctx = s, .f = vfsResourceThunk, .others = vfsOthersThunk };
     s.vfs = &s.nodes[0].vfs;
+    s.users_set = false;
+    s.create_want = null;
+    s.users = if (config.permissions) try gpa.alloc(vfs_mod.User, @as(usize, config.nodes) * procs_per_node) else &.{};
+    errdefer gpa.free(s.users);
+    @memset(s.users, .{});
     s.net = try .init(gpa, limits.net, config.nodes);
     errdefer s.net.deinit();
     s.net.limit_hook = .{ .ctx = s, .f = netLimitThunk };
@@ -715,6 +735,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.daemons_spawned = 0;
     s.stats = .{};
     s.chaos_active = false;
+    s.services = null;
     s.chaos_generation = 0;
     s.auto_chaos = null;
     s.heal_at_ns = 0;
@@ -839,6 +860,7 @@ pub fn destroy(s: *Sim) void {
     }
     s.warm.drop(gpa);
     gpa.free(s.hosts);
+    gpa.free(s.users);
     s.pipes.deinit();
     s.net.deinit();
     for (s.nodes) |*n| {
@@ -914,6 +936,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
         n.vfs.reset(persona);
         n.real_offset_ns = 0;
         n.disk_extra_ns = 0;
+        n.op_extra_ns = 0;
         n.crash_count = 0;
         n.drift_ppm = 0;
         n.heap.reset();
@@ -925,7 +948,12 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
         }
     }
     s.vfs = &s.nodes[0].vfs;
+    if (s.users_set) @memset(s.users, .{});
+    s.users_set = false;
+    s.create_want = null;
+    if (s.users.len != 0 and s.modelsPermissions()) s.vfs.who = &s.users[0];
     s.net.reset();
+    s.net.begin(s.config.net);
     s.resetProcs(true);
     s.programs_len = 0;
     s.hosts_len = 0;
@@ -933,6 +961,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.daemons_spawned = 0;
     s.stats = .{};
     s.chaos_active = false;
+    s.services = null;
     s.heal_at_ns = 0;
     _ = s.fuzz_arena.reset(.retain_capacity);
     s.boot_count = 1;
@@ -1299,7 +1328,7 @@ pub const Warm = struct {
     /// Runs that could not use the snapshots before warm starts give up.
     pub const interruptions_max = 4;
 
-    const Clock = struct { drift_ppm: i32, real_offset_ns: i64, disk_extra_ns: u64 };
+    const Clock = struct { drift_ppm: i32, real_offset_ns: i64, disk_extra_ns: u64, op_extra_ns: u64 };
 
     /// What setup left on one persona.
     pub const Shot = struct {
@@ -1371,6 +1400,8 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     // A progress watch armed by setup is not in a snapshot, and neither
     // are the unmodelled calls setup made.
     if (s.watches_armed != 0 or s.refused_len != 0) return false;
+    // Nor is another user a process runs as.
+    if (s.users_set) return false;
     for (s.tasks, 0..) |t, i| {
         if (i != 0 and i != me and t.state != .free) return false;
     }
@@ -1457,6 +1488,7 @@ pub fn warmRestore(s: *Sim) bool {
         n.drift_ppm = c.drift_ppm;
         n.real_offset_ns = c.real_offset_ns;
         n.disk_extra_ns = c.disk_extra_ns;
+        n.op_extra_ns = c.op_extra_ns;
     }
     w.resident = s.persona;
     s.now_ns = t.now_ns;
@@ -1494,7 +1526,7 @@ pub fn warmCapture(s: *Sim) void {
         var same = s.now_ns == t.now_ns and s.trace.hash == t.trace_hash and s.trace.count == t.trace_count and
             s.tasks[s.current].keys.eql(&t.keys) and s.hosts_len == t.hosts.len;
         for (s.nodes, t.files, t.clocks) |*n, *f, c| {
-            same = same and n.vfs.matches(f) and n.drift_ppm == c.drift_ppm and n.real_offset_ns == c.real_offset_ns and n.disk_extra_ns == c.disk_extra_ns;
+            same = same and n.vfs.matches(f) and n.drift_ppm == c.drift_ppm and n.real_offset_ns == c.real_offset_ns and n.disk_extra_ns == c.disk_extra_ns and n.op_extra_ns == c.op_extra_ns;
             if (same and t.saved) same = n.vfs.pagesMatch(f);
         }
         if (!same) {
@@ -1520,7 +1552,7 @@ fn warmTake(s: *Sim, t: *Warm.Shot) !void {
     t.coverage = if (s.coverage) |m| try gpa.dupe(u64, m.words[0..]) else &.{};
     t.hosts = try gpa.dupe(Host, s.hosts[0..s.hosts_len]);
     t.clocks = try gpa.alloc(Warm.Clock, s.nodes.len);
-    for (s.nodes, t.clocks) |n, *c| c.* = .{ .drift_ppm = n.drift_ppm, .real_offset_ns = n.real_offset_ns, .disk_extra_ns = n.disk_extra_ns };
+    for (s.nodes, t.clocks) |n, *c| c.* = .{ .drift_ppm = n.drift_ppm, .real_offset_ns = n.real_offset_ns, .disk_extra_ns = n.disk_extra_ns, .op_extra_ns = n.op_extra_ns };
     const files = try gpa.alloc(vfs_mod.Vfs.Snapshot, s.nodes.len);
     var taken: usize = 0;
     errdefer {
@@ -1644,6 +1676,8 @@ fn historyDraw(ctx: *anyopaque, stream: decide.Stream, key: u64, value: u64) voi
     const s: *Sim = @ptrCast(@alignCast(ctx));
     const h = s.history orelse return;
     if (stream == .schedule) return;
+    // The run's own draws (its swarm): there is no task yet.
+    if (s.starting) return s.historyGlobal(decide.mix(key, value));
     const n = &h.nodes[s.tasks[s.current].node];
     n.* = decide.mix(n.*, decide.mix(key, value));
 }
@@ -1734,7 +1768,7 @@ pub fn recordHistory(s: *Sim, kind: u8, id: u64, content: u64) HistoryStamp {
     return .{ .run = s.run_serial, .seq = s.trace.count, .task = s.current, .ns = s.now_ns };
 }
 
-fn record(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {
+pub fn record(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {
     s.trace.record(s.now_ns, s.current, kind, a, b, c, label);
     if (s.step_log != null or s.history != null) switch (kind) {
         // The task's own keyed draws: folded as they are made.
@@ -1804,6 +1838,7 @@ fn switchToTask(s: *Sim, next: TaskId) void {
         if (!s.tasks[next].daemon) s.tasks_begun += 1;
     }
     s.vfs = &s.nodes[s.tasks[next].node].vfs;
+    s.enterUser(next);
     s.decider.ctx = &s.tasks[next].keys;
     s.record(.switch_to, prev, next, 0, "");
     // The system-call trap's selector is this fiber's (`syscalls.zig`).
@@ -2190,10 +2225,25 @@ pub fn atomicPoint(s: *Sim, hold_ppm: decide.Ppm) void {
     s.reschedule();
 }
 
+/// `Env.slowNode`: the operation begins later.
+fn nodeSpeed(s: *Sim) void {
+    const t = &s.tasks[s.current];
+    const extra = s.nodes[t.node].op_extra_ns;
+    if (extra == 0 or t.harness or t.rules_quiet != 0) return;
+    // How the wait before this one ended is for whoever made it to ask
+    // (`futexWaitSyscall`): this one says nothing of it.
+    const by_timeout = t.woke_by_timeout;
+    const by_futex = t.woke_by_futex;
+    s.sleepUntil(s.now_ns +| extra, false);
+    t.woke_by_timeout = by_timeout;
+    t.woke_by_futex = by_futex;
+}
+
 /// A scheduling point: possibly yield to another runnable task.
 fn maybeYield(s: *Sim) void {
     s.atomicFlush(); // a simulated operation: the store buffer has drained
     if (s.watches_armed > 0) s.watchStep();
+    s.nodeSpeed();
     if (s.runq.count <= 1) return;
     if (s.config.schedule == .pct) {
         if (s.pctStep()) s.reschedule();
@@ -2457,7 +2507,7 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     sysemu.beforeCrash(s, null, mode);
     for (s.nodes, 0..) |*n, i| s.crashVfs(&n.vfs, @intCast(i), mode);
     s.dropTasks(null, null);
-    s.net.reset();
+    s.net.reboot();
     s.resetProcs(false);
     sysemu.dropNode(null);
     sysnet.dropNode(null);
@@ -2583,6 +2633,12 @@ pub fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) 
     sysnet.dropNode(node);
     sysfd.dropNode(node);
     systhread.dropNode(node);
+    // A program that starts again is who the node runs programs as. The
+    // body's own process goes on.
+    if (s.users_set) for (0..procs_per_node) |p| {
+        const body = &s.tasks[s.control];
+        if (body.node != node or body.proc != p) s.users[userSlot(node, @intCast(p))] = .{};
+    };
     // A task spared in the middle of a `connect`: the socket it made is
     // gone, and there is nothing to count once for it.
     for (s.tasks) |*t| if (t.node == node) {
@@ -2611,6 +2667,14 @@ pub fn setLink(s: *Sim, from: NodeId, to: NodeId, up: bool) void {
     s.netWakeAll();
 }
 
+/// `Env.cutIp6` and `healIp6`.
+pub fn setLink6(s: *Sim, from: NodeId, to: NodeId, up: bool) void {
+    assert(from < s.nodes.len and to < s.nodes.len);
+    s.net.setLink6(from, to, up, s.now_ns, &s.decider, s.config.net);
+    s.record(.link, from, to, @intFromBool(up), if (up) "IPv6 heal" else "IPv6 cut");
+    s.netWakeAll();
+}
+
 /// Steps node `node`'s real-time clock by `delta_ns` (an NTP step).
 pub fn stepClock(s: *Sim, node: NodeId, delta_ns: i64) void {
     s.nodes[node].real_offset_ns += delta_ns;
@@ -2622,6 +2686,32 @@ pub fn slowDisk(s: *Sim, node: NodeId, extra_ns: u64) void {
     s.nodes[node].disk_extra_ns = extra_ns;
     s.touchGlobal();
     s.record(.note, node, extra_ns, 0, "disk latency added");
+}
+
+/// `Env.slowNode`.
+pub fn slowNode(s: *Sim, node: NodeId, extra_ns: u64) void {
+    s.nodes[node].op_extra_ns = extra_ns;
+    s.touchGlobal();
+    s.record(.note, node, extra_ns, 0, "node slowed");
+}
+
+/// `Env.shapeLink`.
+pub fn shapeLink(s: *Sim, from: ?NodeId, to: ?NodeId, shape: net_mod.LinkShape) void {
+    s.net.shape(.{ .from = from, .to = to, .shape = shape });
+    s.touchGlobal();
+    s.record(.note, linkWord(from, to), shape.latency_max_ns orelse 0, shape.bytes_per_s orelse 0, "link shaped");
+}
+
+/// `Env.slowLink`.
+pub fn slowLink(s: *Sim, from: ?NodeId, to: ?NodeId, extra_ns: u64) void {
+    s.net.slow(from, to, extra_ns);
+    s.touchGlobal();
+    s.record(.note, linkWord(from, to), extra_ns, 0, "link latency added");
+}
+
+/// Two nodes in one word of an event; 255: every node.
+fn linkWord(from: ?NodeId, to: ?NodeId) u64 {
+    return @as(u64, from orelse 255) << 8 | (to orelse 255);
 }
 
 /// `Env.fillDisk`.
@@ -2794,6 +2884,10 @@ fn secVfs(s: *Sim, op: seam.VfsOp, parent: vfs_mod.InodeId, path: []const u8) vo
     const a = s.sec orelse return;
     const swap = a.provider.vfs_op(a.ctx, s.currentNode(), op, parent, path) orelse return;
     s.syncClock();
+    // The attacker is refused nothing.
+    const who = s.vfs.who;
+    defer s.vfs.who = who;
+    s.vfs.who = null;
     switch (swap.kind) {
         .symlink => {
             s.vfs.deleteFile(parent, path) catch return;
@@ -2869,6 +2963,102 @@ pub fn currentProc(s: *const Sim) u8 {
     return s.tasks[s.current].proc;
 }
 
+fn userSlot(node: NodeId, proc: u8) usize {
+    return @as(usize, node) * procs_per_node + proc;
+}
+
+/// Whether owners and permission bits mean something in this run: they
+/// are asked for, and the filesystem has them (NTFS has lists instead,
+/// which are not modelled).
+pub fn modelsPermissions(s: *const Sim) bool {
+    return s.config.permissions and !s.persona.win32Names();
+}
+
+/// The files of `task`'s node are from now on used by its process's user.
+fn enterUser(s: *Sim, task: TaskId) void {
+    if (s.users.len == 0 or !s.modelsPermissions()) return;
+    const t = &s.tasks[task];
+    s.vfs.who = &s.users[userSlot(t.node, t.proc)];
+}
+
+/// `Env.setUser`: the calling task's process runs as `user` from now on.
+pub fn setUser(s: *Sim, user: vfs_mod.User) void {
+    if (s.users.len == 0) @panic("tardis: Env.setUser needs Options.permissions");
+    s.users[userSlot(s.currentNode(), s.currentProc())] = user;
+    s.users_set = true;
+    // Later operations of the process's other tasks depend on it.
+    s.touchGlobal();
+    s.record(.note, user.uid, user.gid, user.umask, "user set");
+}
+
+/// The user the calling task's process runs as.
+pub fn currentUser(s: *const Sim) vfs_mod.User {
+    if (s.users.len == 0) return .{};
+    return s.users[userSlot(s.currentNode(), s.currentProc())];
+}
+
+/// `Env.setFileAttrs`: whose the file at `path` is and its bits, changed
+/// outside the `Io` as if they had always been so: durable at once.
+pub fn setFileAttrs(s: *Sim, path: []const u8, attrs: vfs_mod.Attrs) vfs_mod.Error!void {
+    if (!s.config.permissions) @panic("tardis: Env.setFileAttrs needs Options.permissions");
+    s.syncClock();
+    const ino = try s.lookupUnchecked(path);
+    s.vfs.setAttrs(ino, attrs);
+    s.vfs.commitNames();
+    s.record(.chmod, ino, attrs.mode, @as(u64, attrs.uid) << 32 | attrs.gid, path);
+}
+
+/// `Env.fileAttrs`.
+pub fn fileAttrs(s: *Sim, path: []const u8) vfs_mod.Error!vfs_mod.Attrs {
+    if (!s.config.permissions) @panic("tardis: Env.fileAttrs needs Options.permissions");
+    return s.vfs.inodes[try s.lookupUnchecked(path)].attrs;
+}
+
+/// What the test names, whoever its program runs as.
+fn lookupUnchecked(s: *Sim, path: []const u8) vfs_mod.Error!vfs_mod.InodeId {
+    const who = s.vfs.who;
+    defer s.vfs.who = who;
+    s.vfs.who = null;
+    return s.vfs.lookup(vfs_mod.root_inode, path);
+}
+
+/// The permission bits `std.Io` was given for a file or directory to make.
+/// On a Windows host its type has the read-only attribute and no more.
+fn modeFor(permissions: File.Permissions, default: u12) u12 {
+    if (comptime @hasDecl(File.Permissions, "toMode")) return @truncate(permissions.toMode());
+    // `readOnly` and `setReadOnly` do not compile for Windows in Zig 0.17.
+    if (comptime @hasDecl(File.Permissions, "toAttributes")) if (permissions.toAttributes().READONLY) return default & ~@as(u12, 0o222);
+    return default;
+}
+
+/// What a stat says of the bits: with the file's type, as `std.Io` gives
+/// it on Linux; on a Windows host, whether anyone may write it.
+fn permissionsOf(s: *Sim, ino: vfs_mod.InodeId) File.Permissions {
+    const i = &s.vfs.inodes[ino];
+    if (!s.modelsPermissions()) return if (i.kind == .dir) .default_dir else .default_file;
+    if (comptime @hasDecl(File.Permissions, "fromMode")) return .fromMode(@intCast(typeBits(i.kind) | @as(u32, i.attrs.mode)));
+    if (comptime @hasDecl(File.Permissions, "toAttributes")) {
+        const attributes: std.os.windows.FILE.ATTRIBUTE = .{ .READONLY = i.attrs.mode & 0o222 == 0 };
+        return @fromBackingInt(@as(u32, @bitCast(attributes)));
+    }
+    return .default_file;
+}
+
+/// The type of a file as `st_mode` has it.
+pub fn typeBits(kind: vfs_mod.Kind) u32 {
+    return switch (kind) {
+        .dir => 0o040000,
+        .symlink => 0o120000,
+        .file, .free => 0o100000,
+    };
+}
+
+pub const Services = struct {
+    ctx: *anyopaque,
+    /// `number`: the process that was killed; null if the node crashed.
+    f: *const fn (ctx: *anyopaque, node: NodeId, number: ?u8) anyerror!void,
+};
+
 /// Processes a node may have in one run, its own (0) among them.
 pub const procs_per_node = 16;
 
@@ -2884,6 +3074,8 @@ pub fn spawnProcess(s: *Sim, node: NodeId, start: *const fn (context: *const any
     if (!fitsBuffer(context.len, context_alignment)) return error.ConcurrencyUnavailable;
     const id = s.spawn(.{ .daemon = start }, context, null, 0) orelse return error.ConcurrencyUnavailable;
     s.procs_next[node] = proc + 1;
+    // A program is its starter's user's.
+    if (s.users.len != 0) s.users[userSlot(node, proc)] = s.users[userSlot(s.currentNode(), s.currentProc())];
     s.tasks[id].node = node;
     s.tasks[id].proc = proc;
     s.tasks[id].daemon = true;
@@ -2899,6 +3091,16 @@ pub fn spawnProcess(s: *Sim, node: NodeId, start: *const fn (context: *const any
 pub fn processAlive(s: *const Sim, node: NodeId, proc: u8) bool {
     for (s.tasks) |*t| {
         if (t.state == .free or t.state == .finished) continue;
+        if (t.node == node and t.proc == proc) return true;
+    }
+    return false;
+}
+
+/// Whether process `proc` of `node` runs: a task of it has not finished,
+/// not counting its exit after a kill.
+pub fn processRuns(s: *const Sim, node: NodeId, proc: u8) bool {
+    for (s.tasks) |*t| {
+        if (t.state == .free or t.state == .finished or t.reaper) continue;
         if (t.node == node and t.proc == proc) return true;
     }
     return false;
@@ -2975,7 +3177,7 @@ fn endProcess(s: *Sim) void {
     }
     for (s.net.sockets, 0..) |*k, i| {
         if (k.kind == .free or k.node != node or k.proc != proc) continue;
-        netClose(ctx, &.{.{ .handle = toHandle(s.net.encode(@intCast(i))), .address = ip4(@splat(0), 0) }});
+        netClose(ctx, &.{.{ .handle = toHandle(s.net.encode(@intCast(i))), .address = .{ .ip4 = .unspecified(0) } }});
     }
     for (0..pipe_mod.pipes_max) |i| {
         inline for (.{ .read, .write }) |end| {
@@ -3905,11 +4107,10 @@ fn streamPeer(s: *Sim, handle: ionet.Socket.Handle) Peer {
 fn datagramPeer(s: *Sim, handle: ionet.Socket.Handle, messages: []const ionet.OutgoingMessage) Peer {
     const slot = s.dgramSlot(handle) orelse return no_peer;
     if (messages.len == 0) return no_peer;
-    const a = switch (messages[0].address.*) {
-        .ip4 => |a| a,
-        .ip6 => return no_peer,
-    };
-    return .{ .node = s.net.nodeOf(s.net.sockets[slot].node, a.bytes), .port = a.port };
+    const a = messages[0].address.*;
+    if (a == .ip6 and !s.config.net.ipv6) return no_peer;
+    const to = s.net.destination(s.net.sockets[slot].node, a);
+    return .{ .node = if (to) |d| d.node else null, .port = a.getPort() };
 }
 
 /// A network operation: a rule's delay now, then a rule's failure.
@@ -4459,7 +4660,7 @@ fn makeStat(s: *Sim, ino: vfs_mod.InodeId) File.Stat {
         .inode = intOrVoid(File.INode, @as(u64, ino) + 1),
         .nlink = intOrVoid(File.NLink, i.cur_links),
         .size = if (is_dir) 0 else i.cur_len_bytes,
-        .permissions = if (is_dir) .default_dir else .default_file,
+        .permissions = s.permissionsOf(ino),
         .kind = fileKind(i.kind),
         .atime = null,
         .mtime = t,
@@ -4510,6 +4711,9 @@ const vtable: Io.VTable = blk: {
     v.dirSetPermissions = dirSetPermissions;
     v.dirSetFilePermissions = dirSetFilePermissions;
     v.fileSetPermissions = fileSetPermissions;
+    v.dirSetOwner = dirSetOwner;
+    v.dirSetFileOwner = dirSetFileOwner;
+    v.fileSetOwner = fileSetOwner;
     v.fileStat = fileStat;
     v.fileLength = fileLength;
     v.fileClose = fileClose;
@@ -5012,7 +5216,6 @@ fn randomSecure(userdata: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
 
 const dirCreateDir = expecting(dirCreateDirRaw);
 fn dirCreateDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions) Dir.CreateDirError!void {
-    _ = permissions;
     const s = fromUserdata(userdata);
     const E = Dir.CreateDirError;
     try s.enter(E);
@@ -5021,13 +5224,12 @@ fn dirCreateDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permis
     if (s.injected(E, .metadata)) |e| return e;
     if (s.noSpace(E, dir, sub_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
-    _ = s.vfs.makeDir(parent, sub_path) catch |err| return vfsError(E, err);
+    _ = s.vfs.makeDirAs(parent, sub_path, modeFor(permissions, 0o777)) catch |err| return vfsError(E, err);
     s.record(.mkdir, 0, 0, 0, sub_path);
 }
 
 const dirCreateDirPath = expecting(dirCreateDirPathRaw);
 fn dirCreateDirPathRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions) Dir.CreateDirPathError!Dir.CreatePathStatus {
-    _ = permissions;
     const s = fromUserdata(userdata);
     const E = Dir.CreateDirPathError;
     try s.enter(E);
@@ -5036,7 +5238,7 @@ fn dirCreateDirPathRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, pe
     if (s.injected(E, .metadata)) |e| return e;
     if (s.noSpace(E, dir, sub_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
-    const r = s.vfs.makePath(parent, sub_path) catch |err| return vfsError(E, err);
+    const r = s.vfs.makePathAs(parent, sub_path, modeFor(permissions, 0o777), false) catch |err| return vfsError(E, err);
     s.record(.mkdir, 1, 0, 0, sub_path);
     return switch (r.status) {
         .existed => .existed,
@@ -5046,8 +5248,6 @@ fn dirCreateDirPathRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, pe
 
 const dirCreateDirPathOpen = expecting(dirCreateDirPathOpenRaw);
 fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: Dir.Permissions, options: Dir.OpenOptions) Dir.CreateDirPathOpenError!Dir {
-    _ = permissions;
-    _ = options;
     const s = fromUserdata(userdata);
     const E = Dir.CreateDirPathOpenError;
     try s.enter(E);
@@ -5056,13 +5256,14 @@ fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8
     if (s.injected(E, .metadata)) |e| return e;
     if (s.noSpace(E, dir, sub_path, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
-    const r = s.vfs.makePath(parent, sub_path) catch |err| return vfsError(E, err);
+    const r = s.vfs.makePathAs(parent, sub_path, modeFor(permissions, 0o777), true) catch |err| return vfsError(E, err);
     // The directories are made and the open is refused, as `mkdir` and
     // then `open` at the limit.
     if (s.resourceFault(E, "ProcessFdQuotaExceeded", s.config.faults.fd_quota_ppm, .open)) |e| {
         s.record(.mkdir, 1, 0, 0, sub_path);
         return e;
     }
+    if (options.iterate) s.vfs.need(r.inode, .{ .read = true }) catch |err| return vfsError(E, err);
     const h = s.openHandle(r.inode, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.mkdir, 2, h, 0, sub_path);
@@ -5071,7 +5272,6 @@ fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8
 
 const dirOpenDir = expecting(dirOpenDirRaw);
 fn dirOpenDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
-    _ = options;
     const s = fromUserdata(userdata);
     const E = Dir.OpenError;
     try s.enter(E);
@@ -5080,6 +5280,8 @@ fn dirOpenDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options:
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
     if (s.vfs.inodes[ino].kind != .dir) return vfsError(E, error.NotDir);
+    // Listed, it must be readable; to be only gone through (`O_PATH`), not.
+    if (options.iterate) s.vfs.need(ino, .{ .read = true }) catch |err| return vfsError(E, err);
     const h = s.openHandle(ino, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, 1, 0, sub_path);
@@ -5117,25 +5319,27 @@ fn dirStatFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
 
 const dirAccess = expecting(dirAccessRaw);
 fn dirAccessRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.AccessOptions) Dir.AccessError!void {
-    _ = options;
     const s = fromUserdata(userdata);
     const E = Dir.AccessError;
     try s.enter(E);
     if (s.rulesAtPath(E, .stat, dir, sub_path)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
     s.secVfs(.access, parent, sub_path);
-    _ = s.vfs.lookup(parent, sub_path) catch |err| switch (err) {
+    const ino = s.vfs.lookup(parent, sub_path) catch |err| switch (err) {
         // `access` has no "not a directory": std reports a path through
         // a file as not found (differential test, `diff_fs_test.zig`).
         error.NotDir => return error.FileNotFound,
         else => return vfsError(E, err),
     };
+    s.vfs.need(ino, .{ .read = options.read, .write = options.write, .execute = options.execute }) catch |err| return vfsError(E, err);
 }
 
 const dirCreateFile = expecting(dirCreateFileRaw);
 fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileOptions) File.OpenError!File {
     const s = fromUserdata(userdata);
     const E = File.OpenError;
+    const want: vfs_mod.Want = s.create_want orelse .{ .read = options.read, .write = true };
+    s.create_want = null;
     try s.enter(E);
     s.syncClock();
     if (s.rulesAtPath(E, .create, dir, sub_path)) |e| return e;
@@ -5148,7 +5352,7 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     const lock_first = options.lock != .none and s.vfs.persona.locksInOpen();
     // No file is made or truncated by a create that cannot open it.
     s.vfs.handlesFree(1) catch |err| return vfsError(E, err);
-    const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate and !lock_first }) catch |err|
+    const ino = s.vfs.createFile(parent, sub_path, .{ .exclusive = options.exclusive, .truncate = options.truncate and !lock_first, .mode = modeFor(options.permissions, 0o666), .want = want }) catch |err|
         return vfsError(E, err);
     const h = s.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
@@ -5181,6 +5385,7 @@ fn dirOpenFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
     const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
     const is_dir = s.vfs.inodes[ino].kind == .dir;
     if (is_dir and (!options.allow_directory or options.mode != .read_only)) return vfsError(E, error.IsDir);
+    if (!options.path_only) s.vfs.need(ino, .{ .read = options.mode != .write_only, .write = options.mode != .read_only }) catch |err| return vfsError(E, err);
     const h = s.openHandle(ino, options.mode != .write_only, options.mode != .read_only) catch |err|
         return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
@@ -5277,39 +5482,95 @@ fn dirRenameRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []const u8, n
     s.record(.rename, 0, 0, 0, old_sub_path);
 }
 
-// Permissions are accepted but not modelled: the target must exist, and the
-// call is traced, so code that sets modes (private files, `+x`) runs.
+// Owners and permission bits. Without `Options.permissions` a change of
+// them is accepted and changes nothing: the target must exist, and the call
+// is traced, so code that sets modes (private files, `+x`) runs.
+
+fn changeMode(s: *Sim, comptime E: type, ino: vfs_mod.InodeId, permissions: File.Permissions, label: []const u8) E!void {
+    if (!s.modelsPermissions()) return s.record(.chmod, ino, 0, 0, label);
+    s.syncClock();
+    s.vfs.changeMode(ino, modeFor(permissions, s.vfs.inodes[ino].attrs.mode | 0o200)) catch |err| return vfsError(E, err);
+    s.record(.chmod, ino, s.vfs.inodes[ino].attrs.mode, 1, label);
+}
+
+fn changeOwner(s: *Sim, comptime E: type, ino: vfs_mod.InodeId, owner: ?File.Uid, group: ?File.Gid, label: []const u8) E!void {
+    if (!s.modelsPermissions()) return s.record(.chmod, ino, 0, 0, label);
+    s.syncClock();
+    s.vfs.changeOwner(ino, idOf(owner), idOf(group)) catch |err| return vfsError(E, err);
+    const a = s.vfs.inodes[ino].attrs;
+    s.record(.chmod, ino, a.uid, @as(u64, 2) << 32 | a.gid, label);
+}
+
+/// A user's or group's number, on hosts that have them.
+fn idOf(id: anytype) ?u32 {
+    const v = id orelse return null;
+    return if (@typeInfo(@TypeOf(v)) == .int) @intCast(v) else null;
+}
 
 fn dirSetPermissions(userdata: ?*anyopaque, dir: Dir, permissions: Dir.Permissions) Dir.SetPermissionsError!void {
-    _ = permissions;
     const s = fromUserdata(userdata);
     const E = Dir.SetPermissionsError;
     try s.enter(E);
     const ino = s.dirInode(dir) catch |err| return vfsError(E, err);
-    s.record(.chmod, ino, 0, 0, "");
+    try s.changeMode(E, ino, permissions, "");
 }
 
 const dirSetFilePermissions = expecting(dirSetFilePermissionsRaw);
 fn dirSetFilePermissionsRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, permissions: File.Permissions, options: Dir.SetFilePermissionsOptions) Dir.SetFilePermissionsError!void {
-    _ = permissions;
-    _ = options;
     const s = fromUserdata(userdata);
     const E = Dir.SetFilePermissionsError;
     try s.enter(E);
     if (s.rulesAtPath(E, .chmod, dir, sub_path)) |e| return e;
     if (s.injected(E, .metadata)) |e| return e;
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
-    const ino = s.vfs.lookup(parent, sub_path) catch |err| return vfsError(E, err);
-    s.record(.chmod, ino, 0, 0, sub_path);
+    const follow = options.follow_symlinks or !s.modelsPermissions();
+    const ino = s.vfs.lookupEx(parent, sub_path, follow) catch |err| switch (err) {
+        // std has no "not a directory" here: not found, as for `access`.
+        error.NotDir => return error.FileNotFound,
+        else => return vfsError(E, err),
+    };
+    // A link has no bits of its own to change.
+    if (s.vfs.inodes[ino].kind == .symlink) return vfsError(E, error.OperationUnsupported);
+    try s.changeMode(E, ino, permissions, sub_path);
 }
 
 fn fileSetPermissions(userdata: ?*anyopaque, file: File, permissions: File.Permissions) File.SetPermissionsError!void {
-    _ = permissions;
     const s = fromUserdata(userdata);
     const E = File.SetPermissionsError;
     try s.enter(E);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
-    s.record(.chmod, h.inode, 0, 0, "");
+    try s.changeMode(E, h.inode, permissions, "");
+}
+
+fn dirSetOwner(userdata: ?*anyopaque, dir: Dir, owner: ?File.Uid, group: ?File.Gid) Dir.SetOwnerError!void {
+    const s = fromUserdata(userdata);
+    const E = Dir.SetOwnerError;
+    try s.enter(E);
+    const ino = s.dirInode(dir) catch |err| return vfsError(E, err);
+    try s.changeOwner(E, ino, owner, group, "");
+}
+
+const dirSetFileOwner = expecting(dirSetFileOwnerRaw);
+fn dirSetFileOwnerRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, owner: ?File.Uid, group: ?File.Gid, options: Dir.SetFileOwnerOptions) Dir.SetFileOwnerError!void {
+    const s = fromUserdata(userdata);
+    const E = Dir.SetFileOwnerError;
+    try s.enter(E);
+    if (s.rulesAtPath(E, .chmod, dir, sub_path)) |e| return e;
+    if (s.injected(E, .metadata)) |e| return e;
+    const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
+    const ino = s.vfs.lookupEx(parent, sub_path, options.follow_symlinks) catch |err| switch (err) {
+        error.NotDir => return error.FileNotFound,
+        else => return vfsError(E, err),
+    };
+    try s.changeOwner(E, ino, owner, group, sub_path);
+}
+
+fn fileSetOwner(userdata: ?*anyopaque, file: File, owner: ?File.Uid, group: ?File.Gid) File.SetOwnerError!void {
+    const s = fromUserdata(userdata);
+    const E = File.SetOwnerError;
+    try s.enter(E);
+    const h = s.fileHandle(file) catch |err| return vfsError(E, err);
+    try s.changeOwner(E, h.inode, owner, group, "");
 }
 
 /// Like `dirRename`, but fails with `error.PathAlreadyExists` instead of
@@ -5378,7 +5639,7 @@ fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8,
     var name_value = s.decider.next(.random);
     while (true) : (name_value +%= 1) {
         const name = std.fmt.hex(name_value);
-        const ino = s.vfs.createFile(parent, &name, .{ .exclusive = true, .truncate = false }) catch |err| switch (err) {
+        const ino = s.vfs.createFile(parent, &name, .{ .exclusive = true, .truncate = false, .mode = modeFor(options.permissions, 0o666) }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return vfsError(E, err),
         };
@@ -5897,15 +6158,61 @@ fn lockViolation(s: *Sim, file: File) bool {
 
 // --- network ---------------------------------------------------------------
 
-fn ip4(bytes: [4]u8, port: u16) ionet.IpAddress {
-    return .{ .ip4 = .{ .bytes = bytes, .port = port } };
+const NetStack = net_mod.Stack;
+
+/// The socket `bind` or `listen` makes for `address` on the current node.
+/// `v6_only`: null for what the system does by default.
+fn stackFor(s: *Sim, address: ionet.IpAddress, v6_only: ?bool) error{ AddressFamilyUnsupported, AddressUnavailable }!NetStack {
+    if (address == .ip6 and !s.config.net.ipv6) return error.AddressFamilyUnsupported;
+    return net_mod.Net.stackOf(s.currentNode(), address, v6_only orelse s.v6OnlyByDefault()) orelse error.AddressUnavailable;
 }
 
-/// Sleeps for one modeled one-way network latency (not cancelable).
-fn netDelay(s: *Sim) void {
-    const o = s.config.net;
-    const d = s.decider.latency(.net, s.now_ns, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
-    if (d > 0) s.sleepUntil(s.now_ns + d, false);
+/// Whether an IPv6 socket is `IPV6_V6ONLY` unless told otherwise: Windows
+/// and FreeBSD have it so, Linux and macOS do not.
+pub fn v6OnlyByDefault(s: *const Sim) bool {
+    if (s.config.emulate_syscalls) return false; // the code is a Linux program
+    return s.persona == .windows_ntfs or s.persona == .freebsd_zfs;
+}
+
+/// No host at all: `0.0.0.0` or `::`, or IPv4's as an IPv6 socket has it.
+fn unspecifiedHost(address: ionet.IpAddress) bool {
+    return switch (address) {
+        .ip4 => |a| std.mem.allEqual(u8, &a.bytes, 0),
+        .ip6 => |a| std.mem.allEqual(u8, if (net_mod.Net.mapped(a.bytes) != null) a.bytes[12..] else &a.bytes, 0),
+    };
+}
+
+/// Where a socket of `stack` on `node` sends what is for `address`.
+fn destinationFrom(s: *Sim, node: NodeId, stack: NetStack, address: ionet.IpAddress) error{ AddressFamilyUnsupported, NetworkUnreachable }!net_mod.Destination {
+    if (address == .ip6 and (!stack.v6 or !s.config.net.ipv6)) return error.AddressFamilyUnsupported;
+    const to = s.net.destination(node, address) orelse return error.NetworkUnreachable;
+    // `0.0.0.0` and `::` are the machine itself everywhere but on Windows,
+    // which refuses them.
+    if (s.persona == .windows_ntfs and !s.config.emulate_syscalls and unspecifiedHost(address)) return error.NetworkUnreachable;
+    // From a loopback address nothing leaves the machine (Linux: `EINVAL`).
+    if (to.node != node and stack.fromLoopback(to)) return error.NetworkUnreachable;
+    if (!stack.v6) return to;
+    // Linux: an IPv6-only socket has no way to an IPv4 address, and one
+    // bound to an IPv4 address none to IPv6.
+    if (!to.wire6 and stack.v6_only) return error.NetworkUnreachable;
+    if (to.wire6 and !stack.takes6) return error.AddressFamilyUnsupported;
+    return to;
+}
+
+/// Sleeps for one modeled one-way network latency, `from` to `to` (not
+/// cancelable).
+fn netDelay(s: *Sim, from: NodeId, to: NodeId) void {
+    const d = s.net.drawLatency(&s.decider, s.config.net, s.now_ns, from, to);
+    if (d > 0) s.sleepUntil(s.now_ns +| d, false);
+}
+
+/// The same for a packet of a handshake: the caller may be canceled while
+/// it is on its way, and gives up at `deadline`.
+fn handshakeDelay(s: *Sim, from: NodeId, to: NodeId, deadline: u64) error{ Canceled, Timeout }!void {
+    const at = s.now_ns +| s.net.drawLatency(&s.decider, s.config.net, s.now_ns, from, to);
+    if (at > s.now_ns) s.sleepUntil(@max(s.now_ns, @min(at, deadline)), true);
+    try s.cancelPoint();
+    if (at > deadline) return error.Timeout;
 }
 
 fn netFaultError(comptime E: type, f: net_mod.Fault) E {
@@ -5931,25 +6238,27 @@ fn streamSlot(s: *Sim, handle: ionet.Socket.Handle) ?u16 {
 }
 
 fn netListenIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: ionet.IpAddress.ListenOptions) ionet.IpAddress.ListenError!ionet.Socket {
-    const s = fromUserdata(userdata);
+    return fromUserdata(userdata).listenStream(address, options, null);
+}
+
+/// `v6_only` as `stackFor`.
+pub fn listenStream(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddress.ListenOptions, v6_only: ?bool) ionet.IpAddress.ListenError!ionet.Socket {
     const E = ionet.IpAddress.ListenError;
     try s.enter(E);
     s.secCapability(.net_listen, &.{});
     if (options.mode != .stream) return error.SocketModeUnsupported;
     if (options.protocol != .tcp) return error.ProtocolUnsupportedByAddressFamily;
-    const a = switch (address.*) {
-        .ip4 => |a| a,
-        .ip6 => return error.AddressFamilyUnsupported,
-    };
+    const stack = try s.stackFor(address.*, v6_only);
     const node = s.currentNode();
-    if (!net_mod.Net.isLocal(node, a.bytes)) return error.AddressUnavailable;
-    const port = if (a.port == 0) s.net.ephemeralPort(node, false) orelse return error.AddressInUse else a.port;
+    var here = address.*;
+    if (here.getPort() == 0) here.setPort(s.net.ephemeralPort(node, false, stack) orelse return error.AddressInUse);
+    const port = here.getPort();
     if (s.descriptorsFree(E, 1)) |e| return e;
-    const slot = try s.net.listen(node, port, options.kernel_backlog);
+    const slot = try s.net.listen(node, port, options.kernel_backlog, stack);
     s.net.sockets[slot].proc = s.opener();
     const v = s.net.encode(slot);
     s.record(.net_listen, node, port, v, "");
-    return .{ .handle = toHandle(v), .address = ip4(a.bytes, port) };
+    return .{ .handle = toHandle(v), .address = here };
 }
 
 const netAccept = expecting(netAcceptRaw);
@@ -5977,8 +6286,7 @@ fn netAcceptRaw(userdata: ?*anyopaque, server: ionet.Socket.Handle, options: ion
             ss.proc = s.opener();
             const v = s.net.encode(sv);
             s.record(.net_accept, ss.node, ss.peer_node, v, "");
-            const from: [4]u8 = if (ss.loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(ss.peer_node);
-            return .{ .handle = toHandle(v), .address = ip4(from, ss.peer_port) };
+            return .{ .handle = toHandle(v), .address = net_mod.Net.name(ss.stack.v6, ss.wire6, ss.loopback, ss.peer_node, ss.peer_port) };
         }
         s.block(.net, null, true);
         try s.cancelPoint();
@@ -5989,7 +6297,15 @@ fn netConnectIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options:
     const s = fromUserdata(userdata);
     const E = ionet.IpAddress.ConnectError;
     try s.enter(E);
-    return s.connectStream(address, options, null);
+    return s.connectStream(address, options, null, false);
+}
+
+/// `netConnectIp` for a non-blocking `connect` of system-call mode, whose
+/// attempt is made in the call when the way is open: `options.timeout`
+/// bounds the wait for the way, not the handshake.
+pub fn connectNow(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddress.ConnectOptions) ionet.IpAddress.ConnectError!ionet.Socket {
+    try s.enter(ionet.IpAddress.ConnectError);
+    return s.connectStream(address, options, null, true);
 }
 
 // --- stream sockets of system-call mode (`sysnet.zig`) ---------------------
@@ -6114,22 +6430,20 @@ pub fn streamResetIsPipe(s: *Sim, handle: ionet.Socket.Handle) bool {
 }
 
 /// `bind` of a stream socket: reserves the port (an ephemeral one for 0).
-pub fn bindStream(s: *Sim, address: ionet.IpAddress) ionet.IpAddress.BindError!ionet.Socket {
+pub fn bindStream(s: *Sim, address: ionet.IpAddress, v6_only: ?bool) ionet.IpAddress.BindError!ionet.Socket {
     const E = ionet.IpAddress.BindError;
     try s.enter(E);
     s.secCapability(.net_listen, &.{});
-    const a = switch (address) {
-        .ip4 => |a| a,
-        .ip6 => return error.AddressFamilyUnsupported,
-    };
+    const stack = try s.stackFor(address, v6_only);
     const node = s.currentNode();
-    if (!net_mod.Net.isLocal(node, a.bytes)) return error.AddressUnavailable;
-    const port = if (a.port == 0) s.net.ephemeralPort(node, false) orelse return error.AddressInUse else a.port;
+    var here = address;
+    if (here.getPort() == 0) here.setPort(s.net.ephemeralPort(node, false, stack) orelse return error.AddressInUse);
+    const port = here.getPort();
     if (s.descriptorsFree(E, 1)) |e| return e;
-    const slot = try s.net.bindStream(node, port);
+    const slot = try s.net.bindStream(node, port, stack);
     const v = s.net.encode(slot);
     s.record(.net_bind, node, port, v, "stream");
-    return .{ .handle = toHandle(v), .address = ip4(a.bytes, port) };
+    return .{ .handle = toHandle(v), .address = here };
 }
 
 /// `listen` of a bound stream socket, on its port.
@@ -6143,19 +6457,20 @@ pub fn listenBound(s: *Sim, handle: ionet.Socket.Handle, backlog: u31) ionet.IpA
 }
 
 /// `connect` of a bound stream socket: the connection takes its port.
-/// `timeout` as `ConnectOptions.timeout`: none for the model's own.
-pub fn connectFrom(s: *Sim, handle: ionet.Socket.Handle, address: ionet.IpAddress, timeout: Io.Timeout) ionet.IpAddress.ConnectError!ionet.Socket {
+/// `timeout` as `ConnectOptions.timeout`: none for the model's own;
+/// `in_call` as `connectNow`.
+pub fn connectFrom(s: *Sim, handle: ionet.Socket.Handle, address: ionet.IpAddress, timeout: Io.Timeout, in_call: bool) ionet.IpAddress.ConnectError!ionet.Socket {
     const E = ionet.IpAddress.ConnectError;
     try s.enter(E);
     const slot = s.net.decode(handleValue(handle)) catch return error.Unexpected;
     if (s.net.sockets[slot].kind != .bound) return error.Unexpected;
-    return s.connectStream(&address, .{ .mode = .stream, .timeout = timeout }, slot);
+    return s.connectStream(&address, .{ .mode = .stream, .timeout = timeout }, slot, in_call);
 }
 
 /// `from`: a bound socket whose port the connection takes, and whose
 /// reservation it then replaces.
 const connectStream = expecting(connectStreamRaw);
-fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddress.ConnectOptions, from: ?u16) ionet.IpAddress.ConnectError!ionet.Socket {
+fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpAddress.ConnectOptions, from: ?u16, in_call: bool) ionet.IpAddress.ConnectError!ionet.Socket {
     const E = ionet.IpAddress.ConnectError;
     // The bound socket by its handle, generation and all: it may be closed
     // and its slot reused while the SYN is out.
@@ -6163,12 +6478,10 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
     s.secCapability(.net_connect, &.{});
     if (options.mode != .stream) return error.SocketModeUnsupported;
     if (options.protocol) |p| if (p != .tcp) return error.ProtocolUnsupportedByAddressFamily;
-    const a = switch (address.*) {
-        .ip4 => |a| a,
-        .ip6 => return error.AddressFamilyUnsupported,
-    };
+    const stack: NetStack = if (from) |b| s.net.sockets[b].stack else .{ .v6 = address.* == .ip6, .v6_only = s.v6OnlyByDefault(), .takes6 = true };
     const src = s.currentNode();
-    const dst = s.net.nodeOf(src, a.bytes) orelse return error.NetworkUnreachable;
+    const a = try s.destinationFrom(src, stack, address.*);
+    const dst = a.node;
     // A connect a rule or a fault ends here chose no port: none is shown
     // for it (`getsockname` in system-call mode), not an earlier one's.
     if (s.rulesAtNet(E, .connect, dst, a.port, true)) |e| {
@@ -6188,7 +6501,7 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
     s.record(.net_connect, src, dst, a.port, "syn");
     // The SYN and SYN-ACK need both directions; retransmits continue until
     // the link heals or the deadline passes.
-    while (!s.net.reachable(src, dst) or !s.net.reachable(dst, src)) {
+    while (!s.net.reachable(src, dst, a.wire6) or !s.net.reachable(dst, src, a.wire6)) {
         if (s.now_ns >= deadline) {
             s.record(.net_connect, src, dst, a.port, "timeout");
             return error.Timeout;
@@ -6196,16 +6509,18 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
         s.block(.net, deadline, true);
         try s.cancelPoint();
     }
-    s.netDelay(); // SYN
+    const by = if (in_call) s.now_ns +| s.config.net.connect_timeout_ns else deadline;
+    s.last_connect_port = 0;
+    try s.handshakeDelay(src, dst, by); // SYN
     // A bound socket closed while the SYN was out: its port is no longer its.
     if (bound_value) |v| {
         const b = s.net.decode(v) catch return error.Canceled;
         if (b != from.? or s.net.sockets[b].kind != .bound) return error.Canceled;
     }
-    const port = if (from) |b| s.net.sockets[b].local_port else s.net.ephemeralPort(src, false) orelse return error.AddressUnavailable;
+    const port = if (from) |b| s.net.sockets[b].local_port else s.net.ephemeralPort(src, false, .{ .takes4 = !a.wire6, .takes6 = a.wire6 }) orelse return error.AddressUnavailable;
     s.last_connect_port = port;
-    const listener = s.net.findListener(dst, a.port) orelse {
-        s.netDelay(); // RST
+    const listener = s.net.findListener(a) orelse {
+        try s.handshakeDelay(dst, src, by); // RST
         s.record(.net_connect, src, dst, a.port, "refused");
         return error.ConnectionRefused;
     };
@@ -6215,9 +6530,9 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
         s.last_connect_port = 0;
         return e;
     };
-    const c = s.net.establish(src, port, listener) catch |err| switch (err) {
+    const c = s.net.establish(src, port, listener, stack.v6, a.wire6) catch |err| switch (err) {
         error.ConnectionRefused => {
-            s.netDelay();
+            try s.handshakeDelay(dst, src, by);
             s.record(.net_connect, src, dst, a.port, "backlog full");
             return error.ConnectionRefused;
         },
@@ -6229,17 +6544,25 @@ fn connectStreamRaw(s: *Sim, address: *const ionet.IpAddress, options: ionet.IpA
     // Until the call returns no descriptor has it, in system-call mode
     // either: the process's exit closes it if the process is killed before.
     s.net.sockets[c].proc = s.currentProc();
-    const loopback = a.bytes[0] == 127;
-    s.net.sockets[c].loopback = loopback;
-    s.net.sockets[s.net.sockets[c].peer].loopback = loopback;
+    const from_loopback = stack.fromLoopback(a);
+    const far = &s.net.sockets[s.net.sockets[c].peer];
+    s.net.sockets[c].loopback = a.loopback;
+    s.net.sockets[c].stack.at = if (from_loopback) .loopback else .own;
+    far.loopback = from_loopback;
+    far.stack.at = if (a.loopback) .loopback else .own;
     s.netWakeAll(); // acceptors
     const v = s.net.encode(c);
-    s.netDelay(); // SYN-ACK
+    s.handshakeDelay(dst, src, by) catch |err| { // SYN-ACK
+        if (s.net.decode(v)) |k| s.net.abandon(k, s.now_ns, &s.decider, s.config.net) else |_| {}
+        s.netWakeAll();
+        s.record(.net_connect, src, dst, a.port, "given up");
+        return err;
+    };
     if (s.net.decode(v)) |k| {
         s.net.sockets[k].proc = s.opener();
     } else |_| {} // the node crashed meanwhile
     s.record(.net_connect, src, dst, v, "established");
-    return .{ .handle = toHandle(v), .address = ip4(if (loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(src), port) };
+    return .{ .handle = toHandle(v), .address = net_mod.Net.name(stack.v6, a.wire6, from_loopback, src, port) };
 }
 
 fn netClose(userdata: ?*anyopaque, sockets: []const ionet.Socket) void {
@@ -6287,28 +6610,36 @@ fn netLookupRaw(userdata: ?*anyopaque, host: ionet.HostName, resolved: *Io.Queue
     s.maybeYield();
     const name = host.bytes;
     if (s.rulesAtLookup(ionet.HostName.LookupError, name)) |e| return e;
-    const found: ?[4]u8 = blk: {
-        if (std.ascii.eqlIgnoreCase(name, "localhost")) break :blk .{ 127, 0, 0, 1 };
+    const localhost = std.ascii.eqlIgnoreCase(name, "localhost");
+    const found: ?NodeId = blk: {
+        if (localhost) break :blk s.currentNode();
         for (s.hosts[0..s.hosts_len]) |*h| {
-            if (std.ascii.eqlIgnoreCase(name, h.name[0..h.name_len])) break :blk net_mod.Net.nodeAddress(h.node);
+            if (std.ascii.eqlIgnoreCase(name, h.name[0..h.name_len])) break :blk h.node;
         }
         if (name.len > 4 and std.ascii.eqlIgnoreCase(name[0..4], "node")) {
             const n = std.fmt.parseInt(u8, name[4..], 10) catch break :blk null;
-            if (n < s.nodes.len) break :blk net_mod.Net.nodeAddress(n);
+            if (n < s.nodes.len) break :blk n;
         }
         break :blk null;
     };
-    const bytes = found orelse {
+    const node = found orelse {
         s.record(.note, 0, 0, 0, "dns: unknown host");
         return error.UnknownHostName;
     };
-    if (options.family == .ip6) return error.NoAddressReturned;
-    s.netDelay(); // query
-    s.netDelay(); // answer
-    resolved.putOne(sio, .{ .address = ip4(bytes, options.port) }) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.Closed => unreachable,
-    };
+    if (options.family == .ip6 and !s.config.net.ipv6) return error.NoAddressReturned;
+    s.netDelay(s.currentNode(), s.currentNode()); // query
+    s.netDelay(s.currentNode(), s.currentNode()); // answer
+    // An address of each kind, either first: resolvers differ, and one has
+    // its own order for each pair of addresses (RFC 6724).
+    const six_first = s.config.net.ipv6 and s.decider.boolean(.net);
+    for ([_]bool{ six_first, !six_first }) |six| {
+        if (six and !s.config.net.ipv6) continue;
+        if (options.family) |f| if ((f == .ip6) != six) continue;
+        resolved.putOne(sio, .{ .address = net_mod.Net.name(false, six, localhost, node, options.port) }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => unreachable,
+        };
+    }
     var canonical = host;
     if (options.canonical_name_buffer) |buf| {
         @memcpy(buf[0..name.len], name);
@@ -6522,7 +6853,8 @@ fn netWriteStep(s: *Sim, op: Io.Operation.NetWrite) ?Io.Operation.NetWrite.Resul
         .peer_gone => {
             // The bytes vanish; the peer answers with RST a round trip
             // later, after its FIN.
-            s.net.resetFromPeer(slot, s.now_ns + 2 * s.config.net.latency_min_ns);
+            const sock = &s.net.sockets[slot];
+            s.net.resetFromPeer(slot, s.now_ns +| s.net.leastLatency(s.config.net, sock.node, sock.peer_node) +| s.net.leastLatency(s.config.net, sock.peer_node, sock.node));
             s.record(.net_write, slot, total, 1, "peer closed");
             return total;
         },
@@ -6568,38 +6900,98 @@ pub fn datagramsArrived(s: *Sim, handle: ionet.Socket.Handle) u32 {
     return s.net.datagramsArrived(slot, s.now_ns);
 }
 
-/// Drops the arrived datagrams not from `from` (port 0: any port): a
-/// connected socket's filter, which Linux applies on arrival.
-pub fn dropDatagramsNotFrom(s: *Sim, handle: ionet.Socket.Handle, from: ionet.IpAddress) void {
+/// Whether `seg`, at a socket of `stack`, came from `from` (port 0: any).
+fn datagramFrom(stack: NetStack, seg: net_mod.Segment, from: ionet.IpAddress) bool {
+    var at = from;
+    if (at.getPort() == 0) at.setPort(seg.src_port);
+    return at.eql(&net_mod.Net.name(stack.v6, seg.wire6, seg.from_loopback, seg.src_node, seg.src_port));
+}
+
+/// Records, for the datagrams that have arrived, that the socket asked for
+/// `IP_PKTINFO` (`before`) until now, when that changes.
+pub fn infoChanges(s: *Sim, handle: ionet.Socket.Handle, before: bool) void {
     const slot = s.dgramSlot(handle) orelse return;
-    const f = switch (from) {
-        .ip4 => |x| x,
-        .ip6 => return,
-    };
+    const sock = &s.net.sockets[slot];
+    for (sock.segs[0..sock.seg_len]) |*seg| {
+        if (seg.deliver_at <= s.now_ns and seg.asked_info == null) seg.asked_info = before;
+    }
+}
+
+/// Whether packets of IPv6, or of IPv4, reach the datagram socket.
+pub fn datagramTakes(s: *Sim, handle: ionet.Socket.Handle, wire6: bool) bool {
+    const slot = s.dgramSlot(handle) orelse return false;
+    return s.net.sockets[slot].stack.takes(wire6);
+}
+
+/// A datagram socket on every address got one: it takes packets to that
+/// one only (system-call mode's `connect`).
+pub fn narrowDatagram(s: *Sim, handle: ionet.Socket.Handle, wire6: bool, loopback: bool) void {
+    const slot = s.dgramSlot(handle) orelse return;
+    const stack = &s.net.sockets[slot].stack;
+    stack.takes4 = stack.takes4 and !wire6;
+    stack.takes6 = stack.takes6 and wire6;
+    stack.at = if (loopback) .loopback else .own;
+}
+
+/// It gives its address up (`local`: what it has now) or, with port 0,
+/// its port too: nothing reaches it then, and what arrived stays
+/// (`connect` to `AF_UNSPEC`).
+pub fn loosenDatagram(s: *Sim, handle: ionet.Socket.Handle, local: ionet.IpAddress, v6_only: bool) void {
+    const slot = s.dgramSlot(handle) orelse return;
+    const sock = &s.net.sockets[slot];
+    sock.stack = net_mod.Net.stackOf(sock.node, local, v6_only) orelse return;
+    sock.stack.v6_only = v6_only;
+    sock.local_port = local.getPort();
+    s.record(.net_bind, sock.node, sock.local_port, handleValue(handle), "disconnected");
+}
+
+/// Gives a datagram socket that gave its port up another, or the one
+/// `address` names.
+pub fn rebindDatagram(s: *Sim, handle: ionet.Socket.Handle, address: ionet.IpAddress, v6_only: bool) ionet.IpAddress.BindError!ionet.IpAddress {
+    try s.enter(ionet.IpAddress.BindError);
+    s.secCapability(.net_listen, &.{});
+    const slot = s.dgramSlot(handle) orelse return error.Unexpected;
+    const node = s.net.sockets[slot].node;
+    var stack = try s.stackFor(address, v6_only);
+    stack.v6_only = v6_only;
+    var here = address;
+    if (here.getPort() == 0) here.setPort(s.net.ephemeralPort(node, true, stack) orelse return error.AddressInUse);
+    if (s.net.portInUse(node, here.getPort(), true, stack)) return error.AddressInUse;
+    s.net.sockets[slot].stack = stack;
+    s.net.sockets[slot].local_port = here.getPort();
+    s.touchInbox(node, here.getPort());
+    s.record(.net_bind, node, here.getPort(), handleValue(handle), "");
+    return here;
+}
+
+/// The address a connection's own end has.
+pub fn streamLocal(s: *Sim, handle: ionet.Socket.Handle) ?ionet.IpAddress {
+    const slot = s.streamSlot(handle) orelse return null;
+    const c = &s.net.sockets[slot];
+    return net_mod.Net.name(c.stack.v6, c.wire6, c.stack.at == .loopback, c.node, c.local_port);
+}
+
+/// Drops the arrived datagrams not from `from` (port 0: any port): a
+/// connected socket's filter, which Linux applies on arrival. `ip4_too`:
+/// those of IPv4 pass it.
+pub fn dropDatagramsNotFrom(s: *Sim, handle: ionet.Socket.Handle, from: ionet.IpAddress, ip4_too: bool) void {
+    const slot = s.dgramSlot(handle) orelse return;
     const sock = &s.net.sockets[slot];
     var i: usize = 0;
     while (i < sock.seg_len) {
         const seg = sock.segs[i];
-        const bytes: [4]u8 = if (seg.loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(seg.src_node);
-        const match = (f.port == 0 or seg.src_port == f.port) and std.mem.eql(u8, &bytes, &f.bytes);
-        if (seg.deliver_at <= s.now_ns and !match) s.net.dropDatagram(slot, i) else i += 1;
+        if (seg.deliver_at <= s.now_ns and !(ip4_too and !seg.wire6) and !datagramFrom(sock.stack, seg, from)) s.net.dropDatagram(slot, i) else i += 1;
     }
 }
 
 /// Of those, the ones from `from` (a connected datagram socket's peer).
-pub fn datagramsArrivedFrom(s: *Sim, handle: ionet.Socket.Handle, from: ionet.IpAddress) u32 {
+pub fn datagramsArrivedFrom(s: *Sim, handle: ionet.Socket.Handle, from: ionet.IpAddress, ip4_too: bool) u32 {
     const slot = s.dgramSlot(handle) orelse return 0;
-    const f = switch (from) {
-        .ip4 => |x| x,
-        .ip6 => return 0,
-    };
     const sock = &s.net.sockets[slot];
     var n: u32 = 0;
     for (sock.segs[0..sock.seg_len]) |seg| {
         // A peer port of 0 matches any port (Linux).
-        if (seg.deliver_at > s.now_ns or (f.port != 0 and seg.src_port != f.port)) continue;
-        const bytes: [4]u8 = if (seg.loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(seg.src_node);
-        if (std.mem.eql(u8, &bytes, &f.bytes)) n += 1;
+        if (seg.deliver_at <= s.now_ns and ((ip4_too and !seg.wire6) or datagramFrom(sock.stack, seg, from))) n += 1;
     }
     return n;
 }
@@ -6617,20 +7009,18 @@ fn netBindIp(userdata: ?*anyopaque, address: *const ionet.IpAddress, options: io
     s.secCapability(.net_listen, &.{});
     if (options.mode != .dgram) return error.SocketModeUnsupported;
     if (options.protocol) |p| if (p != .udp) return error.ProtocolUnsupportedByAddressFamily;
-    const a = switch (address.*) {
-        .ip4 => |a| a,
-        .ip6 => return error.AddressFamilyUnsupported,
-    };
+    const stack = try s.stackFor(address.*, options.ip6_only);
     const node = s.currentNode();
-    if (!net_mod.Net.isLocal(node, a.bytes)) return error.AddressUnavailable;
-    const port = if (a.port == 0) s.net.ephemeralPort(node, true) orelse return error.AddressInUse else a.port;
+    var here = address.*;
+    if (here.getPort() == 0) here.setPort(s.net.ephemeralPort(node, true, stack) orelse return error.AddressInUse);
+    const port = here.getPort();
     if (s.descriptorsFree(E, 1)) |e| return e;
-    const slot = try s.net.bind(node, port);
+    const slot = try s.net.bind(node, port, stack);
     s.net.sockets[slot].proc = s.opener();
     const v = s.net.encode(slot);
     s.touchInbox(node, port);
     s.record(.net_bind, node, port, v, "");
-    return .{ .handle = toHandle(v), .address = ip4(a.bytes, port) };
+    return .{ .handle = toHandle(v), .address = here };
 }
 
 // --- child processes (plan3.md D4) ------------------------------------------
@@ -7130,12 +7520,9 @@ fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
     const f = s.config.faults;
     const loss_on = s.plan.isEnabled(.datagram_loss);
     for (op.messages, 0..) |*m, i| {
-        const a = switch (m.address.*) {
-            .ip4 => |a| a,
-            .ip6 => return .{ error.AddressFamilyUnsupported, i },
-        };
-        const dst = s.net.nodeOf(src, a.bytes) orelse return .{ error.NetworkUnreachable, i };
-        s.touchInbox(dst, a.port);
+        const to = s.destinationFrom(src, s.net.sockets[slot].stack, m.address.*) catch |err| return .{ err, i };
+        const dst = to.node;
+        s.touchInbox(dst, to.port);
         if (m.data_len > s.net.datagramCapacity()) return .{ error.MessageOversize, i };
         var payload: []const u8 = m.data_ptr[0..m.data_len];
         if (s.sec) |sa| {
@@ -7150,7 +7537,7 @@ fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
                 // The attacker's copy: no loss decisions, so a replay that
                 // was chosen is one that arrives.
                 const replayed = s.sec_scratch[cap..][0..n];
-                const outcome = s.net.sendDatagram(slot, dst, a.port, replayed, false, false, s.now_ns, &s.decider, s.config.net, a.bytes[0] == 127);
+                const outcome = s.net.sendDatagram(slot, to, replayed, false, false, s.now_ns, &s.decider, s.config.net, false);
                 s.record(.net_send, slot, n, @backingInt(outcome), "replay");
             }
         }
@@ -7159,7 +7546,7 @@ fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
         // Nothing is drawn when the fault is off: seeds replay as before.
         const bad = loss_on and f.datagram_corrupt_ppm != 0 and !lose and payload.len > 0 and
             s.decider.chanceOf(.fault, .datagram_corrupt, f.datagram_corrupt_ppm);
-        const outcome = if (bad) s.sendCorrupted(slot, dst, a.port, payload, dup, a.bytes[0] == 127) else s.net.sendDatagram(slot, dst, a.port, payload, lose, dup, s.now_ns, &s.decider, s.config.net, a.bytes[0] == 127);
+        const outcome = if (bad) s.sendCorrupted(slot, to, payload, dup) else s.net.sendDatagram(slot, to, payload, lose, dup, s.now_ns, &s.decider, s.config.net, false);
         s.stats.datagrams += 1;
         s.stats.net_bytes += m.data_len;
         s.record(.net_send, slot, m.data_len, @backingInt(outcome), @tagName(outcome));
@@ -7171,7 +7558,7 @@ fn netSendStep(s: *Sim, op: Io.Operation.NetSend) Io.Operation.NetSend.Result {
 /// Sends a copy of `payload` with its bytes changed
 /// (`Faults.datagram_corrupt_ppm`), and, when `dup`, the datagram as it
 /// was too. Each has its own latency, so either may arrive first.
-fn sendCorrupted(s: *Sim, slot: u16, dst: NodeId, port: u16, payload: []const u8, dup: bool, loopback: bool) net_mod.Net.SendOutcome {
+fn sendCorrupted(s: *Sim, slot: u16, to: net_mod.Destination, payload: []const u8, dup: bool) net_mod.Net.SendOutcome {
     const copy = s.corrupt_scratch[0..payload.len];
     @memcpy(copy, payload);
     const at: usize = @intCast(s.decider.range(.fault, 0, payload.len - 1));
@@ -7187,10 +7574,10 @@ fn sendCorrupted(s: *Sim, slot: u16, dst: NodeId, port: u16, payload: []const u8
             for (copy[at..][0..n]) |*b| b.* ^= @intCast(s.decider.range(.fault, 1, 255));
         },
     }
-    const outcome = s.net.sendDatagram(slot, dst, port, copy, false, false, s.now_ns, &s.decider, s.config.net, loopback);
+    const outcome = s.net.sendDatagram(slot, to, copy, false, false, s.now_ns, &s.decider, s.config.net, false);
     // Noted only for a datagram on its way: one dropped reaches no one.
     if (outcome == .queued) s.record(.note, s.net.sockets[slot].node, at, n, if (kind == 0) "datagram corrupted: a bit" else "datagram corrupted: bytes");
-    if (dup and outcome == .queued) _ = s.net.sendDatagram(slot, dst, port, payload, false, false, s.now_ns, &s.decider, s.config.net, loopback);
+    if (dup and outcome == .queued) _ = s.net.sendDatagram(slot, to, payload, false, false, s.now_ns, &s.decider, s.config.net, true);
     return outcome;
 }
 
@@ -7209,7 +7596,7 @@ fn netReceiveStep(s: *Sim, op: Io.Operation.NetReceive) ?Io.Operation.NetReceive
         // when it is read.
         const dg = (if (op.flags.peek) s.net.peekDatagram(slot, out, s.now_ns) else s.net.recvDatagram(slot, out, s.now_ns)) orelse break;
         const m = &op.message_buffer[count];
-        m.from = ip4(if (dg.loopback) .{ 127, 0, 0, 1 } else net_mod.Net.nodeAddress(dg.src_node), dg.src_port);
+        m.from = net_mod.Net.name(s.net.sockets[slot].stack.v6, dg.wire6, dg.from_loopback, dg.src_node, dg.src_port);
         m.data = out[0..dg.len];
         if (!op.flags.peek) if (s.sec) |a| a.provider.ingress(a.ctx, s.socketSink(.datagram, slot, dg.src_node), m.data);
         m.control = m.control[0..0];
@@ -7319,6 +7706,9 @@ fn fileCloneRaw(s: *Sim, src: File, dst: File) CloneError!void {
 /// device's number.
 pub fn mountDevice(s: *Sim, sub_path: []const u8, options: vfs_mod.DeviceOptions) vfs_mod.Error!u8 {
     s.syncClock();
+    const who = s.vfs.who;
+    defer s.vfs.who = who;
+    s.vfs.who = null; // mounted by the test, whoever its program runs as
     const made = try s.vfs.makePath(vfs_mod.root_inode, sub_path);
     const id = try s.vfs.mountDevice(made.inode, options);
     s.record(.note, id, made.inode, 0, "device mounted");

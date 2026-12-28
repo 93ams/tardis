@@ -1576,7 +1576,8 @@ fn socketpair(s: *Sim, domain: u32, type_and_flags: u32, protocol: u32, out_ptr:
         // As Linux: these families have no pairs. (The last two are not
         // here at all: `sysnet.socket`.)
         af_inet => return fail(.OPNOTSUPP),
-        af_inet6, af_netlink => return fail(.AFNOSUPPORT),
+        af_inet6 => return fail(if (s.config.net.ipv6) .OPNOTSUPP else .AFNOSUPPORT),
+        af_netlink => return fail(.AFNOSUPPORT),
         else => return null,
     }
     if (type_and_flags & ~@as(u32, o_nonblock | o_cloexec) != sock_stream) return null; // datagrams, packets

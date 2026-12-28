@@ -10,6 +10,8 @@
 //!   peer's ring and appends a *segment* with a delivery time
 //!   (`now + one-way latency`, never earlier than the previous segment, so
 //!   bytes stay in order). Only delivered bytes are readable.
+//! * A link has a latency range and may have a speed (`LinkShape`): a segment
+//!   then arrives once the link has carried all sent over it before.
 //! * A full receive ring blocks the writer (flow control).
 //! * Reachability is a directed bitmask matrix. A segment sent across a cut
 //!   link is *held* and delivered after the link heals, as TCP
@@ -21,6 +23,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const IpAddress = std.Io.net.IpAddress;
 const Allocator = std.mem.Allocator;
 const decide = @import("../sim/decide.zig");
 
@@ -58,6 +61,42 @@ pub const Options = struct {
     /// A connection whose sent data is held by a partition this long fails
     /// with `ConnectionTimedOut` (TCP retransmission gives up).
     retransmit_timeout_ns: u64 = 60 * std.time.ns_per_s,
+    /// What each link between two nodes carries in a second, each way; null:
+    /// no limit. What is sent waits for what was sent before it over the
+    /// same link, by any socket. A node's own loopback has no limit.
+    /// Experimental (docs/stability.md).
+    bytes_per_s: ?u64 = null,
+    /// Links that differ from the above, from the start of each run; of
+    /// two that name one link the later holds. Experimental
+    /// (docs/stability.md).
+    links: []const LinkRule = &.{},
+    /// The machines have IPv6 beside IPv4 (revision 214): node `n` is also
+    /// `fd00::(n+1)` (`Env.address6`), `::1` is itself, names have an
+    /// address of each kind, and a socket of `::` takes connections of both
+    /// where the system does so by default. False: an IPv6 address is
+    /// refused with `error.AddressFamilyUnsupported`, as on a machine
+    /// without it. Experimental (docs/stability.md).
+    ipv6: bool = false,
+};
+
+/// How one direction of a link differs from `Options`; null: as there.
+pub const LinkShape = struct {
+    /// One given alone moves the other out of its way.
+    latency_min_ns: ?u64 = null,
+    latency_max_ns: ?u64 = null,
+    bytes_per_s: ?u64 = null,
+
+    fn latency(l: LinkShape, o: Options) struct { u64, u64 } {
+        const min = l.latency_min_ns orelse @min(o.latency_min_ns, l.latency_max_ns orelse o.latency_min_ns);
+        return .{ min, @max(min, l.latency_max_ns orelse o.latency_max_ns) };
+    }
+};
+
+/// The links from `from` to `to` (null: every node), one direction.
+pub const LinkRule = struct {
+    from: ?NodeId = null,
+    to: ?NodeId = null,
+    shape: LinkShape,
 };
 
 pub const ephemeral_port_first: u16 = 49152;
@@ -79,15 +118,73 @@ pub const Segment = struct {
     src_port: u16 = 0,
     /// A datagram sent to a loopback address.
     loopback: bool = false,
+    /// It came from one: what its receiver reads as its sender.
+    from_loopback: bool = false,
+    /// A datagram of IPv6.
+    wire6: bool = false,
+    /// Whether the socket asked for `IP_PKTINFO` when a datagram arrived;
+    /// null: as it does now (system-call mode).
+    asked_info: ?bool = null,
 };
 
 const no_peer: u16 = std.math.maxInt(u16);
+
+/// What a socket is and which packets reach it.
+pub const Stack = struct {
+    /// An IPv6 socket: it names IPv4 addresses as `::ffff:a.b.c.d`.
+    v6: bool = false,
+    /// `IPV6_V6ONLY`.
+    v6_only: bool = false,
+    /// It takes packets of IPv4, of IPv6: both, for a socket bound to `::`
+    /// that is not `v6_only`.
+    takes4: bool = true,
+    takes6: bool = false,
+    /// The address of the machine it is bound to: packets to another do
+    /// not reach it, and its own leave from there.
+    at: At = .any,
+
+    pub const At = enum(u8) { any, loopback, own };
+
+    /// Whether a packet to `to` reaches it.
+    pub fn hears(k: Stack, to: Destination) bool {
+        return k.takes(to.wire6) and (k.at == .any or (k.at == .loopback) == to.loopback);
+    }
+
+    /// Whether what it sends to `to` comes from a loopback address. (To an
+    /// address of the other kind, its own does not count.)
+    pub fn fromLoopback(k: Stack, to: Destination) bool {
+        return if (k.at == .any or !k.takes(to.wire6)) to.loopback else k.at == .loopback;
+    }
+
+    /// Whether the two cannot have one port.
+    fn clashes(k: Stack, other: Stack) bool {
+        if (!(k.takes4 and other.takes4) and !(k.takes6 and other.takes6)) return false;
+        return k.at == .any or other.at == .any or k.at == other.at;
+    }
+
+    pub fn takes(k: Stack, wire6: bool) bool {
+        return if (wire6) k.takes6 else k.takes4;
+    }
+};
+
+/// Where a packet goes.
+pub const Destination = struct {
+    node: NodeId,
+    port: u16,
+    /// It is an IPv6 packet.
+    wire6: bool = false,
+    /// It is a loopback address of the machine.
+    loopback: bool = false,
+};
 
 pub const Socket = struct {
     kind: Kind,
     generation: u16,
     node: NodeId,
     local_port: u16,
+    stack: Stack = .{},
+    /// A stream's packets are IPv6.
+    wire6: bool = false,
 
     // Listener state.
     backlog: [backlog_cap]u16,
@@ -101,8 +198,7 @@ pub const Socket = struct {
     peer_port: u16,
     /// True while the socket waits in a listener's backlog (kernel-owned).
     in_backlog: bool,
-    /// A connection made to a loopback address: both ends' addresses read
-    /// as 127.0.0.1, as on a real host.
+    /// The other end's address is a loopback one (`stack.at` is its own).
     loopback: bool = false,
     rx: []u8,
     rx_head: u32,
@@ -171,12 +267,31 @@ pub const Net = struct {
     rx_pool: []u8,
     seg_pool: []Segment,
     node_count: u8,
+    /// `Segment.asked_info` of the datagram read last.
+    last_asked_info: ?bool = null,
+    /// Whether that one was sent to a loopback address.
+    last_loopback: bool = false,
     /// `reach[a] & (1 << b) != 0`: packets flow from node a to node b.
     reach: [nodes_limit]Reach,
+    /// The same for IPv6 packets alone, which need both.
+    reach6: [nodes_limit]Reach,
     ephemeral_next: [nodes_limit]u16,
     /// Every slot from here on is free: one past the highest slot a socket
     /// was opened in since `reset`. Scans of open sockets stop here.
     used: u16 = 0,
+    /// `links[from * node_count + to]`; empty until a link is given a shape
+    /// of its own or a speed (`shape`, `slow`, `begin`).
+    links: []Link = &.{},
+    /// `links` differs from what `begin` made of the options.
+    shaped: bool = false,
+
+    const Link = struct {
+        shape: LinkShape = .{},
+        /// `slow`: on top of the latency.
+        extra_ns: u64 = 0,
+        /// When it has carried all that was sent over it so far.
+        busy_until: u64 = 0,
+    };
 
     pub fn init(gpa: Allocator, limits: Limits, node_count: u8) !Net {
         assert(node_count >= 1 and node_count <= nodes_limit);
@@ -196,6 +311,7 @@ pub const Net = struct {
             .seg_pool = seg_pool,
             .node_count = node_count,
             .reach = undefined,
+            .reach6 = undefined,
             .ephemeral_next = undefined,
         };
         for (sockets, 0..) |*s, i| {
@@ -209,6 +325,7 @@ pub const Net = struct {
     }
 
     pub fn deinit(net: *Net) void {
+        net.gpa.free(net.links);
         net.gpa.free(net.seg_pool);
         net.gpa.free(net.rx_pool);
         net.gpa.free(net.sockets);
@@ -223,8 +340,106 @@ pub const Net = struct {
             s.generation = 0;
         }
         net.reach = @splat(std.math.maxInt(Reach));
+        net.reach6 = @splat(std.math.maxInt(Reach));
         net.ephemeral_next = @splat(ephemeral_port_first);
         net.used = 0;
+        @memset(net.links, .{});
+        net.shaped = false;
+    }
+
+    /// The links as `o` has them, after `reset`.
+    pub fn begin(net: *Net, o: Options) void {
+        if (o.bytes_per_s == 0) badSpeed();
+        if (o.bytes_per_s != null) net.needLinks();
+        for (o.links) |l| net.shape(l);
+        net.shaped = false;
+    }
+
+    /// The machine went down and is back: `reset`, but the links keep their
+    /// shape, as the cables do.
+    pub fn reboot(net: *Net) void {
+        const links = net.links;
+        const shaped = net.shaped;
+        net.links = &.{};
+        net.reset();
+        net.links = links;
+        net.shaped = shaped;
+        for (links) |*l| l.* = .{ .shape = l.shape };
+    }
+
+    fn badSpeed() noreturn {
+        @panic("tardis: a link that carries 0 bytes a second: use cutLink");
+    }
+
+    fn needLinks(net: *Net) void {
+        if (net.links.len != 0) return;
+        net.links = net.gpa.alloc(Link, @as(usize, net.node_count) * net.node_count) catch @panic("tardis: out of memory for the links");
+        @memset(net.links, .{});
+    }
+
+    fn eachLink(net: *Net, from: ?NodeId, to: ?NodeId, comptime f: fn (*Link, anytype) void, x: anytype) void {
+        net.needLinks();
+        net.shaped = true;
+        for (net.links, 0..) |*l, i| {
+            if (from) |a| if (i / net.node_count != a) continue;
+            if (to) |b| if (i % net.node_count != b) continue;
+            f(l, x);
+        }
+    }
+
+    /// Gives the links of `rule` their shape; what is on its way is not
+    /// touched.
+    pub fn shape(net: *Net, rule: LinkRule) void {
+        if (rule.shape.bytes_per_s == 0) badSpeed();
+        net.checkNodes(rule.from, rule.to);
+        net.eachLink(rule.from, rule.to, struct {
+            fn f(l: *Link, x: anytype) void {
+                l.shape = x;
+            }
+        }.f, rule.shape);
+    }
+
+    fn checkNodes(net: *const Net, from: ?NodeId, to: ?NodeId) void {
+        if ((from orelse 0) >= net.node_count or (to orelse 0) >= net.node_count) @panic("tardis: a link of a node that does not exist (Options.nodes)");
+    }
+
+    /// `extra_ns` on top of the latency of the links; 0 ends it.
+    pub fn slow(net: *Net, from: ?NodeId, to: ?NodeId, extra_ns: u64) void {
+        net.checkNodes(from, to);
+        net.eachLink(from, to, struct {
+            fn f(l: *Link, x: anytype) void {
+                l.extra_ns = x;
+            }
+        }.f, extra_ns);
+    }
+
+    /// Whether any link is slowed (`slow`).
+    pub fn anySlow(net: *const Net) bool {
+        for (net.links) |l| if (l.extra_ns != 0) return true;
+        return false;
+    }
+
+    /// Whether IPv6 packets are lost on some link (`setLink6`).
+    pub fn anyCut6(net: *const Net) bool {
+        for (net.reach6) |r| if (r != std.math.maxInt(Reach)) return true;
+        return false;
+    }
+
+    fn linkOf(net: *const Net, from: NodeId, to: NodeId) ?*Link {
+        if (net.links.len == 0 or from == to) return null;
+        return &net.links[@as(usize, from) * net.node_count + to];
+    }
+
+    /// Whether the link may take longer than `o` has every link take.
+    pub fn slower(net: *const Net, o: Options, from: NodeId, to: NodeId) bool {
+        const l = net.linkOf(from, to) orelse return false;
+        return l.extra_ns != 0 or l.shape.latency(o)[1] > @max(o.latency_min_ns, o.latency_max_ns);
+    }
+
+    /// The least time from `from` to `to`.
+    pub fn leastLatency(net: *const Net, o: Options, from: NodeId, to: NodeId) u64 {
+        const l = net.linkOf(from, to) orelse return o.latency_min_ns;
+        return l.shape.latency(o)[0] +| l.extra_ns;
     }
 
     /// The slots that may hold a socket (`used`); the rest are free.
@@ -237,6 +452,8 @@ pub const Net = struct {
     pub fn pristine(net: *const Net) bool {
         for (net.sockets) |s| if (s.kind != .free or s.generation != 0) return false;
         for (net.reach) |r| if (r != std.math.maxInt(Reach)) return false;
+        for (net.reach6) |r| if (r != std.math.maxInt(Reach)) return false;
+        if (net.shaped) return false;
         for (net.ephemeral_next) |p| if (p != ephemeral_port_first) return false;
         return true;
     }
@@ -262,6 +479,70 @@ pub const Net = struct {
         if (std.mem.eql(u8, &bytes, &.{ 0, 0, 0, 0 })) return true;
         if (bytes[0] == 127) return true;
         return std.mem.eql(u8, &bytes, &nodeAddress(node));
+    }
+
+    pub fn nodeAddress6(node: NodeId) [16]u8 {
+        return .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, node + 1 };
+    }
+
+    const loopback4: [4]u8 = .{ 127, 0, 0, 1 };
+    const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const any6: [16]u8 = @splat(0);
+
+    pub fn isLoopback(a: IpAddress) bool {
+        return switch (a) {
+            .ip4 => |x| x.bytes[0] == 127,
+            .ip6 => |x| if (mapped(x.bytes)) |v4| v4[0] == 127 else std.mem.eql(u8, &x.bytes, &loopback6),
+        };
+    }
+
+    /// The IPv4 address in an IPv4-mapped one.
+    pub fn mapped(bytes: [16]u8) ?[4]u8 {
+        return if (std.mem.eql(u8, bytes[0..12], &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) bytes[12..16].* else null;
+    }
+
+    /// Resolves a destination seen from `from`. Null: no such host.
+    pub fn destination(net: *const Net, from: NodeId, address: IpAddress) ?Destination {
+        const v4: [4]u8 = switch (address) {
+            .ip4 => |a| a.bytes,
+            .ip6 => |a| mapped(a.bytes) orelse {
+                // Linux takes the unspecified address for loopback.
+                if (std.mem.eql(u8, &a.bytes, &loopback6) or std.mem.eql(u8, &a.bytes, &any6))
+                    return .{ .node = from, .port = a.port, .wire6 = true, .loopback = true };
+                const last = a.bytes[15];
+                if (last == 0 or last > net.node_count or !std.mem.eql(u8, &a.bytes, &nodeAddress6(last - 1))) return null;
+                return .{ .node = last - 1, .port = a.port, .wire6 = true };
+            },
+        };
+        if (std.mem.eql(u8, &v4, &.{ 0, 0, 0, 0 })) return .{ .node = from, .port = address.getPort(), .loopback = true };
+        const node = net.nodeOf(from, v4) orelse return null;
+        return .{ .node = node, .port = address.getPort(), .loopback = v4[0] == 127 };
+    }
+
+    /// The socket a `bind` to `address` makes on `node`, or null: not an
+    /// address of that node.
+    pub fn stackOf(node: NodeId, address: IpAddress, v6_only: bool) ?Stack {
+        switch (address) {
+            .ip4 => |a| return if (isLocal(node, a.bytes)) .{ .at = at4(a.bytes) } else null,
+            .ip6 => |a| {
+                if (mapped(a.bytes)) |v4| return if (!v6_only and isLocal(node, v4)) .{ .v6 = true, .at = at4(v4) } else null;
+                if (std.mem.eql(u8, &a.bytes, &any6)) return .{ .v6 = true, .v6_only = v6_only, .takes4 = !v6_only, .takes6 = true };
+                if (!std.mem.eql(u8, &a.bytes, &loopback6) and !std.mem.eql(u8, &a.bytes, &nodeAddress6(node))) return null;
+                // Linux makes such a socket an IPv6-only one.
+                return .{ .v6 = true, .v6_only = true, .takes4 = false, .takes6 = true, .at = if (std.mem.eql(u8, &a.bytes, &loopback6)) .loopback else .own };
+            },
+        }
+    }
+
+    fn at4(host: [4]u8) Stack.At {
+        return if (std.mem.eql(u8, &host, &.{ 0, 0, 0, 0 })) .any else if (host[0] == 127) .loopback else .own;
+    }
+
+    /// How a socket of `v6` or not names `node`, met over IPv6 or not.
+    pub fn name(v6: bool, wire6: bool, loopback: bool, node: NodeId, port: u16) IpAddress {
+        if (wire6) return .{ .ip6 = .{ .bytes = if (loopback) loopback6 else nodeAddress6(node), .port = port } };
+        const a: std.Io.net.Ip4Address = .{ .bytes = if (loopback) loopback4 else nodeAddress(node), .port = port };
+        return if (v6) .{ .ip6 = .fromIp4(a) } else .{ .ip4 = a };
     }
 
     // ------------------------------------------------------------------
@@ -299,7 +580,7 @@ pub const Net = struct {
         for (net.sockets, 0..) |*s, i| s.rx = net.rx_pool[i * each ..][0..each];
     }
 
-    fn alloc(net: *Net, kind: Kind, node: NodeId, port: u16) ?u16 {
+    fn alloc(net: *Net, kind: Kind, node: NodeId, port: u16, stack: Stack) ?u16 {
         if (net.rx_pool.len == 0) net.rxAttach();
         for (net.sockets, 0..) |*s, i| {
             if (s.kind != .free) continue;
@@ -307,6 +588,8 @@ pub const Net = struct {
             s.generation +%= 1;
             s.node = node;
             s.local_port = port;
+            s.stack = stack;
+            s.wire6 = false;
             s.backlog_len = 0;
             s.backlog_limit = 0;
             s.peer = no_peer;
@@ -357,36 +640,39 @@ pub const Net = struct {
         return n;
     }
 
-    /// TCP and UDP have separate port spaces.
-    pub fn portInUse(net: *const Net, node: NodeId, port: u16, dgram: bool) bool {
+    /// TCP and UDP have separate port spaces, and so have IPv4 and IPv6,
+    /// unless a socket takes both. So have two addresses of the machine,
+    /// but a socket on every address has the port on each.
+    pub fn portInUse(net: *const Net, node: NodeId, port: u16, dgram: bool, stack: Stack) bool {
         for (net.live()) |*s| {
             if (s.kind == .free or s.node != node or s.local_port != port) continue;
+            if (!s.stack.clashes(stack)) continue;
             if ((s.kind == .dgram) == dgram) return true;
         }
         return false;
     }
 
-    pub fn ephemeralPort(net: *Net, node: NodeId, dgram: bool) ?u16 {
+    pub fn ephemeralPort(net: *Net, node: NodeId, dgram: bool, stack: Stack) ?u16 {
         var tries: u32 = 0;
         while (tries < 0x4000) : (tries += 1) {
             const p = net.ephemeral_next[node];
             net.ephemeral_next[node] = if (p == 0xFFFF) ephemeral_port_first else p + 1;
-            if (!net.portInUse(node, p, dgram)) return p;
+            if (!net.portInUse(node, p, dgram, stack)) return p;
         }
         return null;
     }
 
-    pub fn listen(net: *Net, node: NodeId, port: u16, backlog: u31) error{ AddressInUse, SystemResources }!u16 {
-        if (net.portInUse(node, port, false)) return error.AddressInUse;
-        const slot = net.alloc(.listener, node, port) orelse return error.SystemResources;
+    pub fn listen(net: *Net, node: NodeId, port: u16, backlog: u31, stack: Stack) error{ AddressInUse, SystemResources }!u16 {
+        if (net.portInUse(node, port, false, stack)) return error.AddressInUse;
+        const slot = net.alloc(.listener, node, port, stack) orelse return error.SystemResources;
         net.sockets[slot].backlog_limit = @intCast(@max(1, @min(backlog, net.limits.backlog_max)));
         return slot;
     }
 
     /// Reserves a stream port, as a kernel's `bind` does.
-    pub fn bindStream(net: *Net, node: NodeId, port: u16) error{ AddressInUse, SystemResources }!u16 {
-        if (net.portInUse(node, port, false)) return error.AddressInUse;
-        return net.alloc(.bound, node, port) orelse error.SystemResources;
+    pub fn bindStream(net: *Net, node: NodeId, port: u16, stack: Stack) error{ AddressInUse, SystemResources }!u16 {
+        if (net.portInUse(node, port, false, stack)) return error.AddressInUse;
+        return net.alloc(.bound, node, port, stack) orelse error.SystemResources;
     }
 
     /// A bound stream socket starts listening on its port.
@@ -404,7 +690,7 @@ pub const Net = struct {
         const s = &net.sockets[slot];
         assert(s.kind == .listener);
         for (s.backlog[0..s.backlog_len]) |sv| {
-            if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns + drawLatency(d, o, now_ns));
+            if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns +| net.drawLatency(d, o, now_ns, s.node, net.sockets[c].node));
             net.release(sv);
         }
         s.backlog_len = 0;
@@ -418,32 +704,37 @@ pub const Net = struct {
         net.release(slot);
     }
 
-    pub fn findListener(net: *const Net, node: NodeId, port: u16) ?u16 {
+    pub fn findListener(net: *const Net, to: Destination) ?u16 {
         for (net.live(), 0..) |*s, i| {
-            if (s.kind == .listener and s.node == node and s.local_port == port) return @intCast(i);
+            if (s.kind == .listener and s.node == to.node and s.local_port == to.port and s.stack.hears(to)) return @intCast(i);
         }
         return null;
     }
 
-    pub fn reachable(net: *const Net, a: NodeId, b: NodeId) bool {
-        return net.reach[a] & (@as(Reach, 1) << @intCast(b)) != 0;
+    pub fn reachable(net: *const Net, a: NodeId, b: NodeId, wire6: bool) bool {
+        const bit = @as(Reach, 1) << @intCast(b);
+        return net.reach[a] & bit != 0 and (!wire6 or net.reach6[a] & bit != 0);
     }
 
     pub const EstablishError = error{ ConnectionRefused, SystemResources };
 
     /// Creates a connected pair: the client socket (returned) and a server
-    /// socket queued on `listener`'s backlog.
-    pub fn establish(net: *Net, client_node: NodeId, client_port: u16, listener: u16) EstablishError!u16 {
+    /// socket queued on `listener`'s backlog. `v6`: the client's socket is
+    /// an IPv6 one; `wire6`: so are the packets.
+    pub fn establish(net: *Net, client_node: NodeId, client_port: u16, listener: u16, v6: bool, wire6: bool) EstablishError!u16 {
         const l = &net.sockets[listener];
         assert(l.kind == .listener);
         if (l.backlog_len >= l.backlog_limit) return error.ConnectionRefused;
-        const c = net.alloc(.stream, client_node, client_port) orelse return error.SystemResources;
-        const sv = net.alloc(.stream, l.node, l.local_port) orelse {
+        // A connection has its port in the packets' own family.
+        const c = net.alloc(.stream, client_node, client_port, .{ .v6 = v6, .takes4 = !wire6, .takes6 = wire6 }) orelse return error.SystemResources;
+        const sv = net.alloc(.stream, l.node, l.local_port, .{ .v6 = l.stack.v6, .takes4 = !wire6, .takes6 = wire6 }) orelse {
             net.release(c);
             return error.SystemResources;
         };
         const cs = &net.sockets[c];
         const ss = &net.sockets[sv];
+        cs.wire6 = wire6;
+        ss.wire6 = wire6;
         cs.peer = sv;
         cs.peer_generation = ss.generation;
         cs.peer_node = ss.node;
@@ -494,8 +785,48 @@ pub const Net = struct {
         }
     }
 
-    fn drawLatency(d: *decide.Decider, o: Options, now_ns: u64) u64 {
-        return d.latency(.net, now_ns, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
+    /// The latency of one packet from `from` to `to`.
+    pub fn drawLatency(net: *const Net, d: *decide.Decider, o: Options, now_ns: u64, from: NodeId, to: NodeId) u64 {
+        const l = net.linkOf(from, to) orelse
+            return d.latency(.net, now_ns, o.latency_min_ns, @max(o.latency_min_ns, o.latency_max_ns));
+        const lo, const hi = l.shape.latency(o);
+        return d.latency(.net, now_ns, lo, hi) +| l.extra_ns;
+    }
+
+    /// How long a link takes over `len` bytes.
+    fn carries(len: u64, speed: u64) u64 {
+        const ns = std.math.divCeil(u128, @as(u128, len) * std.time.ns_per_s, speed) catch unreachable;
+        return std.math.lossyCast(u64, ns);
+    }
+
+    /// The bytes sent from `a` to `b` that have not arrived and that no
+    /// cut holds.
+    fn onTheWay(net: *const Net, a: NodeId, b: NodeId, now_ns: u64) u64 {
+        var n: u64 = 0;
+        for (net.live()) |*s| {
+            if (s.node != b) continue;
+            switch (s.kind) {
+                .stream => if (s.peer_node == a) for (0..s.seg_len) |k| {
+                    const seg = &s.segs[(s.seg_head + k) % s.segs.len];
+                    if (!seg.held and seg.deliver_at > now_ns) n += seg.len;
+                },
+                .dgram => for (s.segs[0..s.seg_len]) |*seg| {
+                    if (seg.src_node == a and seg.deliver_at > now_ns) n += seg.len;
+                },
+                else => {},
+            }
+        }
+        return n;
+    }
+
+    /// When the last of `len` bytes sent now is there: once the link has
+    /// carried what was sent before, and these, and the latency.
+    fn arrival(net: *const Net, d: *decide.Decider, o: Options, now_ns: u64, from: NodeId, to: NodeId, len: usize) u64 {
+        const latency = net.drawLatency(d, o, now_ns, from, to);
+        const l = net.linkOf(from, to) orelse return now_ns + latency;
+        const speed = l.shape.bytes_per_s orelse o.bytes_per_s orelse return now_ns +| latency;
+        l.busy_until = @max(now_ns, l.busy_until) +| carries(len, speed);
+        return l.busy_until +| latency;
     }
 
     /// Moves delivered segments of `slot`'s receive ring into the readable
@@ -662,11 +993,11 @@ pub const Net = struct {
         const p = net.peerOf(slot).?;
         const ps = &net.sockets[p];
         assert(ps.seg_len < ps.segs.len);
-        const held = !net.reachable(s.node, ps.node);
+        const held = !net.reachable(s.node, ps.node, s.wire6);
         if (held and s.rto_at == 0) s.rto_at = now_ns + o.retransmit_timeout_ns;
         var at: u64 = std.math.maxInt(u64);
         if (!held) {
-            at = @max(now_ns + drawLatency(d, o, now_ns), ps.last_deliver_at);
+            at = @max(net.arrival(d, o, now_ns, s.node, ps.node, len), ps.last_deliver_at);
             ps.last_deliver_at = at;
         }
         const idx = (ps.seg_head + ps.seg_len) % ps.segs.len;
@@ -677,7 +1008,7 @@ pub const Net = struct {
         // peer resets itself and answers with RST (RFC 1122 4.2.2.13).
         if (len > 0 and !held and ps.shut_recv and ps.shut_send) {
             net.setFault(p, .reset, at);
-            net.resetFromPeer(slot, at + drawLatency(d, o, at));
+            net.resetFromPeer(slot, at +| net.drawLatency(d, o, at, ps.node, s.node));
         }
     }
 
@@ -704,7 +1035,14 @@ pub const Net = struct {
     /// Resets both ends of the connection (random RST injection).
     pub fn resetConnection(net: *Net, slot: u16, now_ns: u64, d: *decide.Decider, o: Options) void {
         net.setFault(slot, .reset, now_ns);
-        if (net.peerOf(slot)) |p| net.resetFromPeer(p, now_ns + drawLatency(d, o, now_ns));
+        if (net.peerOf(slot)) |p| net.resetFromPeer(p, now_ns +| net.drawLatency(d, o, now_ns, net.sockets[slot].node, net.sockets[p].node));
+    }
+
+    /// The client gives up while the SYN-ACK is on its way: the server's
+    /// end is reset when the answer to it arrives.
+    pub fn abandon(net: *Net, slot: u16, now_ns: u64, d: *decide.Decider, o: Options) void {
+        if (net.peerOf(slot)) |p| net.resetFromPeer(p, now_ns +| net.drawLatency(d, o, now_ns, net.sockets[slot].node, net.sockets[p].node));
+        net.release(slot);
     }
 
     pub fn shutdownSend(net: *Net, slot: u16, now_ns: u64, d: *decide.Decider, o: Options) void {
@@ -724,7 +1062,7 @@ pub const Net = struct {
             .listener => {
                 // Un-accepted connections are reset.
                 for (s.backlog[0..s.backlog_len]) |sv| {
-                    if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns + drawLatency(d, o, now_ns));
+                    if (net.peerOf(sv)) |c| net.resetFromPeer(c, now_ns +| net.drawLatency(d, o, now_ns, s.node, net.sockets[c].node));
                     net.release(sv);
                 }
                 s.backlog_len = 0;
@@ -734,7 +1072,7 @@ pub const Net = struct {
                 const unread = s.rx_len > 0;
                 if (unread or activeFault(s, now_ns) != null) {
                     // RST: the peer loses whatever is still in flight.
-                    net.resetFromPeer(p, now_ns + drawLatency(d, o, now_ns));
+                    net.resetFromPeer(p, now_ns +| net.drawLatency(d, o, now_ns, s.node, net.sockets[p].node));
                 } else if (!s.shut_send) {
                     net.commit(slot, 0, true, now_ns, d, o);
                 }
@@ -756,7 +1094,7 @@ pub const Net = struct {
                         if (d.chanceOf(.net, .blackhole, o.blackhole_ppm)) {
                             net.setFault(p, .timed_out, now_ns + o.blackhole_timeout_ns);
                         } else {
-                            net.resetFromPeer(p, now_ns + drawLatency(d, o, now_ns));
+                            net.resetFromPeer(p, now_ns +| net.drawLatency(d, o, now_ns, node, net.sockets[p].node));
                         }
                     }
                 }
@@ -772,14 +1110,31 @@ pub const Net = struct {
     /// Sets whether packets flow from `a` to `b`. Cutting a link holds
     /// undelivered segments; healing it schedules them.
     pub fn setLink(net: *Net, a: NodeId, b: NodeId, up: bool, now_ns: u64, d: *decide.Decider, o: Options) void {
+        net.setReach(&net.reach, a, b, up, now_ns, d, o);
+    }
+
+    /// The same for IPv6 packets alone: they flow when both do.
+    pub fn setLink6(net: *Net, a: NodeId, b: NodeId, up: bool, now_ns: u64, d: *decide.Decider, o: Options) void {
+        net.setReach(&net.reach6, a, b, up, now_ns, d, o);
+    }
+
+    fn setReach(net: *Net, reach: *[nodes_limit]Reach, a: NodeId, b: NodeId, bit_up: bool, now_ns: u64, d: *decide.Decider, o: Options) void {
         const bit = @as(Reach, 1) << @intCast(b);
-        const was = net.reach[a] & bit != 0;
-        if (was == up) return;
-        if (up) net.reach[a] |= bit else net.reach[a] &= ~bit;
+        if ((reach[a] & bit != 0) == bit_up) return;
+        const was: [2]bool = .{ net.reachable(a, b, false), net.reachable(a, b, true) };
+        if (bit_up) reach[a] |= bit else reach[a] &= ~bit;
+        const is: [2]bool = .{ net.reachable(a, b, false), net.reachable(a, b, true) };
+        // What the cut holds is carried once, after it heals: the link's
+        // queue is empty again.
+        if (was[0] and !is[0]) if (net.linkOf(a, b)) |l| {
+            l.busy_until = @min(l.busy_until, now_ns);
+        };
         for (net.live(), 0..) |*s, i| {
             // `s` receives from a node-`a` socket. The sender may already be
             // closed: its last segments (often a FIN) must still be released.
             if (s.kind != .stream or s.node != b or s.peer_node != a) continue;
+            const up = is[@intFromBool(s.wire6)];
+            if (was[@intFromBool(s.wire6)] == up) continue;
             net.settle(@intCast(i), now_ns);
             var k: u16 = 0;
             while (k < s.seg_len) : (k += 1) {
@@ -787,7 +1142,7 @@ pub const Net = struct {
                 if (up) {
                     if (!seg.held) continue;
                     seg.held = false;
-                    seg.deliver_at = @max(now_ns + drawLatency(d, o, now_ns), s.last_deliver_at);
+                    seg.deliver_at = @max(net.arrival(d, o, now_ns, a, b, seg.len), s.last_deliver_at);
                     s.last_deliver_at = seg.deliver_at;
                 } else {
                     seg.held = true;
@@ -807,6 +1162,12 @@ pub const Net = struct {
                 net.sockets[p].rto_at = now_ns + o.retransmit_timeout_ns;
             }
         }
+        // IPv6's part of the link's queue is held: what is left of it is
+        // no more than what is still on the way.
+        if (was[0] and is[0] and was[1] and !is[1]) if (net.linkOf(a, b)) |l| {
+            const speed = l.shape.bytes_per_s orelse o.bytes_per_s orelse return;
+            l.busy_until = @min(l.busy_until, now_ns +| carries(net.onTheWay(a, b, now_ns), speed));
+        };
     }
 
     /// Earliest network event strictly after `now_ns` (a segment or datagram
@@ -850,29 +1211,32 @@ pub const Net = struct {
     // Each message has its own delivery time, so jitter reorders delivery;
     // `recvDatagram` takes the earliest deliverable message and compacts.
 
-    pub fn bind(net: *Net, node: NodeId, port: u16) error{ AddressInUse, SystemResources }!u16 {
-        if (net.portInUse(node, port, true)) return error.AddressInUse;
-        return net.alloc(.dgram, node, port) orelse error.SystemResources;
+    pub fn bind(net: *Net, node: NodeId, port: u16, stack: Stack) error{ AddressInUse, SystemResources }!u16 {
+        if (net.portInUse(node, port, true, stack)) return error.AddressInUse;
+        return net.alloc(.dgram, node, port, stack) orelse error.SystemResources;
     }
 
-    pub fn findDgram(net: *const Net, node: NodeId, port: u16) ?u16 {
+    pub fn findDgram(net: *const Net, to: Destination) ?u16 {
+        // A socket that gave its port up has 0.
+        if (to.port == 0) return null;
         for (net.live(), 0..) |*s, i| {
-            if (s.kind == .dgram and s.node == node and s.local_port == port) return @intCast(i);
+            if (s.kind == .dgram and s.node == to.node and s.local_port == to.port and s.stack.hears(to)) return @intCast(i);
         }
         return null;
     }
 
     pub const SendOutcome = enum { queued, dropped_unreachable, dropped_no_socket, dropped_full, dropped_loss };
 
-    /// Queues one datagram from socket `src` to `dst_node:dst_port`.
+    /// Queues one datagram from socket `src` to `to`.
     /// `lose` and `duplicate` are the fault decisions for this datagram.
-    /// `loopback`: sent to a 127.x address, so its source reads as
-    /// 127.0.0.1, as on a real host.
-    pub fn sendDatagram(net: *Net, src: u16, dst_node: NodeId, dst_port: u16, data: []const u8, lose: bool, duplicate: bool, now_ns: u64, d: *decide.Decider, o: Options, loopback: bool) SendOutcome {
+    /// `again`: the network's own copy of
+    /// one already sent, which costs the link nothing.
+    pub fn sendDatagram(net: *Net, src: u16, to: Destination, data: []const u8, lose: bool, duplicate: bool, now_ns: u64, d: *decide.Decider, o: Options, again: bool) SendOutcome {
+        const dst_node = to.node;
         const ss = &net.sockets[src];
-        if (!net.reachable(ss.node, dst_node)) return .dropped_unreachable;
+        if (!net.reachable(ss.node, dst_node, to.wire6)) return .dropped_unreachable;
         if (lose) return .dropped_loss;
-        const dst = net.findDgram(dst_node, dst_port) orelse return .dropped_no_socket;
+        const dst = net.findDgram(to) orelse return .dropped_no_socket;
         const copies: u32 = if (duplicate) 2 else 1;
         var c: u32 = 0;
         while (c < copies) : (c += 1) {
@@ -880,21 +1244,25 @@ pub const Net = struct {
             if (ds.seg_len == ds.segs.len or ds.rx.len - ds.rx_len < data.len) return if (c == 0) .dropped_full else .queued;
             @memcpy(ds.rx[ds.rx_len..][0..data.len], data);
             ds.rx_len += @intCast(data.len);
+            // The network made the second copy: the link carried one.
+            const at = net.arrival(d, o, now_ns, ss.node, dst_node, if (c == 0 and !again) data.len else 0);
             ds.segs[ds.seg_len] = .{
                 .len = @intCast(data.len),
-                .deliver_at = now_ns + drawLatency(d, o, now_ns),
+                .deliver_at = at,
                 .held = false,
                 .fin = false,
                 .src_node = ss.node,
                 .src_port = ss.local_port,
-                .loopback = loopback,
+                .loopback = to.loopback,
+                .from_loopback = ss.stack.fromLoopback(to),
+                .wire6 = to.wire6,
             };
             ds.seg_len += 1;
         }
         return .queued;
     }
 
-    pub const Datagram = struct { len: usize, truncated: bool, src_node: NodeId, src_port: u16, loopback: bool };
+    pub const Datagram = struct { len: usize, truncated: bool, src_node: NodeId, src_port: u16, from_loopback: bool, wire6: bool };
 
     /// Takes the earliest deliverable datagram, copying up to `out.len`
     /// bytes. Null if none is deliverable yet.
@@ -919,14 +1287,16 @@ pub const Net = struct {
         var offset: u32 = 0;
         for (s.segs[0..i]) |seg| offset += seg.len;
         const seg = s.segs[i];
+        net.last_asked_info = seg.asked_info;
+        net.last_loopback = seg.loopback;
         const n = @min(out.len, seg.len);
         @memcpy(out[0..n], s.rx[offset..][0..n]);
-        if (!take) return .{ .len = n, .truncated = n < seg.len, .src_node = seg.src_node, .src_port = seg.src_port, .loopback = seg.loopback };
+        if (!take) return .{ .len = n, .truncated = n < seg.len, .src_node = seg.src_node, .src_port = seg.src_port, .from_loopback = seg.from_loopback, .wire6 = seg.wire6 };
         std.mem.copyForwards(u8, s.rx[offset .. s.rx_len - seg.len], s.rx[offset + seg.len .. s.rx_len]);
         s.rx_len -= seg.len;
         std.mem.copyForwards(Segment, s.segs[i .. s.seg_len - 1], s.segs[i + 1 .. s.seg_len]);
         s.seg_len -= 1;
-        return .{ .len = n, .truncated = n < seg.len, .src_node = seg.src_node, .src_port = seg.src_port, .loopback = seg.loopback };
+        return .{ .len = n, .truncated = n < seg.len, .src_node = seg.src_node, .src_port = seg.src_port, .from_loopback = seg.from_loopback, .wire6 = seg.wire6 };
     }
 
     /// Removes the `i`th queued datagram of `slot`, unread.
@@ -969,8 +1339,8 @@ test "stream delivery honors latency and order" {
     defer net.deinit();
     var d = decide.Decider.init(1);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 100 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
 
     try testing.expectEqual(SendCheck{ .ready = 64 }, net.checkSend(c, 0));
@@ -1002,8 +1372,8 @@ test "partition holds segments until heal" {
     defer net.deinit();
     var d = decide.Decider.init(2);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.setLink(0, 1, false, 0, &d, o);
     net.push(c, "x");
@@ -1020,8 +1390,8 @@ test "close with unread data resets the peer" {
     defer net.deinit();
     var d = decide.Decider.init(3);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.push(c, "req");
     net.commit(c, 3, false, 0, &d, o);
@@ -1037,8 +1407,8 @@ test "a reset after the peer's FIN: reads end, writes break (Linux CLOSE_WAIT)" 
     defer net.deinit();
     var d = decide.Decider.init(3);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.push(sv, "bye");
     net.commit(sv, 3, false, 0, &d, o);
@@ -1052,7 +1422,7 @@ test "a reset after the peer's FIN: reads end, writes break (Linux CLOSE_WAIT)" 
     try testing.expectEqual(RecvResult{ .data = 3 }, net.recv(c, &vec, 4, 200));
     try testing.expect(net.recv(c, &vec, 4, 200) == .eof);
     // Our own FIN sent as well (LAST_ACK): a reset is a reset to a write.
-    const c3 = try net.establish(0, 50002, l);
+    const c3 = try net.establish(0, 50002, l, false, false);
     const sv3 = net.popBacklog(l).?;
     net.close(sv3, 300, &d, o);
     net.shutdownSend(c3, 300, &d, o);
@@ -1060,7 +1430,7 @@ test "a reset after the peer's FIN: reads end, writes break (Linux CLOSE_WAIT)" 
     try testing.expectEqual(SendCheck{ .fault = .reset }, net.checkSend(c3, 400));
     try testing.expect(net.recv(c3, &vec, 4, 400) == .eof);
     // Without the FIN first, a reset is a reset: once.
-    const c2 = try net.establish(0, 50001, l);
+    const c2 = try net.establish(0, 50001, l, false, false);
     net.setFault(c2, .reset, 10);
     try testing.expectEqual(SendCheck{ .fault = .reset }, net.checkSend(c2, 20));
     try testing.expectEqual(RecvResult{ .fault = .reset }, net.recv(c2, &vec, 4, 20));
@@ -1074,8 +1444,8 @@ test "a reset: nothing that would arrive after it is read" {
     defer net.deinit();
     var d = decide.Decider.init(3);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.push(sv, "abc");
     net.commit(sv, 3, false, 95, &d, o); // due at 105
@@ -1093,8 +1463,8 @@ test "a retransmit timeout that fired stays when the link heals" {
     defer net.deinit();
     var d = decide.Decider.init(3);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10, .retransmit_timeout_ns = 1000 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     _ = net.popBacklog(l).?;
     net.setLink(0, 1, false, 0, &d, o);
     net.push(c, "x");
@@ -1113,8 +1483,8 @@ test "a reset: the bytes that came before it are read first" {
     defer net.deinit();
     var d = decide.Decider.init(3);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.push(c, "req");
     net.commit(c, 3, false, 0, &d, o);
@@ -1138,8 +1508,8 @@ test "a reset from the peer arrives after the FIN it sent first" {
     while (seed < 64) : (seed += 1) {
         d = decide.Decider.init(seed);
         net.reset();
-        const l = try net.listen(1, 80, 4);
-        const c = try net.establish(0, 50000, l);
+        const l = try net.listen(1, 80, 4, .{});
+        const c = try net.establish(0, 50000, l, false, false);
         const sv = net.popBacklog(l).?;
         net.push(sv, "bye");
         net.commit(sv, 3, false, 0, &d, o);
@@ -1164,15 +1534,15 @@ test "datagrams: loss, duplication, reordering, separate port space" {
     defer net.deinit();
     var d = decide.Decider.init(5);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 1000 };
-    const tcp = try net.listen(1, 53, 1);
-    const a = try net.bind(0, 5000);
-    const b = try net.bind(1, 53); // same number as the TCP listener: allowed
-    try testing.expectError(error.AddressInUse, net.bind(1, 53));
+    const tcp = try net.listen(1, 53, 1, .{});
+    const a = try net.bind(0, 5000, .{});
+    const b = try net.bind(1, 53, .{}); // same number as the TCP listener: allowed
+    try testing.expectError(error.AddressInUse, net.bind(1, 53, .{}));
 
-    try testing.expectEqual(Net.SendOutcome.dropped_loss, net.sendDatagram(a, 1, 53, "lost", true, false, 0, &d, o, false));
-    try testing.expectEqual(Net.SendOutcome.dropped_no_socket, net.sendDatagram(a, 1, 54, "x", false, false, 0, &d, o, false));
-    try testing.expectEqual(Net.SendOutcome.queued, net.sendDatagram(a, 1, 53, "one", false, true, 0, &d, o, false));
-    try testing.expectEqual(Net.SendOutcome.queued, net.sendDatagram(a, 1, 53, "two", false, false, 0, &d, o, false));
+    try testing.expectEqual(Net.SendOutcome.dropped_loss, net.sendDatagram(a, .{ .node = 1, .port = 53 }, "lost", true, false, 0, &d, o, false));
+    try testing.expectEqual(Net.SendOutcome.dropped_no_socket, net.sendDatagram(a, .{ .node = 1, .port = 54 }, "x", false, false, 0, &d, o, false));
+    try testing.expectEqual(Net.SendOutcome.queued, net.sendDatagram(a, .{ .node = 1, .port = 53 }, "one", false, true, 0, &d, o, false));
+    try testing.expectEqual(Net.SendOutcome.queued, net.sendDatagram(a, .{ .node = 1, .port = 53 }, "two", false, false, 0, &d, o, false));
 
     var buf: [8]u8 = undefined;
     try testing.expect(net.recvDatagram(b, &buf, 0) == null);
@@ -1192,7 +1562,7 @@ test "datagrams: loss, duplication, reordering, separate port space" {
     try testing.expectEqual(@as(u32, 2), ones);
 
     net.setLink(0, 1, false, 0, &d, o);
-    try testing.expectEqual(Net.SendOutcome.dropped_unreachable, net.sendDatagram(a, 1, 53, "cut", false, false, 0, &d, o, false));
+    try testing.expectEqual(Net.SendOutcome.dropped_unreachable, net.sendDatagram(a, .{ .node = 1, .port = 53 }, "cut", false, false, 0, &d, o, false));
     net.close(a, 0, &d, o);
     net.close(b, 0, &d, o);
     net.close(tcp, 0, &d, o);
@@ -1203,8 +1573,8 @@ test "a partition outlasting the retransmit timeout fails the sender" {
     defer net.deinit();
     var d = decide.Decider.init(6);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10, .retransmit_timeout_ns = 1000 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     _ = net.popBacklog(l).?;
     net.setLink(0, 1, false, 0, &d, o);
     net.push(c, "x");
@@ -1221,8 +1591,8 @@ test "healing before the retransmit timeout keeps the connection" {
     defer net.deinit();
     var d = decide.Decider.init(7);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10, .retransmit_timeout_ns = 1000 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.setLink(0, 1, false, 0, &d, o);
     net.push(c, "x");
@@ -1238,12 +1608,12 @@ test "handles are generation-checked" {
     var net = try testNet(1);
     defer net.deinit();
     var d = decide.Decider.init(4);
-    const l = try net.listen(0, 80, 1);
+    const l = try net.listen(0, 80, 1, .{});
     const v = net.encode(l);
     try testing.expectEqual(l, try net.decode(v));
     net.close(l, 0, &d, .{});
     try testing.expectError(error.InvalidHandle, net.decode(v));
-    const l2 = try net.listen(0, 81, 1);
+    const l2 = try net.listen(0, 81, 1, .{});
     try testing.expectEqual(l, l2);
     try testing.expectError(error.InvalidHandle, net.decode(v));
 }
@@ -1253,8 +1623,8 @@ test "segments from a sender that closed during a partition are released on heal
     defer net.deinit();
     var d = decide.Decider.init(8);
     const o: Options = .{ .latency_min_ns = 10, .latency_max_ns = 10 };
-    const l = try net.listen(1, 80, 4);
-    const c = try net.establish(0, 50000, l);
+    const l = try net.listen(1, 80, 4, .{});
+    const c = try net.establish(0, 50000, l, false, false);
     const sv = net.popBacklog(l).?;
     net.setLink(0, 1, false, 0, &d, o);
     net.push(c, "req");

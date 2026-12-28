@@ -82,7 +82,7 @@ fn body(env: *Env) !void {
     for (0..20) |i| {
         try env.io.sleep(.fromMilliseconds(50), .awake);
         const net = &env.sim.net;
-        if (net.reachable(0, 1) != net.reachable(1, 0)) seen.one_way = true;
+        if (net.reachable(0, 1, false) != net.reachable(1, 0, false)) seen.one_way = true;
         if (try newPage(env, i)) |ns| {
             if (ns > 20 * std.time.ns_per_ms) seen.slow = true;
         } else seen.full = true;
@@ -95,7 +95,7 @@ fn body(env: *Env) !void {
     const started = env.nowNs();
     try f.writePositionalAll(env.io, "x", 0);
     try testing.expect(env.nowNs() - started < std.time.ns_per_ms);
-    try testing.expect(env.sim.net.reachable(0, 1) and env.sim.net.reachable(1, 0));
+    try testing.expect(env.sim.net.reachable(0, 1, false) and env.sim.net.reachable(1, 0, false));
     try testing.expect(!env.crashArmed());
     // Each crash was answered, one that cut off a recovery too.
     try env.io.sleep(.fromMilliseconds(5), .awake);
@@ -306,7 +306,8 @@ test "a slow or a full disk of the setup is so in every run of a warm start; a n
             env.fillDisk(0, true);
         }
     }.setup });
-    try testing.expect(report.restores > 0);
+    // The security layer's own state is not in a warm start.
+    if (!tardis.security_by_default) try testing.expect(report.restores > 0);
     const T = struct {
         var healed: u32 = 0;
         fn run(env: *Env) !void {

@@ -43,6 +43,7 @@ any bug.
 | `stale_read` | a stale read from a follower | `always` | 20/20 | 20/20 | 20/20 |
 | `replica` | replica left behind by a partition | `always` | 20/20 | 20/20 | 20/20 |
 | `workload_kv` | a deletion undone by a restart | `tardis.lin` | 15/20 | 20/20 | 20/20 |
+| `rolling_upgrade` | a new version that misreads an old one | `always` | 18/20 | 20/20 | 20/20 |
 
 Measured on Windows at revision 87. `syscall_rename` (system-call mode,
 Linux on x86_64) is not in this run; its bug is caught by `always`.
@@ -273,6 +274,7 @@ the network's latency are drawn in every column too.
 | `stale_read` |  | yes | yes | yes | yes | not shrunk |
 | `replica` | a partition | yes | yes | yes | yes | not shrunk |
 | `workload_kv` |  | yes | yes | yes | yes | 496 -> 7 decisions |
+| `rolling_upgrade` |  | yes | yes | yes | yes | 532 -> 1 decisions |
 
 Measured on Windows at revision 89. `syscall_rename` (system-call mode,
 Linux on x86_64) is not in this run.
@@ -368,6 +370,7 @@ correct program.
 | `stale_read` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
 | `replica` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
 | `workload_kv` | 15/20 | 20/20 | 15/20 | 20/20 | 15/20 | 20/20 | 15/20 | 20/20 | passes |
+| `rolling_upgrade` | 18/20 | 20/20 | 18/20 | 20/20 | 18/20 | 20/20 | 18/20 | 20/20 | passes |
 | `(one long stretch)` | 0/20 | 1/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | |
 | `(many short stretches)` | 20/20 | 20/20 | 0/20 | 0/20 | 0/20 | 0/20 | 0/20 | 0/20 | |
 
@@ -379,7 +382,7 @@ tasks have taken turns twelve times.
 
 What the table says:
 
-- **Most of the benchmark does not care.** Twenty-three of the 26 programs
+- **Most of the benchmark does not care.** Twenty-four of the 27 programs
   that run give the same count in every column: their bugs come from a
   fault, a power loss or the network, or from an order that a task
   blocking is enough to reach.
@@ -490,8 +493,9 @@ delete, rename or file lock.
 | `rename_unsynced` | 6 | 2 | the sync of /settings; call 1 of the sync of /; call 2 of the sync of /; the rename to /settings |
 | `wal_kv` | 6 | 4 | call 1 of the sync of /wal; the sync of / |
 | `workload_kv` | 6 | 2 | the sync of /; call 1 of the sync of /log; call 2 of the sync of /log; call 4 of the sync of /log |
+| `rolling_upgrade` | 5 | 1 | call 1 of the rename to /register; call 2 of the rename to /register; call 3 of the rename to /register; call 4 of the rename to /register |
 
-26 of 48 are noticed. The rest are of three kinds:
+27 of 53 are noticed. The rest are of three kinds:
 
 - **ext4 does it anyway.** An `fsync` of a new file commits its name with
   it, and a rename over a file writes the new content out first: hence
@@ -539,6 +543,7 @@ those told it from the nearest run that passes (`Options.explain`). A
 | `stale_read` | a stale read from a follower | not shrunk | |
 | `replica` | replica left behind by a partition | not shrunk | |
 | `workload_kv` | a deletion undone by a restart | input, fault_other, input, input, input, input, input | fault_other |
+| `rolling_upgrade` | a new version that misreads an old one | fault_other | fault_other |
 
 For the bugs of durability it is what the crash left; for the bugs with an
 error or a short transfer, that fault; for the lost messages, the loss;

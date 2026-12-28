@@ -125,7 +125,9 @@ more durable than one pinned token.
 Windows and Linux on x86_64, as the README's Requirements say. CI also
 runs the suite on macOS (arm64) and Linux on arm64; until those pass
 there in full they are not supported, and the promises above that name
-platforms mean the supported ones.
+platforms mean the supported ones. At revision 213 the library's suite
+passed as an arm64 Linux program under emulation (QEMU, on an x86_64
+kernel), which is not a run on an arm64 machine.
 
 ## The Zig version
 
@@ -215,3 +217,12 @@ Free to change in any release, and marked "Experimental
   `actions`.
 - what revision 209 added: `Options.explain`, `ShrinkReport.explanation`
   and `tardis.explain`.
+- what revision 210 added: `NetOptions.bytes_per_s` and `links`,
+  `LinkShape`, `LinkRule`, `Env.shapeLink`, `slowLink`, `slowNode` and
+  `healNodes`, and `Nemesis`'s `slow_links`, `slow_link_ns`, `slow_nodes`
+  and `slow_node_ns`.
+- what revision 211 added: `tardis.cluster` and `tardis.Cluster`.
+- what revision 212 added: `Options.permissions`, `Env.setUser`,
+  `fileAttrs` and `setFileAttrs`, `tardis.User` and `FileAttrs`.
+- what revision 214 added: `NetOptions.ipv6`, `Env.address6`, `cutIp6`
+  and `healIp6`.

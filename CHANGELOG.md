@@ -5,6 +5,93 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 214 (core: IPv6; plan5.md item 13)
+
+Every machine had an IPv4 address alone, and an IPv6 one was refused: what a program does on a machine with both, or with one of them broken, could not be tested.
+
+- **`NetOptions.ipv6`** gives every node both: node `n` is also `fd00::(n+1)` (**`Env.address6`**), `::1` is itself, and a name has an address of each kind, in an order the seed draws. A socket of `::` takes connections of both, which it names `::ffff:a.b.c.d`, except where the system has it otherwise (Windows and FreeBSD).
+- **`Env.cutIp6`** loses IPv6 between two nodes while IPv4 goes on, the common way for IPv6 to be broken; `healIp6` and `healAll` end it.
+- In system-call mode `AF_INET6` sockets answer as Linux's, with `IPV6_V6ONLY`, `IPV6_RECVPKTINFO`, `SO_DOMAIN` and `SO_PROTOCOL`.
+
+Off, the default, an IPv6 address is refused as before and seeds mean what they meant.
+
+**Changed, over IPv4 too.** `0.0.0.0` as a destination is the machine itself, as on every system but Windows; it was unreachable. In system-call mode a datagram that arrived before `IP_PKTINFO` was asked for says interface 0, a short address is `EINVAL` before a wrong family is `EAFNOSUPPORT`, and no way to an address comes before an error that waits; all as Linux.
+
+**Changed: a socket hears only the address it is bound to.** Until now the node and the port were all that counted, so a server that listens on `127.0.0.1` alone was reached from other machines, and the common mistake of leaving it so passed every test. It is refused now, as is one on `::1`. The machine's own address and its loopback address have a port each (`0.0.0.0` has both), what a bound socket sends comes from its address, and from a loopback address nothing leaves the machine (`error.NetworkUnreachable`; `EINVAL` in system-call mode). A test whose server listens on loopback and whose client is on another node has to listen on `0.0.0.0` or the node's address.
+
+**Also in system-call mode:** `connect` to `AF_UNSPEC` disconnects a datagram socket, as a C library's address sorting does, and `IP_PKTINFO` names the node's interface, not the loopback one, for a datagram a node sends to its own address: a server that answered with what it was told ended the run with `error.StraySyscall`.
+
+**Limits.** No link-local or multicast addresses, scopes, flow labels or neighbour discovery, and no machine with IPv6 alone.
+
+**Evidence.** `src/tests/sysnet_diff6_test.zig` runs random sequences of 40 calls on IPv4, IPv6 and dual-stack sockets in the simulation and on Linux 6.18: 120,000 agreed, call by call (the suite runs 5,000). They name each other by loopback addresses, wildcards and the machine's own IPv4 address; its own IPv6 address, and traffic between two machines, were not compared with a kernel. `src/tests/diff_net_test.zig` plays its scenarios over IPv6 as well, against the host's loopback, on Windows and Linux. `src/tests/ip6_test.zig` finds a client that tries only the first address of a name. Of 24 faults planted in the first version, and eight in the fixes of the review, each is caught by a test.
+
+**Review.** By an agent that did not write it, with small programs run on Linux beside the simulation. It found that each cut and heal of IPv6 charged the link again for what it held (ten took 180 ms where IPv4's took 20); the bound address, the interface and the disconnecting above, the first two older than this revision; and the wrong sender of a datagram from a socket bound to the machine's address. All fixed, and the comparison with the kernel, which could not have seen the last four, now covers them. It then found more, all rare: a disconnected IPv6 socket on Linux still takes IPv6 datagrams from its former peer only, for one. Left as it is: a datagram sent to `0.0.0.0` from a socket with the machine's own address says interface 2 where Linux says 1.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped. On Linux two tests failed: one still wanted what this revision changed (`IP_PKTINFO`'s interface for a node's own address), and the comparison with the kernel sent bytes that the security layer takes for undefined memory. Both tests were put right, and passed with the others of their files.
+
+## Revision 213 (core: the suite runs on emulated arm64; plan5.md item 8, in part)
+
+**Fixed.** On arm64 a walk of a task's stack did not end at the task's first function: the return address of that function is in a register, which held what the last switch of tasks left there. An allocator that records its callers, `std.testing.allocator` for one, then read another task's frames and crashed. riscv64 keeps the address the same way and got the same change, though it was not seen to crash there.
+
+**What ran.** The library's suite, built for `aarch64-linux-musl`, under QEMU's user emulation: 627 tests passed, 141 were skipped (system-call mode is x86_64 only) and none failed; before the fix it crashed about half way. That is an emulated processor on an x86_64 kernel: **no arm64 machine, and no Mac, has run it here**, so both stay unsupported until the workflows have passed on them. riscv64 was built and not run in full.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 212 (core: owners and permission bits; plan5.md item 12)
+
+Every file was 0644 and user 1000's, and nobody was refused anything: code that writes a secret, drops its rights or meets a directory it may not write to could not be tested.
+
+- **`Options.permissions`**: a file keeps the bits it was made with or given, less the umask, and what its user may not do is refused with Linux's errors, in Linux's order; the sticky, set-group and set-user bits and the rules for shared directories (`protected_symlinks`, `protected_regular`, `protected_hardlinks`) are among them. Off by default.
+- **`Env.setUser`** says whose program is running, **`Env.setFileAttrs`** and **`Env.fileAttrs`** whose a file is and its bits, on every host.
+- A change of owner or bits is journaled like a change of names: a power loss may take it back until it is synced.
+- In system-call mode `open`, `mkdir`, `umask`, `chmod`, `chown`, `access`, `stat` and their relatives take part.
+- `std.Io`'s `setOwner` calls work in every run; before, they failed.
+
+**Fixed.** `createDirPath` of a path that ends in a symbolic link, even one to a directory, is `error.NotDir` on POSIX, as std has it; the simulation followed the link. Found by the comparison below.
+
+**Limits.** `setuid` and its relatives, capabilities, access lists and `O_NOATIME` are not modelled, and the NTFS persona refuses nothing. The bits do not stop `Env.seedFile`, `mountDevice` or the crash checks, which are the test's own. The rules are ext4's; the other POSIX personas differ only in the group of a new file.
+
+**Evidence.** `src/tests/diff_permissions_test.zig` runs 3,000 random sequences of 48 operations on the model and on Linux 6.18's ext4 as an ordinary user, and compares results, errors, owners and bits: they agree. **The rules between several users were not compared with a kernel**: the same test does so when it is run as root, and has not been. They are tested from Linux's source and documentation (`src/tests/permissions_test.zig`). The faults planted in the first version and in the fixes of the review are each caught by a test.
+
+**Review.** By an agent that did not write it. Six findings, all fixed: a `chown` that names neither owner took the set-user bit from another's file; a node's programs were started again, after a crash, as the user the last ones had become (they start as at first now; the test body's own process goes on as who it was); the set-group bit was looked at after the umask instead of before; a clone left the set-user bit of its target; a file in a shared directory was protected from a direct create and not from one through a link; and a directory opened for writing was `EACCES` where Linux says `EISDIR`. What it says of Linux in the first five is from its source, not measured.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 211 (core: services of several nodes, and rolling upgrades; plan5.md item 7)
+
+A test of a cluster started its services one by one, and running two versions of a program at once, as every rolling upgrade does, was the test's own work.
+
+- **`tardis.Cluster(Context)`** starts a service on a node as a process of its own, and stops, restarts and upgrades it: asked to stop and killed if it does not, killed outright, or with its machine.
+- **`upgradeEach`** replaces a service on every node that runs it, one after another in a drawn order with drawn pauses, both versions running in between.
+- A nemesis starts again what it crashed or killed of a cluster without being told how.
+- **`examples/rolling_upgrade.zig`**: a new primary that takes an old replica's answer to a message it does not know for an acknowledgment. Each version works with itself, and so does upgrading the replica first.
+
+**Limits.** A node starts 15 processes in a run, restarts among them; a nemesis spares a node that has started 8. A cluster does not crash node 0. The versions share the test's code and memory, so what differs between them is what the test makes differ.
+
+**Evidence** (`src/tests/cluster_test.zig`): each way to stop does what it says to the service's defers, port and disk; both orders of an upgrade come, one node down at a time; under a nemesis what should run runs after the heal, and what was stopped stays down. The faults planted in it are each caught by a test, but one that changes nothing, since a second check does the same.
+
+**Review.** a fresh adversarial review found, each reproduced and fixed with a test: whoever waited for a killed service's end could wait for the end of its successor, for ever; a nemesis could use up the processes a node may start, so that the test's own upgrade failed (it now stops at 8 of the 15); a cluster gone out of scope was still asked for its services (`Cluster.deinit`, or stopping the last service, ends that); a `start` that failed left the service registered; the kill of any process of a node started a service again that had returned by itself.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 210 (core: links and nodes that are slow; plan5.md item 6)
+
+Every link had one latency range and carried any amount at once, and a node was up or down, never slow.
+
+- **`NetOptions.links`** and **`Env.shapeLink`** give one direction of a link a latency range or a speed of its own; **`NetOptions.bytes_per_s`** gives every link between two nodes a speed. What is sent waits for what was sent before it over the same link.
+- **`Env.slowLink`** adds to a link's latency until `healAll`; **`Env.slowNode`** makes each operation of a node's tasks begin later until `healNodes`.
+- A nemesis does both when asked: `slow_links`, `slow_nodes`.
+
+A check that uses none of it draws and traces what it did, but for one thing: a `connect` whose timeout is shorter than its handshake now fails with `error.Timeout`, and one can be canceled while its packets are on their way.
+
+**Limits.** What a program computes takes no time on a slow node either. Connecting, refusing and resetting take a link's latency and do not wait for its queue. A link whose shape is changed in `Options.setup` ends warm starts; `NetOptions.links` does not.
+
+**Evidence** (`src/tests/link_shape_test.zig`): a transfer over a link of 1 MB a second takes its size in time, give or take the latency of each window; two senders on one link take twice as long and on two links do not; a client that gives up after 50 ms fails only under a nemesis that slows links or nodes. The faults planted in it are each caught by a test, but three: that slowing a node or a link is told to the exhaustive search as a step which may matter to any other. The search finds both orders without.
+
+**Review.** a fresh adversarial review found, each reproduced and fixed with a test: a connect over a slow link went past its timeout and could not be canceled, and a non-blocking one in system-call mode held its caller up for the whole handshake; on a slow node a futex wait without a timeout could answer `ETIMEDOUT` in system-call mode; `crashAndReboot` undid `shapeLink`; each cut and heal of a link charged it again for what it held; near-endless latencies overflowed on a connect; the uncorrupted copy of a corrupted datagram was charged to the link; a link of a node that does not exist was ignored (it panics now). Found beside it, and older: `tardis.exhaustive` with `merge` and a swarm read a task that did not exist yet.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 209 (core: why a run failed; plan5.md item 5)
 
 A shrunk failure came as a list of its last events and a token. What of it mattered was for the reader to work out.

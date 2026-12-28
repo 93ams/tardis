@@ -276,6 +276,57 @@ const no_txn: u64 = std.math.maxInt(u64);
 
 pub const Kind = enum(u8) { free, file, dir, symlink };
 
+/// Whose program makes the calls (`Options.permissions`, revision 212):
+/// what Linux keeps for a process and looks at when it opens a file.
+pub const User = struct {
+    /// 0 is root, whom the permission bits do not stop.
+    uid: u32 = default_id,
+    gid: u32 = default_id,
+    /// The other groups the user is in. The first null ends the list.
+    groups: [4]?u32 = @splat(null),
+    /// The permission bits a file or directory it makes does not get.
+    umask: u12 = 0o022,
+
+    pub fn inGroup(u: *const User, gid: u32) bool {
+        if (u.gid == gid) return true;
+        for (u.groups) |g| if ((g orelse return false) == gid) return true;
+        return false;
+    }
+};
+
+/// The user and the group programs run as, and files belong to, unless
+/// the test says otherwise.
+pub const default_id: u32 = 1000;
+
+/// A file's owner and its permission bits: nine for read, write and
+/// execute, and the sticky (0o1000), set-group (0o2000) and set-user
+/// (0o4000) bits.
+pub const Attrs = struct {
+    mode: u12 = 0,
+    uid: u32 = default_id,
+    gid: u32 = default_id,
+
+    /// What is made with `kind` when nothing says otherwise.
+    fn initial(kind: Kind) Attrs {
+        return .{ .mode = switch (kind) {
+            .dir => 0o755,
+            .symlink => 0o777,
+            .file, .free => 0o644,
+        } };
+    }
+};
+
+/// What a program wants of a file: the bits of one digit of a mode.
+pub const Want = packed struct(u3) {
+    execute: bool = false,
+    write: bool = false,
+    read: bool = false,
+
+    fn bits(w: Want) u12 {
+        return @as(u3, @bitCast(w));
+    }
+};
+
 pub const Inode = struct {
     kind: Kind,
     cur_len_bytes: u64,
@@ -306,6 +357,10 @@ pub const Inode = struct {
     check_to: u32 = std.math.maxInt(u32),
     /// The page `dataDiffers` last found to differ, looked at first.
     differs_at: u32 = 0,
+    /// The owner and the permission bits, now and after a power loss: a
+    /// change of them is a change of names' kind, in the journal.
+    attrs: Attrs = .{},
+    dur_attrs: Attrs = .{},
 };
 
 const Dentry = struct {
@@ -322,7 +377,7 @@ const Dentry = struct {
     }
 };
 
-const OpKind = enum(u8) { link, unlink, rename };
+const OpKind = enum(u8) { link, unlink, rename, attrs };
 
 const JournalOp = struct {
     kind: OpKind,
@@ -334,6 +389,8 @@ const JournalOp = struct {
     parent2: InodeId,
     name2_len: u8,
     name2: [name_bytes_max]u8,
+    /// `.attrs`: what the inode's become.
+    attrs: Attrs = .{},
 };
 
 pub const Handle = struct {
@@ -528,9 +585,16 @@ pub const Vfs = struct {
 
     handles: []Handle,
 
+    /// Who makes the calls from here on, or null: nobody is refused
+    /// anything, and what is made has the default owner and bits (no
+    /// permissions modelled, or the test itself).
+    who: ?*const User,
+
     scratch_page: [page_bytes]u8 align(16),
     /// Alternating buffers for paths rewritten by symlink expansion.
     path_bufs: [2][path_bytes_max]u8,
+    /// The directory in which `lookupEx` found the last name it followed.
+    last_dir: InodeId = root_inode,
 
     pub fn init(gpa: Allocator, limits: Limits, persona: Persona) !Vfs {
         assert(limits.pages_max >= 2);
@@ -601,6 +665,7 @@ pub const Vfs = struct {
     /// Formats a fresh, empty filesystem.
     pub fn reset(v: *Vfs, persona: Persona) void {
         v.persona = persona;
+        v.who = null;
         v.now_ns = 0;
         v.epoch = 1; // handle values must be identical across runs of a seed
         v.commit_seq = 1;
@@ -646,6 +711,8 @@ pub const Vfs = struct {
             .journal_refs = 0,
             .open_count = 0,
             .mtime_ns = 0,
+            .attrs = .initial(.dir),
+            .dur_attrs = .initial(.dir),
         };
     }
 
@@ -1114,6 +1181,8 @@ pub const Vfs = struct {
                 .journal_refs = 0,
                 .open_count = 0,
                 .mtime_ns = v.now_ns,
+                .attrs = .initial(kind),
+                .dur_attrs = .initial(kind),
             };
             return @intCast(idx);
         }
@@ -1305,6 +1374,7 @@ pub const Vfs = struct {
 
     fn step(v: *Vfs, cur: InodeId, name: []const u8) Error!InodeId {
         if (v.inodes[cur].kind != .dir) return v.throughNonDir();
+        try v.need(cur, .{ .execute = true });
         if (std.mem.eql(u8, name, ".")) return cur;
         if (std.mem.eql(u8, name, "..")) return v.inodes[cur].parent;
         const canonical = v.canonicalName(name);
@@ -1329,10 +1399,12 @@ pub const Vfs = struct {
             const next = try v.step(cur, c.name);
             const is_last = v.nextComponent(c.rest) == null;
             if (v.inodes[next].kind != .symlink or (is_last and !follow_last)) {
+                v.last_dir = cur;
                 cur = next;
                 rest = c.rest;
                 continue;
             }
+            if (is_last) try v.sharedDir(cur, next, false);
             hops += 1;
             if (v.resources.symlink_hops) |max| if (hops > max) {
                 v.refused(.symlink_hops, max, 0);
@@ -1373,6 +1445,7 @@ pub const Vfs = struct {
         const prefix = path[0 .. @intFromPtr(last_name.ptr) - @intFromPtr(path.ptr)];
         const parent = try v.lookupEx(dir, prefix, true);
         if (v.inodes[parent].kind != .dir) return v.throughNonDir();
+        try v.need(parent, .{ .execute = true });
         // A directory deleted while a handle held it: nothing is made in
         // it. Windows answers DELETE_PENDING, which std retries and then
         // calls busy; POSIX answers ENOENT. Without this a file made in it
@@ -1381,6 +1454,165 @@ pub const Vfs = struct {
         if (parent != root_inode and v.inodes[parent].cur_links == 0)
             return if (v.persona.mandatoryLocks()) error.FileBusy else error.FileNotFound;
         return .{ .parent = parent, .name = name };
+    }
+
+    // ------------------------------------------------------------------
+    // Owners and permission bits (revision 212)
+    //
+    // Checked as Linux checks them (`fs/namei.c`, `fs/attr.c`), each at
+    // the place in its operation where Linux does, since that decides
+    // which of two errors a program sees.
+
+    /// Whether whoever makes the calls may use `ino` for `want`: the
+    /// owner's bits count for the owner, else the group's for a member,
+    /// else the others'. Root may do all but execute a file nobody may.
+    pub fn may(v: *const Vfs, ino: InodeId, want: Want) bool {
+        const u = v.who orelse return true;
+        const i = &v.inodes[ino];
+        const m = i.attrs.mode;
+        if (u.uid == 0) return i.kind == .dir or !want.execute or m & 0o111 != 0;
+        const shift: u4 = if (u.uid == i.attrs.uid) 6 else if (u.inGroup(i.attrs.gid)) 3 else 0;
+        return m >> shift & want.bits() == want.bits();
+    }
+
+    /// `EACCES` unless `may`.
+    pub fn need(v: *const Vfs, ino: InodeId, want: Want) Error!void {
+        if (!v.may(ino, want)) return error.AccessDenied;
+    }
+
+    /// A name may be added to directory `dir`.
+    fn mayCreateIn(v: *const Vfs, dir: InodeId) Error!void {
+        return v.need(dir, .{ .write = true, .execute = true });
+    }
+
+    /// The name of `ino` may be taken out of `dir` (Linux's `may_delete`):
+    /// where the directory's sticky bit is set, only by the owner of the
+    /// one or the other (`EPERM`).
+    fn mayRemoveFrom(v: *const Vfs, dir: InodeId, ino: InodeId) Error!void {
+        try v.mayCreateIn(dir);
+        const u = v.who orelse return;
+        const d = v.inodes[dir].attrs;
+        if (d.mode & 0o1000 == 0 or u.uid == 0 or u.uid == d.uid or u.uid == v.inodes[ino].attrs.uid) return;
+        return error.PermissionDenied;
+    }
+
+    /// Whoever makes the calls owns `ino`, or is root.
+    pub fn owns(v: *const Vfs, ino: InodeId) bool {
+        const u = v.who orelse return true;
+        return u.uid == 0 or u.uid == v.inodes[ino].attrs.uid;
+    }
+
+    /// A hard link to a file of someone else's, which Linux refuses
+    /// (`EPERM`) unless it is an ordinary file the caller may read and
+    /// write (`/proc/sys/fs/protected_hardlinks`, which distributions
+    /// set).
+    fn mayLink(v: *const Vfs, ino: InodeId) Error!void {
+        if (v.persona != .linux_ext4 and v.persona != .linux_xfs) return;
+        if (v.owns(ino)) return;
+        const i = &v.inodes[ino];
+        const m = i.attrs.mode;
+        if (i.kind == .file and m & 0o4000 == 0 and m & 0o2010 != 0o2010 and v.may(ino, .{ .read = true, .write = true })) return;
+        return error.PermissionDenied;
+    }
+
+    /// What distributions set for directories like `/tmp`, sticky and
+    /// open to others (`/proc/sys/fs/protected_symlinks` 1 and
+    /// `protected_regular` 2): a link at the end of a path is followed
+    /// only if it is the caller's or the directory's owner's, and a create
+    /// opens a file that is there already only if the same holds of it.
+    /// Root is refused too.
+    fn sharedDir(v: *const Vfs, dir: InodeId, ino: InodeId, group_too: bool) Error!void {
+        const u = v.who orelse return;
+        if (v.persona != .linux_ext4 and v.persona != .linux_xfs) return;
+        const d = v.inodes[dir].attrs;
+        const uid = v.inodes[ino].attrs.uid;
+        if (d.mode & 0o1000 == 0 or uid == d.uid or uid == u.uid) return;
+        if (d.mode & 0o002 != 0 or (group_too and d.mode & 0o020 != 0)) return error.AccessDenied;
+    }
+
+    /// The owner and bits of what the caller makes in `parent` asking for
+    /// `mode`: a directory with the set-group bit gives its group, and to
+    /// a directory the bit too; on the BSDs and macOS every directory
+    /// gives its group.
+    fn attrsFor(v: *const Vfs, parent: InodeId, kind: Kind, mode: u12) Attrs {
+        const u = v.who orelse return .initial(kind);
+        const from = v.inodes[parent].attrs;
+        const gives = from.mode & 0o2000 != 0;
+        const bsd = v.persona == .macos_apfs or v.persona == .freebsd_zfs;
+        var a: Attrs = .{ .uid = u.uid, .gid = if (gives or bsd) from.gid else u.gid };
+        a.mode = switch (kind) {
+            .symlink => 0o777,
+            // `mkdir` keeps the sticky bit and neither of the others.
+            .dir => mode & 0o1777 & ~u.umask,
+            .file, .free => mode & ~u.umask,
+        };
+        if (kind == .dir and gives) a.mode |= 0o2000;
+        // A program that is not in the group makes no set-group file for it
+        // (asked before the umask: `vfs_prepare_mode`).
+        if (kind == .file and mode & 0o2010 == 0o2010 and u.uid != 0 and !u.inGroup(a.gid)) a.mode &= ~@as(u12, 0o2000);
+        return a;
+    }
+
+    /// Changes the owner and bits of `ino` for whoever asks: nothing is
+    /// checked. In the journal like a change of names: a power loss may
+    /// lose it, `fsync` of the file keeps it and `fdatasync` need not.
+    pub fn setAttrs(v: *Vfs, ino: InodeId, attrs: Attrs) void {
+        var op = makeOp(.attrs, ino, ino, "", ino, "", false);
+        op.attrs = attrs;
+        v.journalAppend(op);
+        v.inodes[ino].attrs = attrs;
+    }
+
+    /// `chmod`: for the owner or root (`EPERM`). The set-group bit is
+    /// dropped for one who is not in the file's group.
+    pub fn changeMode(v: *Vfs, ino: InodeId, mode: u12) Error!void {
+        if (!v.owns(ino)) return error.PermissionDenied;
+        var a = v.inodes[ino].attrs;
+        a.mode = mode;
+        if (v.who) |u| if (u.uid != 0 and !u.inGroup(a.gid)) {
+            a.mode &= ~@as(u12, 0o2000);
+        };
+        v.setAttrs(ino, a);
+    }
+
+    /// `chown`: only root gives a file away; its owner may give it to
+    /// another group of theirs (`EPERM`). What it is run as goes with it:
+    /// the set-user and set-group bits of a file are dropped, for root too.
+    pub fn changeOwner(v: *Vfs, ino: InodeId, uid: ?u32, gid: ?u32) Error!void {
+        const i = &v.inodes[ino];
+        var a = i.attrs;
+        if (v.who) |u| if (u.uid != 0) {
+            if (uid) |to| if (u.uid != a.uid or to != a.uid) return error.PermissionDenied;
+            if (gid) |to| if (u.uid != a.uid or !(to == a.gid or u.inGroup(to))) return error.PermissionDenied;
+        };
+        if (i.kind != .dir) a.mode = v.withoutSetId(ino);
+        // Naming neither is anyone's to ask, but not to take those bits.
+        if (a.mode != i.attrs.mode and !v.owns(ino)) return error.PermissionDenied;
+        if (uid) |to| a.uid = to;
+        if (gid) |to| a.gid = to;
+        v.setAttrs(ino, a);
+    }
+
+    /// The bits of `ino` without those a change of what it holds or of
+    /// whose it is takes away: set-user always, set-group where the group
+    /// may execute it (or for one who is not in the group).
+    fn withoutSetId(v: *const Vfs, ino: InodeId) u12 {
+        const a = v.inodes[ino].attrs;
+        const outsider = if (v.who) |u| u.uid != 0 and !u.inGroup(a.gid) else false;
+        var m = a.mode & ~@as(u12, 0o4000);
+        if (m & 0o2000 != 0 and (m & 0o010 != 0 or outsider)) m &= ~@as(u12, 0o2000);
+        return m;
+    }
+
+    /// A write by anyone but root takes the set-user and set-group bits.
+    fn contentsChanged(v: *Vfs, ino: InodeId) void {
+        const u = v.who orelse return;
+        if (u.uid == 0) return;
+        var a = v.inodes[ino].attrs;
+        const mode = v.withoutSetId(ino);
+        if (mode == a.mode) return;
+        a.mode = mode;
+        v.setAttrs(ino, a);
     }
 
     // ------------------------------------------------------------------
@@ -1433,6 +1665,7 @@ pub const Vfs = struct {
     fn makeOp(kind: OpKind, ino: InodeId, parent: InodeId, name: []const u8, parent2: InodeId, name2: []const u8, replaced: bool) JournalOp {
         var op: JournalOp = undefined;
         op.kind = kind;
+        op.attrs = .{};
         op.inode = ino;
         op.replaced_existing = replaced;
         op.parent = parent;
@@ -1488,6 +1721,7 @@ pub const Vfs = struct {
                 d.name_len = op.name2_len;
                 @memcpy(d.name[0..name2.len], name2);
             },
+            .attrs => v.inodes[op.inode].dur_attrs = op.attrs,
         }
     }
 
@@ -1517,6 +1751,11 @@ pub const Vfs = struct {
         v.journal_len = remaining;
     }
 
+    /// Makes every change of names, owners and bits so far durable.
+    pub fn commitNames(v: *Vfs) void {
+        v.commitJournal(v.journal_len);
+    }
+
     pub fn journalPending(v: *const Vfs) u32 {
         return v.journal_len;
     }
@@ -1524,7 +1763,15 @@ pub const Vfs = struct {
     // ------------------------------------------------------------------
     // Namespace operations
 
-    pub const CreateOptions = struct { exclusive: bool = false, truncate: bool = true };
+    pub const CreateOptions = struct {
+        exclusive: bool = false,
+        truncate: bool = true,
+        /// The bits asked for, for a file it makes.
+        mode: u12 = 0o666,
+        /// What a file that is there already is opened for. One it makes
+        /// is open for anything, whatever its bits.
+        want: Want = .{ .write = true },
+    };
 
     pub fn createFile(v: *Vfs, dir: InodeId, path: []const u8, options: CreateOptions) Error!InodeId {
         return v.createFileVia(dir, path, options, 0);
@@ -1553,10 +1800,14 @@ pub const Vfs = struct {
                 };
             }
             if (v.inodes[ino].kind == .dir) return error.IsDir;
+            // Of a link's target, the directory its name is in.
+            try v.sharedDir(if (ino == v.cur_dentries[idx].inode) pn.parent else v.last_dir, ino, true);
+            try v.need(ino, options.want);
             if (options.truncate) try v.setLength(ino, 0);
             return ino;
         }
-        return v.link(pn.parent, pn.name, .file);
+        try v.mayCreateIn(pn.parent);
+        return v.link(pn.parent, pn.name, .file, options.mode);
     }
 
     fn freeDentrySlot(v: *Vfs) Error!usize {
@@ -1582,10 +1833,13 @@ pub const Vfs = struct {
         v.journalAppend(makeOp(.link, ino, parent, name, parent, "", false));
     }
 
-    fn link(v: *Vfs, parent: InodeId, name: []const u8, kind: Kind) Error!InodeId {
+    fn link(v: *Vfs, parent: InodeId, name: []const u8, kind: Kind, mode: u12) Error!InodeId {
         const slot = try v.freeDentrySlot();
         const ino = try v.inodeAlloc(kind, v.inodes[parent].device);
         v.inodes[ino].parent = parent;
+        // With the inode, so they are there whenever its name is.
+        v.inodes[ino].attrs = v.attrsFor(parent, kind, mode);
+        v.inodes[ino].dur_attrs = v.inodes[ino].attrs;
         v.inodes[ino].device = v.inodes[parent].device;
         v.addDentry(slot, parent, name, ino);
         v.touchData(ino);
@@ -1630,6 +1884,9 @@ pub const Vfs = struct {
     /// nothing is, `FileTooBig`. A seed that fails leaves no file, but may
     /// leave the directories it made.
     pub fn seed(v: *Vfs, path: []const u8, contents: []const u8) Error!bool {
+        const who = v.who;
+        defer v.who = who;
+        v.who = null;
         var rest = path;
         var last: ?[]const u8 = null;
         while (v.nextComponent(rest)) |c| {
@@ -1728,6 +1985,7 @@ pub const Vfs = struct {
         const n = pagesFor(from.cur_len_bytes);
         if (n == 0) return;
         if (src == dst) return error.OperationUnsupported;
+        v.contentsChanged(dst);
         v.dataReplaced(dst);
         const src_slots = v.curSlots(src);
         const dst_slots = v.curSlots(dst);
@@ -1757,6 +2015,8 @@ pub const Vfs = struct {
         // Linux: the name taken first, then the two mounts compared, then
         // the directory refused (`do_linkat`, `vfs_link`).
         if (v.inodes[ino].device != v.inodes[pn.parent].device) return error.CrossDevice;
+        try v.mayLink(ino);
+        try v.mayCreateIn(pn.parent);
         if (v.inodes[ino].kind == .dir) return error.PermissionDenied;
         // A filesystem with no hard links (FAT, exFAT): `EPERM`, as
         // `vfs_link` answers one with no link operation.
@@ -1771,12 +2031,13 @@ pub const Vfs = struct {
         if (target.len > path_bytes_max) return error.NameTooLong;
         const pn = try v.resolveParent(dir, path);
         if (v.findCur(pn.parent, pn.name) != null) return error.PathAlreadyExists;
+        try v.mayCreateIn(pn.parent);
         if (v.diskFull(null, 0, v.inodes[pn.parent].device)) return error.NoSpaceLeft;
         if (v.free_pages_len == 0) {
             v.hit(.pages_max);
             return error.NoSpaceLeft;
         }
-        const ino = try v.link(pn.parent, pn.name, .symlink);
+        const ino = try v.link(pn.parent, pn.name, .symlink, 0o777);
         const n = v.write(ino, 0, target) catch unreachable; // one page is free
         assert(n == target.len);
         v.syncData(ino);
@@ -1790,15 +2051,32 @@ pub const Vfs = struct {
     }
 
     pub fn makeDir(v: *Vfs, dir: InodeId, path: []const u8) Error!InodeId {
+        return v.makeDirAs(dir, path, 0o777);
+    }
+
+    /// `makeDir`, asking for the permission bits `mode`.
+    pub fn makeDirAs(v: *Vfs, dir: InodeId, path: []const u8, mode: u12) Error!InodeId {
         const pn = try v.resolveParent(dir, path);
         if (v.findCur(pn.parent, pn.name) != null) return error.PathAlreadyExists;
-        return v.link(pn.parent, pn.name, .dir);
+        try v.mayCreateIn(pn.parent);
+        return v.link(pn.parent, pn.name, .dir, mode);
     }
 
     pub const MakePathStatus = enum { existed, created };
 
     /// Creates every missing directory along `path`.
-    pub fn makePath(v: *Vfs, dir: InodeId, path: []const u8) Error!struct { inode: InodeId, status: MakePathStatus } {
+    pub fn makePath(v: *Vfs, dir: InodeId, path: []const u8) Error!MadePath {
+        return v.makePathAs(dir, path, 0o777, true);
+    }
+
+    pub const MadePath = struct { inode: InodeId, status: MakePathStatus };
+
+    /// `makePath`, asking for the permission bits `mode` for each. A
+    /// symbolic link at the end of the path, to a directory too, is
+    /// `NotDir` on POSIX unless `last_may_be_link`: std's `createDirPath`
+    /// asks what is there without following it (found by the differential
+    /// test of permissions). A link to nothing always is.
+    pub fn makePathAs(v: *Vfs, dir: InodeId, path: []const u8, mode: u12, last_may_be_link: bool) Error!MadePath {
         var cur = v.startDir(dir, path);
         var rest = path;
         var status: MakePathStatus = .existed;
@@ -1811,13 +2089,19 @@ pub const Vfs = struct {
             const name = v.canonicalName(c.name);
             try v.validateName(name);
             if (v.inodes[cur].kind != .dir) return error.NotDir;
+            try v.need(cur, .{ .execute = true });
             if (v.findCur(cur, name)) |idx| {
                 const found = v.cur_dentries[idx].inode;
-                cur = if (v.inodes[found].kind == .symlink) try v.lookupEx(cur, name, true) else found;
+                cur = if (v.inodes[found].kind == .symlink) blk: {
+                    if (v.persona.win32Names()) break :blk try v.lookupEx(cur, name, true);
+                    if (!last_may_be_link and v.nextComponent(rest) == null) return error.NotDir;
+                    break :blk v.lookupEx(cur, name, true) catch |err| return if (err == error.FileNotFound) error.NotDir else err;
+                } else found;
                 if (v.inodes[cur].kind != .dir) return error.NotDir;
                 status = .existed;
             } else {
-                cur = try v.link(cur, name, .dir);
+                try v.mayCreateIn(cur);
+                cur = try v.link(cur, name, .dir, mode);
                 status = .created;
             }
         }
@@ -1839,6 +2123,7 @@ pub const Vfs = struct {
         const pn = try v.resolveParent(dir, path);
         const idx = v.findCur(pn.parent, pn.name) orelse return error.FileNotFound;
         const ino = v.cur_dentries[idx].inode;
+        try v.mayRemoveFrom(pn.parent, ino);
         if (v.inodes[ino].kind == .dir) return error.IsDir;
         v.unlinkAt(pn.parent, idx);
     }
@@ -1847,6 +2132,7 @@ pub const Vfs = struct {
         const pn = try v.resolveParent(dir, path);
         const idx = v.findCur(pn.parent, pn.name) orelse return error.FileNotFound;
         const ino = v.cur_dentries[idx].inode;
+        try v.mayRemoveFrom(pn.parent, ino);
         if (v.inodes[ino].kind != .dir) return error.NotDir;
         // A mount point is busy (`EBUSY`), empty or not.
         if (v.deviceRoot(ino)) return error.FileBusy;
@@ -1895,8 +2181,15 @@ pub const Vfs = struct {
         if (kind == .dir and v.isAncestor(ino, dst.parent)) return error.BadPathName;
         if (kind == .dir and v.persona.mandatoryLocks() and v.openBelow(ino)) return error.AccessDenied;
 
+        // A directory that changes its parent is written to (its `..`).
+        const moves_dir = kind == .dir and src.parent != dst.parent;
         var replaced = false;
-        if (src_busy and v.findCur(dst.parent, dst.name) == null) return error.FileBusy;
+        if (v.findCur(dst.parent, dst.name) == null) {
+            try v.mayRemoveFrom(src.parent, ino);
+            try v.mayCreateIn(dst.parent);
+            if (moves_dir) try v.need(ino, .{ .write = true });
+            if (src_busy) return error.FileBusy;
+        }
         if (v.findCur(dst.parent, dst.name)) |dst_idx| {
             if (dst_idx == src_idx) return;
             const victim = v.cur_dentries[dst_idx].inode;
@@ -1909,11 +2202,14 @@ pub const Vfs = struct {
             // kernels compare kinds first. Both found by the differential
             // test (`diff_fs_test.zig`), on Linux and on APFS.
             if (!v.persona.win32Names() and !(v.persona.renameComparesKindsFirst() and kind != .dir) and vkind == .dir and v.isAncestor(victim, src.parent)) return error.DirNotEmpty;
+            try v.mayRemoveFrom(src.parent, ino);
+            try v.mayRemoveFrom(dst.parent, victim);
             // Anything that is not a directory, a symbolic link included.
             if (kind != .dir and vkind == .dir) return error.IsDir;
             // A directory replaces only a directory: not a file, and on
             // POSIX not a symbolic link either (differential test).
             if (kind == .dir and (vkind == .file or (vkind == .symlink and !v.persona.win32Names()))) return error.NotDir;
+            if (moves_dir) try v.need(ino, .{ .write = true });
             if (src_busy or (vkind == .dir and v.deviceRoot(victim))) return error.FileBusy;
             if (vkind == .dir and v.hasChildren(victim)) return error.DirNotEmpty;
             v.cur_dentries[dst_idx].used = false;
@@ -1987,6 +2283,7 @@ pub const Vfs = struct {
         i.mtime_ns = v.now_ns;
         if (grew or !same_tick) v.touch(ino);
         if (grew) v.touchData(ino);
+        v.contentsChanged(ino);
         return done;
     }
 
@@ -2017,6 +2314,7 @@ pub const Vfs = struct {
         i.mtime_ns = v.now_ns;
         v.touch(ino);
         if (resized) v.touchData(ino);
+        v.contentsChanged(ino);
     }
 
     /// Makes `ino`'s data durable (no metadata).
@@ -2073,7 +2371,10 @@ pub const Vfs = struct {
             }
             return;
         }
-        if (i.kind != .dir) return;
+        if (i.kind != .dir) {
+            if (!data_only) v.commitAttrs(ino);
+            return;
+        }
         // posix_strict: commit through the last op that touches this directory.
         var last: u32 = 0;
         var k: u32 = 0;
@@ -2082,6 +2383,26 @@ pub const Vfs = struct {
             if (op.parent == ino or op.parent2 == ino) last = k + 1;
         }
         v.commitJournal(last);
+    }
+
+    /// posix_strict: the changes of the file's own owner and bits go out
+    /// with its `fsync`, and nothing else in the journal does.
+    fn commitAttrs(v: *Vfs, ino: InodeId) void {
+        const timed = v.timed_len;
+        var kept: u32 = 0;
+        var k: u32 = 0;
+        while (k < v.journal_len) : (k += 1) {
+            const op = v.journal[k];
+            if (op.kind == .attrs and op.inode == ino) {
+                v.applyOp(&op);
+                v.dropOp(&op);
+                if (k < timed) v.timed_len -= 1;
+                continue;
+            }
+            v.journal[kept] = op;
+            kept += 1;
+        }
+        v.journal_len = kept;
     }
 
     /// How many of the file's pages the next `sync` writes: those, inside
@@ -2593,6 +2914,7 @@ pub const Vfs = struct {
         }
         v.cur_hwm = out;
         v.inodes[root_inode].cur_links = 1;
+        v.inodes[root_inode].attrs = v.inodes[root_inode].dur_attrs;
         // Short names are not journaled: they are given again, in entry
         // order (NTFS keeps them on disk, so an ordinal can differ after a
         // crash here where it would not on a real volume).
@@ -2614,6 +2936,7 @@ pub const Vfs = struct {
                 continue;
             }
             // Live inode: cur view equals dur view after a crash.
+            i.attrs = i.dur_attrs;
             if (i.kind == .file) v.resetCurToDur(@intCast(idx));
         }
         return orphans;

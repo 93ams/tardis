@@ -26,15 +26,17 @@
 //! `getdents64`, `getcwd`, `fcntl` (descriptor flags, record locks and
 //! open-file-description locks), `flock`,
 //! `ioctl` (only to say that a file is not a terminal),
-//! `chmod`, `fchmod`, `fchown`, `getuid` and its three relatives, `clock_gettime`,
+//! `chmod`, `fchmod`, `fchmodat`, `chown` and its relatives, `umask`,
+//! `getuid` and its three relatives, `clock_gettime`,
 //! `clock_getres`, `gettimeofday`, `time`, `nanosleep`, `clock_nanosleep`,
 //! `select` and `pselect6` (a sleep with no descriptor, a wait on them with some; below),
 //! `sysinfo` (below), `getrandom`, and `futex` (waits and wakes, below).
 //!
-//! Not modelled, and answered as a single-user, single-process system
-//! would: owners and permission bits (every file is 0644 and every
-//! directory 0755, owned by user 1000; `fchmod` and `fchown` succeed and
-//! change nothing).
+//! Without `Options.permissions` (revision 212) owners and permission bits
+//! are answered as a single-user, single-process system would: every file
+//! is 0644 and every directory 0755, owned by user 1000; `chmod`, `fchmod`
+//! and `fchown` succeed and change nothing, and `umask`, `chown` and
+//! `fchmodat` are not the simulation's.
 //!
 //! POSIX record locks (`F_SETLK`, `F_SETLKW`, `F_GETLK`, revision 164)
 //! are recorded, held by the process that took them (the node's own, or
@@ -610,7 +612,7 @@ fn descriptorArgs(number: u64) u8 {
         42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288, 299, 307 => 0b1,
         232, 281, 441, 286, 287 => 0b1,
         233 => 0b101, // epoll_ctl
-        257, 262, 263, 258, 267, 269, 439, 332 => 0b1, // relative to a directory
+        257, 262, 263, 258, 267, 269, 439, 332, 260, 268, 452 => 0b1, // relative to a directory
         264, 316, 265 => 0b101, // renameat, renameat2, linkat
         9 => 0b10000, // mmap
         else => 0,
@@ -621,7 +623,7 @@ fn descriptorArgs(number: u64) u8 {
 /// closed is looked at only for a relative path.
 fn relative(number: u64) bool {
     return switch (number) {
-        257, 262, 263, 258, 267, 269, 439, 332, 264, 316, 265 => true,
+        257, 262, 263, 258, 267, 269, 439, 332, 264, 316, 265, 260, 268, 452 => true,
         else => false,
     };
 }
@@ -1058,9 +1060,9 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         26 => msync(s, a[0], a[1], @truncate(a[2])),
         7 => poll(s, a[0], a[1], pollDeadline(s, a[2])),
         271 => ppoll(s, a[0], a[1], a[2]),
-        2 => open(s, at_fdcwd, a[0], @truncate(a[1])),
-        85 => open(s, at_fdcwd, a[0], o_creat | o_wronly | o_trunc), // creat
-        257 => open(s, fd, a[1], @truncate(a[2])),
+        2 => open(s, at_fdcwd, a[0], @truncate(a[1]), @truncate(a[2])),
+        85 => open(s, at_fdcwd, a[0], o_creat | o_wronly | o_trunc, @truncate(a[1])), // creat
+        257 => open(s, fd, a[1], @truncate(a[2]), @truncate(a[3])),
         86 => link(s, at_fdcwd, a[0], at_fdcwd, a[1], 0),
         265 => link(s, fd, a[1], resolve(s, fdOf(a[2])), a[3], @truncate(a[4])),
         89 => readlink(s, at_fdcwd, a[0], a[1], a[2]),
@@ -1099,7 +1101,8 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
                 74 => fsync(s, fd, false),
                 75 => fsync(s, fd, true),
                 77 => ftruncate(s, fd, a[1]),
-                91, 93 => if (fd == root_fd or handleOf(s, fd) != null) 0 else fail(.BADF), // fchmod, fchown
+                91 => changeOpen(s, fd, .{ .mode = @truncate(a[1]) }), // fchmod
+                93 => changeOpen(s, fd, .{ .owner = .{ @truncate(a[1]), @truncate(a[2]) } }), // fchown
                 217 => getdents(s, fd, a[1], a[2]),
                 295 => vectors(s, fd, a[1], a[2], a[3], .read),
                 296 => vectors(s, fd, a[1], a[2], a[3], .write),
@@ -1113,17 +1116,25 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         87 => unlink(s, at_fdcwd, a[0], 0),
         84 => unlink(s, at_fdcwd, a[0], at_removedir),
         263 => unlink(s, fd, a[1], @truncate(a[2])),
-        83 => mkdir(s, at_fdcwd, a[0]),
-        258 => mkdir(s, fd, a[1]),
+        83 => mkdir(s, at_fdcwd, a[0], @truncate(a[1])),
+        258 => mkdir(s, fd, a[1], @truncate(a[2])),
         4 => statPath(s, at_fdcwd, a[0], a[1], 0, .old),
         6 => statPath(s, at_fdcwd, a[0], a[1], at_symlink_nofollow, .old),
         262 => statPath(s, fd, a[1], a[2], @truncate(a[3]), .old),
         332 => statPath(s, fd, a[1], a[4], @truncate(a[2]), .x),
-        21, 90 => access(s, at_fdcwd, a[0]), // access; chmod, which changes nothing
-        269, 439 => access(s, fd, a[1]),
+        21 => access(s, at_fdcwd, a[0], @truncate(a[1])),
+        269, 439 => access(s, fd, a[1], @truncate(a[2])),
+        90 => changePath(s, at_fdcwd, a[0], 0, .{ .mode = @truncate(a[1]) }), // chmod
+        268 => changePath(s, fd, a[1], 0, .{ .mode = @truncate(a[2]) }), // fchmodat
+        452 => changePath(s, fd, a[1], @truncate(a[3]), .{ .mode = @truncate(a[2]) }), // fchmodat2
+        92 => changePath(s, at_fdcwd, a[0], 0, .{ .owner = .{ @truncate(a[1]), @truncate(a[2]) } }), // chown
+        94 => changePath(s, at_fdcwd, a[0], at_symlink_nofollow, .{ .owner = .{ @truncate(a[1]), @truncate(a[2]) } }), // lchown
+        260 => changePath(s, fd, a[1], @truncate(a[4]), .{ .owner = .{ @truncate(a[2]), @truncate(a[3]) } }), // fchownat
+        95 => umask(s, @truncate(a[0])),
         79 => getcwd(a[0], a[1]),
         63 => uname(a[0]),
-        102, 104, 107, 108 => owner_id, // getuid, getgid, geteuid, getegid
+        102, 107 => s.currentUser().uid, // getuid, geteuid
+        104, 108 => s.currentUser().gid, // getgid, getegid
         228 => clockGettime(s, @truncate(a[0]), a[1]),
         229 => if (clockOf(@truncate(a[0])) == null) fail(.INVAL) else clockGetres(a[1]),
         96 => gettimeofday(s, a[0]),
@@ -1420,7 +1431,7 @@ fn libcProbe(path: []const u8) bool {
     return false;
 }
 
-fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
+fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32, mode: u32) ?u64 {
     const path = cstr(path_ptr) orelse return fail(.FAULT);
     // `O_PATH` takes no other flag but `O_DIRECTORY`, `O_NOFOLLOW` and
     // `O_CLOEXEC`: Linux ignores the rest, and opens nothing for reading.
@@ -1464,7 +1475,11 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
     var handle: Io.File.Handle = undefined;
     if (flags & o_creat != 0) {
         if (flags & o_directory != 0) return fail(.INVAL);
+        // What it wants of a file that is there: `O_TRUNC` writes to it,
+        // whatever the access (`std.Io` cannot say read only here).
+        s.create_want = .{ .read = acc != o_wronly, .write = acc != 0 or flags & o_trunc != 0 };
         const f = dir.createFile(io, path, .{
+            .permissions = .fromMode(mode & 0o7777),
             .read = acc != o_wronly,
             .truncate = flags & o_trunc != 0,
             .exclusive = flags & o_excl != 0,
@@ -1474,9 +1489,9 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
             h.writable = false;
         } else |_| {};
     } else if (flags & o_directory != 0) {
-        const d = dir.openDir(io, path, .{}) catch |err| return fail(errnoOf(err));
+        const d = dir.openDir(io, path, .{ .iterate = flags & o_path == 0 }) catch |err| return fail(openErrno(s, dirfd, path, flags, err));
         // Linux refuses a directory opened for writing.
-        if (acc != 0) {
+        if (acc != 0 or flags & o_trunc != 0) {
             d.close(io);
             return fail(.ISDIR);
         }
@@ -1489,7 +1504,8 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
                 else => .read_write,
             },
             .allow_directory = true,
-        }) catch |err| return fail(errnoOf(err));
+            .path_only = flags & o_path != 0,
+        }) catch |err| return fail(openErrno(s, dirfd, path, flags, err));
         handle = f.handle;
         // A directory with O_TRUNC is EISDIR, whatever the access.
         if (flags & o_trunc != 0 and isDirHandle(s, f.handle)) {
@@ -1498,6 +1514,12 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
         }
         // Linux truncates a regular file even when it is opened read-only.
         if (flags & o_trunc != 0) {
+            if (acc == 0) if (s.vfs.handle(@bitCast(@as(i32, f.handle)))) |h| {
+                s.vfs.need(h.inode, .{ .write = true }) catch |err| {
+                    f.close(io);
+                    return fail(errnoOf(err));
+                };
+            } else |_| {};
             const held = holdTemp(s, f);
             // Part of the open, not an operation of its own (revision 177).
             const quiet = s.rulesQuiet();
@@ -1530,12 +1552,23 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32) ?u64 {
 /// fault, so a program that passes `O_NOFOLLOW` runs as it did before the
 /// flag was looked at (revision 163).
 fn lastIsLink(s: *Sim, dirfd: i32, path: []const u8) bool {
+    return kindAt(s, dirfd, path, false) == .symlink;
+}
+
+fn kindAt(s: *Sim, dirfd: i32, path: []const u8, follow: bool) ?vfs_mod.Kind {
     const base: vfs_mod.InodeId = if (dirfd == at_fdcwd or dirfd == root_fd or (path.len > 0 and path[0] == '/'))
         vfs_mod.root_inode
     else
-        (handleOf(s, dirfd) orelse return false).inode;
-    const ino = s.vfs.lookupEx(base, path, false) catch return false;
-    return s.vfs.inodes[ino].kind == .symlink;
+        (handleOf(s, dirfd) orelse return null).inode;
+    const ino = s.vfs.lookupEx(base, path, follow) catch return null;
+    return s.vfs.inodes[ino].kind;
+}
+
+/// The errno of an `open` that failed: Linux says that a directory cannot
+/// be written before it looks at its bits (`may_open`).
+fn openErrno(s: *Sim, dirfd: i32, path: []const u8, flags: u32, err: anyerror) E {
+    if (err == error.AccessDenied and (flags & o_accmode != 0 or flags & o_trunc != 0) and kindAt(s, dirfd, path, true) == .dir) return .ISDIR;
+    return errnoOf(err);
 }
 
 fn isDirHandle(s: *Sim, handle: Io.File.Handle) bool {
@@ -2699,20 +2732,21 @@ fn unlink(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32) ?u64 {
     return 0;
 }
 
-fn mkdir(s: *Sim, dirfd: i32, path_ptr: u64) ?u64 {
+fn mkdir(s: *Sim, dirfd: i32, path_ptr: u64, mode: u32) ?u64 {
     const path = cstr(path_ptr) orelse return fail(.FAULT);
     const dir = switch (dirOf(s, dirfd, path)) {
         .dir => |d| d,
         .closed => return fail(.BADF),
         .foreign => return null,
     };
-    dir.createDir(s.io(), path, .default_dir) catch |err| return fail(errnoOf(err));
+    dir.createDir(s.io(), path, .fromMode(mode & 0o7777)) catch |err| return fail(errnoOf(err));
     return 0;
 }
 
-/// Whether the path names something. Permission bits are not modelled, so
-/// the mode asked about is not looked at.
-fn access(s: *Sim, dirfd: i32, path_ptr: u64) ?u64 {
+/// `access` and its relatives: whether the path names something and, with
+/// permissions modelled, whether the caller may use it so.
+fn access(s: *Sim, dirfd: i32, path_ptr: u64, mode: u32) ?u64 {
+    if (s.modelsPermissions() and mode & ~@as(u32, 7) != 0) return fail(.INVAL);
     const path = cstr(path_ptr) orelse return fail(.FAULT);
     const dir = switch (dirOf(s, dirfd, path)) {
         .dir => |d| d,
@@ -2721,8 +2755,82 @@ fn access(s: *Sim, dirfd: i32, path_ptr: u64) ?u64 {
     };
     // Through a stat: `std.Io`'s `access` has no "not a directory", and
     // the kernel's has (found by the differential test).
-    _ = dir.statFile(s.io(), path, .{}) catch |err| return fail(errnoOf(err));
+    const st = dir.statFile(s.io(), path, .{}) catch |err| return fail(errnoOf(err));
+    if (s.modelsPermissions()) s.vfs.need(inodeOf(&st), @bitCast(@as(u3, @truncate(mode)))) catch |err| return fail(errnoOf(err));
     return 0;
+}
+
+/// The inode of the simulated filesystem a stat is of.
+fn inodeOf(st: *const Io.File.Stat) vfs_mod.InodeId {
+    return @intCast(st.inode - 1);
+}
+
+/// What `chmod` or `chown` makes of a file; -1 leaves a number as it is.
+const Change = union(enum) {
+    mode: u32,
+    owner: [2]u32,
+
+    fn id(v: u32) ?u32 {
+        return if (v == std.math.maxInt(u32)) null else v;
+    }
+};
+
+/// `chmod`, `chown` and their relatives by path. Without
+/// `Options.permissions` they change nothing, and only say whether the
+/// path names something.
+fn changePath(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32, change: Change) ?u64 {
+    if (!s.modelsPermissions()) {
+        // Only `chmod` was answered before permissions were modelled; the
+        // others are as they were, not the simulation's.
+        return if (change == .mode and flags == 0 and dirfd == at_fdcwd) access(s, dirfd, path_ptr, 0) else null;
+    }
+    if (flags & ~@as(u32, at_symlink_nofollow) != 0) return null;
+    const path = cstr(path_ptr) orelse return fail(.FAULT);
+    const dir = switch (dirOf(s, dirfd, path)) {
+        .dir => |d| d,
+        .closed => return fail(.BADF),
+        .foreign => return null,
+    };
+    // Through a stat first, which says "not a directory" where `std.Io`'s
+    // calls cannot; it finds what the change would.
+    _ = dir.statFile(s.io(), path, .{ .follow_symlinks = flags == 0 }) catch |err| return fail(errnoOf(err));
+    switch (change) {
+        .mode => |m| dir.setFilePermissions(s.io(), path, .fromMode(m & 0o7777), .{ .follow_symlinks = flags == 0 }) catch |err| return fail(errnoOf(err)),
+        .owner => |o| dir.setFileOwner(s.io(), path, Change.id(o[0]), Change.id(o[1]), .{ .follow_symlinks = flags == 0 }) catch |err| return fail(errnoOf(err)),
+    }
+    return 0;
+}
+
+/// `fchmod` and `fchown`.
+fn changeOpen(s: *Sim, fd: i32, change: Change) u64 {
+    if (!s.modelsPermissions()) return if (fd == root_fd or handleOf(s, fd) != null) 0 else fail(.BADF);
+    const io = s.io();
+    if (fd == root_fd) {
+        const d = Sim.rootDir();
+        switch (change) {
+            .mode => |m| d.setPermissions(io, .fromMode(m & 0o7777)) catch |err| return fail(errnoOf(err)),
+            .owner => |o| d.setOwner(io, Change.id(o[0]), Change.id(o[1])) catch |err| return fail(errnoOf(err)),
+        }
+        return 0;
+    }
+    if (handleOf(s, fd) == null) return fail(.BADF);
+    const f = fileOf(fd);
+    switch (change) {
+        .mode => |m| f.setPermissions(io, .fromMode(m & 0o7777)) catch |err| return fail(errnoOf(err)),
+        .owner => |o| f.setOwner(io, Change.id(o[0]), Change.id(o[1])) catch |err| return fail(errnoOf(err)),
+    }
+    return 0;
+}
+
+/// `umask`: the program's from now on, and what it was. Without
+/// `Options.permissions` it is not the simulation's.
+fn umask(s: *Sim, mask: u32) ?u64 {
+    if (s.users.len == 0) return null;
+    var u = s.currentUser();
+    const was = u.umask;
+    u.umask = @truncate(mask & 0o777);
+    s.setUser(u);
+    return was;
 }
 
 // --- links read ----------------------------------------------------------------
@@ -2838,8 +2946,23 @@ fn uname(buf_ptr: u64) u64 {
 
 // --- stat ----------------------------------------------------------------------
 
-/// Every file belongs to this user and group, who is also the caller.
-pub const owner_id = 1000;
+/// Every file belongs to this user and group, who is also the caller,
+/// unless permissions are modelled (`Options.permissions`).
+pub const owner_id = vfs_mod.default_id;
+
+/// The owner, group and bits of the file a stat is of.
+fn attrsOf(st: *const Io.File.Stat) vfs_mod.Attrs {
+    const plain: vfs_mod.Attrs = .{ .mode = switch (st.kind) {
+        .directory => 0o755,
+        .sym_link => 0o777,
+        else => 0o644,
+    } };
+    const s = Sim.activeOrNull() orelse return plain;
+    if (!s.modelsPermissions()) return plain;
+    const number: u64 = if (@TypeOf(st.inode) == void) return plain else st.inode;
+    if (number == 0 or number > s.vfs.inodes.len) return plain;
+    return s.vfs.inodes[@intCast(number - 1)].attrs;
+}
 
 /// x86_64 `struct stat`, as the kernel fills it.
 const KernelStat = extern struct {
@@ -2910,11 +3033,11 @@ const Fields = struct { mode: u32, blocks: u64, sec: i64, nsec: u32 };
 fn fields(st: *const Io.File.Stat) Fields {
     const ns: i128 = st.mtime.nanoseconds;
     return .{
-        .mode = switch (st.kind) {
-            .directory => 0o040755,
-            .sym_link => 0o120777,
-            else => 0o100644,
-        },
+        .mode = Sim.typeBits(switch (st.kind) {
+            .directory => .dir,
+            .sym_link => .symlink,
+            else => .file,
+        }) | attrsOf(st).mode,
         .blocks = std.mem.alignForward(u64, st.size, vfs_mod.page_bytes) / 512,
         .sec = @intCast(@divFloor(ns, std.time.ns_per_s)),
         .nsec = @intCast(@mod(ns, std.time.ns_per_s)),
@@ -2932,8 +3055,8 @@ fn putStat(st: *const Io.File.Stat, out_ptr: u64, comptime shape: enum { old, x 
                 .ino = st.inode,
                 .nlink = st.nlink,
                 .mode = f.mode,
-                .uid = owner_id,
-                .gid = owner_id,
+                .uid = attrsOf(st).uid,
+                .gid = attrsOf(st).gid,
                 .size = @intCast(st.size),
                 .blksize = vfs_mod.page_bytes,
                 .blocks = @intCast(f.blocks),
@@ -2948,8 +3071,8 @@ fn putStat(st: *const Io.File.Stat, out_ptr: u64, comptime shape: enum { old, x 
                 .mask = 0xfff, // STATX_BASIC_STATS | STATX_BTIME
                 .blksize = vfs_mod.page_bytes,
                 .nlink = @intCast(st.nlink),
-                .uid = owner_id,
-                .gid = owner_id,
+                .uid = attrsOf(st).uid,
+                .gid = attrsOf(st).gid,
                 .mode = @intCast(f.mode),
                 .ino = st.inode,
                 .size = st.size,

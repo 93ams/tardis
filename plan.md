@@ -872,6 +872,16 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 189: the system's resource limits; a regressions file.** `env.setResourceLimits` gives a node a disk of so many pages and files (`NoSpaceLeft`), a limit of open files (`ProcessFdQuotaExceeded`) and of links in a path (`SymLinkLoop`), counted by what the files hold now and not reported as limits of the simulation; `faults.no_space_ppm` and `faults.fd_quota_ppm` draw the first two as faults. `Options.regressions` names a text file of replay tokens that a failing check adds to and every check runs first.
 
+**Revision 211: services of a cluster** (`plan5.md` item 7). A service is a process with two tasks: the service, and one that waits to be told to cancel it. The cluster keeps what should run on each node; the nemesis asks it (`Sim.services`) after a crash or a kill, and spares a node with no process number left.
+
+**Revision 214: IPv6** (`plan5.md` item 13). `Net.Stack` says which packets a socket takes and how it names addresses, `Net.destination` where an address leads, and `Net.name` the address back; the three hold all that differs between the families, and a segment carries `wire6`. `reach6` is a second matrix of links, needed beside `reach`, so that cutting a link cuts both families and `cutIp6` one. DNS draws the order of a name's two addresses, one decision, only with `ipv6`. System-call mode follows the order of checks in Linux's `inet6_bind`, `tcp_v6_connect`, `__ip6_datagram_connect` and `udpv6_sendmsg`, each found or confirmed by the random comparison.
+
+**Revision 213: fibers' first frame** (`plan5.md` item 8). The trampoline clears the return-address register on arm64 and riscv64.
+
+**Revision 212: owners and permission bits** (`plan5.md` item 12). `Inode.attrs` and `dur_attrs` are the two views of an inode's owner and mode, and a change is a journal op of its own (`OpKind.attrs`), so that a crash keeps a prefix of the changes with the names around them. `Vfs.who` points at the user of the process whose task runs (`Sim.enterUser`, at each switch); null means that nothing is checked, which is what the test's own operations and runs without the option get. Each check stands where Linux's stands in its operation (`may_delete`, `may_create`, `may_open`, `may_linkat`, `may_follow_link`), because that decides which of two errors comes.
+
+**Revision 210: links and nodes that are slow** (`plan5.md` item 6). A link's speed is a time until which it is busy: a segment arrives at `max(now, busy) + size / speed + latency`, and no queue is kept. The table of links is made when the first is shaped.
+
 **Revision 209: why a run failed** (`plan5.md` item 5). A shrunk run is close to 1-minimal, so without any one kept decision it passes, and the passing run is the same up to that decision. The nearest is then the one without the last decision: no search is needed. Inputs and swarm draws are passed over when a fault or a switch also tells the runs apart.
 
 **Revision 208: richer chaos** (`plan5.md` item 4). The new actions come after the old ones in the nemesis's draw, and only those switched on are in it, so a nemesis without them draws from five as before.

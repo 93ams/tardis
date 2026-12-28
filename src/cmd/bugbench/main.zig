@@ -569,6 +569,7 @@ fn all(gpa: std.mem.Allocator, io: std.Io, comptime each: anytype) !bool {
     ok = try Each.call(gpa, io, "stale_read", "a stale read from a follower", @import("stale_read")) and ok;
     ok = try Each.call(gpa, io, "replica", "replica left behind by a partition", @import("replica")) and ok;
     ok = try Each.call(gpa, io, "workload_kv", "a deletion undone by a restart", @import("workload_kv")) and ok;
+    ok = try Each.call(gpa, io, "rolling_upgrade", "a new version that misreads an old one", @import("rolling_upgrade")) and ok;
     if (without) |w| if (!without_found) {
         std.debug.print("bugbench: no example is called `{s}`\n", .{w});
         return error.UnknownExample;

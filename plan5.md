@@ -18,19 +18,19 @@ An item is **done** when its last column holds. What cannot be done from this re
 | 3 (revision 207) | **Workload generator.** The test gives operations with typed inputs and a model; TARDIS draws sequences, one task or several, checks each result against the model, and shrinks to a short sequence. | M | A planted bug in a store is found and shrunk to its shortest sequence, without a hand-written loop. |
 | 4 (revision 208) | **Richer chaos.** Slow disks, full disks, killed processes, one-way partitions, a crash during recovery, node 0, and the test's own actions. | S-M | Each action is found by a test that needs it; a campaign that does not name them draws what it drew before. |
 | 5 (revision 209) | **Failure explanations.** The failing run beside the nearest passing one, and the decision that told them apart. | M | On the bug benchmark the decision named is the one the bug needs. |
-| 6 | **Realistic networks.** Latency by link, bandwidth, slow nodes. | M | A timeout that only a slow link reaches is found; a transfer takes the time its size says. |
-| 7 | **Cluster helper.** Start, stop, restart and upgrade the services of several nodes, with two versions running at once. | M | A replicated example is written with it, and a planted upgrade bug is found. |
+| 6 (revision 210) | **Realistic networks.** Latency by link, bandwidth, slow nodes. | M | A timeout that only a slow link reaches is found; a transfer takes the time its size says. |
+| 7 (revision 211) | **Cluster helper.** Start, stop, restart and upgrade the services of several nodes, with two versions running at once. | M | A replicated example is written with it, and a planted upgrade bug is found. |
 
 ## B. More kinds of code
 
 | # | Item | Size | Done when |
 |---|---|---|---|
-| 8 | **macOS and Linux on arm64.** Needs runs on those machines: the workflows run there once the owner pushes. | M-L | The suite passes on both in CI, and `docs/stability.md` lists them. |
+| 8 (part: revision 213, under emulation) | **macOS and Linux on arm64.** Needs runs on those machines: the workflows run there once the owner pushes. | M-L | The suite passes on both in CI, and `docs/stability.md` lists them. |
 | 9 | **Threads that switch between system calls** in system-call mode, so that a spinning thread does not hang a run. | L | A spin lock and a lock-free queue run; the switch points replay. |
 | 10 | **Data races in ordinary tests**, without a separate object. May need a change in Zig, which only the owner can propose. | L | A planted race in a test's own module is reported, or the obstacle is written down with the change that would remove it. |
 | 11 | **ARM and C11 memory ordering** for `tardis.atomic.Value`. | L | The litmus tests MP, LB, SB, IRIW and CoRR give the outcomes C11 allows and no others. |
-| 12 | **Owners and permission bits.** | M | The filesystem comparison covers them as an ordinary user. |
-| 13 | **IPv6.** | M | The network comparisons run on both families. |
+| 12 (revision 212) | **Owners and permission bits.** | M | The filesystem comparison covers them as an ordinary user. |
+| 13 (revision 214) | **IPv6.** | M | The network comparisons run on both families. |
 | 14 | **More Linux calls:** `fork`, signals, `io_uring`. | L | Each compared with the kernel by random sequences. |
 | 15 | **Fuller child processes:** signals other than kill, inherited files; what a program started by `std.process.spawn` left open is closed when it ends, as `Env.spawnProcess`'s is. | S-M | A program that handles a termination request is tested. |
 

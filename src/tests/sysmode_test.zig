@@ -5447,6 +5447,76 @@ test "system-call mode: a select on the test's standard input, waiting forever o
     }
 }
 
+// --- slow links and slow nodes (revision 210) ---------------------------------------
+
+fn listensFar(env: *Env) !void {
+    var server = try env.address(1, 7700).listen(env.io, .{});
+    defer server.deinit(env.io);
+    while (true) (try server.accept(env.io)).close(env.io);
+}
+
+fn connectsOverSlowLink(env: *Env) !void {
+    const ms = std.time.ns_per_ms;
+    try env.spawnOn(1, listensFar, .{env});
+    try env.io.sleep(.fromMilliseconds(1), .awake);
+    const far = sockaddr(.{ 10, 0, 0, 2 }, 7700);
+    env.slowLink(null, null, 5_000 * ms);
+    // Non-blocking: in progress at once, and connected when the handshake
+    // has gone over the link.
+    for ([_]bool{ false, true }) |bound| {
+        const a = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+        defer close(a);
+        const here = sockaddr(.{ 0, 0, 0, 0 }, 7702);
+        if (bound) _ = try ok(sys(.bind, a, @intFromPtr(&here), @sizeOf(SockaddrIn), 0));
+        const before = try monotonicNs();
+        try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, a, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+        try testing.expect(try monotonicNs() - before < ms);
+        try testing.expect(try waitFor(a, pollout) & pollout != 0);
+        const waited = try monotonicNs() - before;
+        // Past the model's own ten seconds there is no connection.
+        try testing.expect(waited >= 10_000 * ms and waited < 10_010 * ms);
+        try testing.expectEqual(@as(i32, @backingInt(linux.E.TIMEDOUT)), try socketError(a));
+        env.slowLink(null, null, 2_000 * ms);
+        const b = try ok(sys(.socket, 2, 1 | 0o4000, 0, 0));
+        defer close(b);
+        const from = try monotonicNs();
+        try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, b, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+        try testing.expect(try waitFor(b, pollout) & pollout != 0);
+        try testing.expectEqual(@as(i32, 0), try socketError(b));
+        try testing.expect(try monotonicNs() - from >= 4_000 * ms);
+        env.slowLink(null, null, 5_000 * ms);
+    }
+    // Blocking, with a time to give up after.
+    const c = try ok(sys(.socket, 2, 1, 0, 0));
+    defer close(c);
+    _ = try ok(setTimeout(c, 21, 0, 100_000)); // SO_SNDTIMEO, 100 ms
+    const before = try monotonicNs();
+    try testing.expectEqual(errOf(.INPROGRESS), sys(.connect, c, @intFromPtr(&far), @sizeOf(SockaddrIn), 0));
+    const waited = try monotonicNs() - before;
+    try testing.expect(waited >= 100 * ms and waited < 110 * ms);
+}
+
+test "system-call mode: a connect over a slow link does not hold up its caller" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, connectsOverSlowLink, .{ .iterations = 20, .nodes = 2, .mode = .syscalls });
+}
+
+fn waitsOnSlowNode(env: *Env) !void {
+    env.slowNode(0, std.time.ns_per_ms);
+    // A wait without a timeout ends for a wake or for nothing (0), and the
+    // word is another (EAGAIN): it never times out.
+    var word: u32 = 0;
+    for (0..20) |_| {
+        const rc = sys(.futex, @intFromPtr(&word), 128, 0, 0);
+        try testing.expectEqual(@as(isize, 0), rc);
+    }
+}
+
+test "system-call mode: a wait on a futex of a slow node does not time out by itself" {
+    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
+    try tardis.check(gpa, waitsOnSlowNode, .{ .iterations = 5, .mode = .syscalls, .swarm = false, .faults = .{ .spurious_wakeup_ppm = 1_000_000 } });
+}
+
 // --- connect and SO_SNDTIMEO (revision 153) ----------------------------------------
 
 fn socketError(fd: usize) !i32 {
@@ -7705,11 +7775,12 @@ fn receivesPktinfo(env: *Env) !void {
     try testing.expectEqual(@as(i32, 2), info.ifindex);
     try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, info.addr);
     try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, info.spec_dst);
-    // From this node to its own address: over loopback (found by review).
+    // From this node to its own address: over loopback, but it is the
+    // address's own interface that is named (measured, revision 214).
     const self_to = sockaddr(.{ 10, 0, 0, 1 }, 9800);
     _ = try ok(sys6(.sendto, c, @intFromPtr("self"), 4, 0, @intFromPtr(&self_to), @sizeOf(SockaddrIn)));
     r = try receivePktinfo(u, &info, @sizeOf(Pktinfo), true);
-    try testing.expectEqual(@as(i32, 1), info.ifindex);
+    try testing.expectEqual(@as(i32, 2), info.ifindex);
     try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, info.addr);
     // Room for the header and part of it: cut there, as `put_cmsg` cuts
     // (found by review).

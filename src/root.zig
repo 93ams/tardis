@@ -74,6 +74,11 @@ pub const workload = @import("check/workload.zig");
 /// What told a failure from the nearest run that passes
 /// (`ShrinkReport.explanation`). Experimental (docs/stability.md).
 pub const explain = @import("check/explain.zig");
+/// The services of several nodes, and rolling upgrades. Experimental
+/// (docs/stability.md).
+pub const cluster = @import("check/cluster.zig");
+/// Experimental (docs/stability.md).
+pub const Cluster = cluster.Cluster;
 pub const elle = @import("check/elle.zig");
 pub const ledger = @import("check/ledger.zig");
 /// Hostile peers for testing a protocol server, and their oracles
@@ -221,6 +226,11 @@ pub const ProcessId = struct {
     }
 };
 pub const NetOptions = net.Options;
+/// How a link differs from the others (`NetOptions.links`,
+/// `Env.shapeLink`). Experimental (docs/stability.md).
+pub const LinkShape = net.LinkShape;
+/// Experimental (docs/stability.md).
+pub const LinkRule = net.LinkRule;
 
 /// `Options.campaign_seed` unless a test sets its own: every check of every
 /// test run draws the same run seeds from it, so a suite's results repeat.
@@ -535,6 +545,17 @@ pub const Options = struct {
     /// Re-run every Nth iteration and compare trace hashes (0 disables).
     determinism_check_every: u32 = 16,
     epoch_offset_ns: u64 = 1_700_000_000 * std.time.ns_per_s,
+    /// Model owners and permission bits (revision 212): a file keeps the
+    /// bits it was made with or given, less the umask, and an operation
+    /// its user may not do fails with `error.AccessDenied` (`EACCES`) or
+    /// `error.PermissionDenied` (`EPERM`), as on Linux. Programs run as
+    /// user and group 1000 with umask 0o022 unless `Env.setUser` says
+    /// otherwise, and the root directory is theirs. False: every file is
+    /// 0644 and every directory 0755, a change of them is accepted and
+    /// changes nothing, and nobody is refused anything. The NTFS persona
+    /// is as with false: its access lists are not modelled. Experimental
+    /// (docs/stability.md).
+    permissions: bool = false,
     /// Simulated nodes, each with its own filesystem, address
     /// (`10.0.0.(n+1)`) and clock. The test body runs on node 0. At most
     /// 128 (`nodes_max`); at most 32 with a security layer attached,
@@ -1169,6 +1190,7 @@ fn simConfig(o: Options) Sim.Config {
         .faults = o.faults,
         .limits = o.limits,
         .epoch_offset_ns = o.epoch_offset_ns,
+        .permissions = o.permissions,
         .nodes = o.nodes,
         .net = o.net,
         .report = o.report,
@@ -1315,6 +1337,33 @@ pub const Env = struct {
     /// (docs/stability.md).
     pub fn calls(env: *Env) Calls {
         return .{ .sim = env.sim };
+    }
+
+    /// The program the calling task belongs to runs as `user` from now on
+    /// (its node's, or the one `spawnProcess` started; one it starts later
+    /// runs as the same). Needs `Options.permissions`. Any program may
+    /// become any user: this is the test's doing, not a `setuid`.
+    /// Revision 212. Experimental (docs/stability.md).
+    pub fn setUser(env: *Env, user: User) void {
+        env.sim.setUser(user);
+    }
+
+    /// Whose the file at `path` (from the filesystem's root; a link is
+    /// followed) is, and its permission bits. Needs `Options.permissions`;
+    /// asked by the test, so nobody is refused. Revision 212. Experimental
+    /// (docs/stability.md).
+    pub fn fileAttrs(env: *Env, path: []const u8) !FileAttrs {
+        return env.sim.fileAttrs(path);
+    }
+
+    /// Gives the file at `path` an owner and permission bits, as if it had
+    /// always had them: at once durable, with every change of names so
+    /// far. Needs `Options.permissions`. The way for a test on any host,
+    /// Windows too (where `std.Io` has no permission bits), to set up a
+    /// file its program may not read or write. Revision 212. Experimental
+    /// (docs/stability.md).
+    pub fn setFileAttrs(env: *Env, path: []const u8, attrs: FileAttrs) !void {
+        try env.sim.setFileAttrs(path, attrs);
     }
 
     /// Makes the directory `sub_path` (from the filesystem's root; made
@@ -1557,7 +1606,7 @@ pub const Env = struct {
         const s = env.sim;
         s.chaos_active = false;
         env.healAll();
-        env.healDisks();
+        env.healNodes();
         s.disarmChaos();
         s.plan.enabled = @splat(false);
         s.trace.record(s.now_ns, s.current, .note, 0, 0, 0, "heal");
@@ -1762,6 +1811,13 @@ pub const Env = struct {
         return .{ .ip4 = .{ .bytes = net.Net.nodeAddress(node), .port = port } };
     }
 
+    /// Its IPv6 address (`fd00::(node+1)`, with `NetOptions.ipv6`).
+    /// Experimental (docs/stability.md).
+    pub fn address6(env: *const Env, node: NodeId, port: u16) std.Io.net.IpAddress {
+        assert(node < env.sim.nodes.len);
+        return .{ .ip6 = .{ .bytes = net.Net.nodeAddress6(node), .port = port } };
+    }
+
     /// Runs `function(args...)` as a daemon task on `node`: its `std.Io`
     /// calls use that node's filesystem, address and clock. Daemons are not
     /// awaited; they end when they return, when their node crashes, or at
@@ -1922,6 +1978,20 @@ pub const Env = struct {
         env.sim.setLink(from, to, true);
     }
 
+    /// IPv6 packets between `a` and `b` are lost, both ways, while IPv4's
+    /// flow: a route or a firewall nobody looked after. Until `healIp6` or
+    /// `healAll`. Experimental (docs/stability.md).
+    pub fn cutIp6(env: *Env, a: NodeId, b: NodeId) void {
+        env.sim.setLink6(a, b, false);
+        env.sim.setLink6(b, a, false);
+    }
+
+    /// Ends `cutIp6`.
+    pub fn healIp6(env: *Env, a: NodeId, b: NodeId) void {
+        env.sim.setLink6(a, b, true);
+        env.sim.setLink6(b, a, true);
+    }
+
     /// Cuts both directions between `a` and `b`.
     pub fn partition(env: *Env, a: NodeId, b: NodeId) void {
         env.sim.setLink(a, b, false);
@@ -1963,8 +2033,45 @@ pub const Env = struct {
         }
     }
 
-    /// Heals every link.
+    /// From now on each operation of `node`'s tasks (of the `Io`, its
+    /// locks and `tardis.yield`) begins `extra_ns` later; 0 ends it: a
+    /// machine that is overloaded, or that swaps. What it computes in
+    /// between still takes no time. Experimental (docs/stability.md).
+    pub fn slowNode(env: *Env, node: NodeId, extra_ns: u64) void {
+        env.sim.slowNode(node, extra_ns);
+    }
+
+    /// Ends what `slowNode`, `slowDisk` and `fillDisk` did, on every node.
+    /// Experimental (docs/stability.md).
+    pub fn healNodes(env: *Env) void {
+        env.healDisks();
+        for (env.sim.nodes, 0..) |*n, i| {
+            if (n.op_extra_ns != 0) env.sim.slowNode(@intCast(i), 0);
+        }
+    }
+
+    /// Gives the directed link `from -> to` (null: every node) a latency or
+    /// a speed of its own, for the rest of the run: a satellite link, a
+    /// link between two regions. `NetOptions.links` does the same for
+    /// every run. What is on its way arrives as it would have; `.{}` makes
+    /// the link as `NetOptions` has it. Experimental (docs/stability.md).
+    pub fn shapeLink(env: *Env, from: ?NodeId, to: ?NodeId, shape: LinkShape) void {
+        env.sim.shapeLink(from, to, shape);
+    }
+
+    /// From now on what is sent over the directed link `from -> to` (null:
+    /// every node) arrives `extra_ns` later than its latency has it; 0, or
+    /// `healAll`, ends it. Experimental (docs/stability.md).
+    pub fn slowLink(env: *Env, from: ?NodeId, to: ?NodeId, extra_ns: u64) void {
+        env.sim.slowLink(from, to, extra_ns);
+    }
+
+    /// Heals every link: none is cut, and none slowed by `slowLink`.
     pub fn healAll(env: *Env) void {
+        if (env.sim.net.anySlow()) env.sim.slowLink(null, null, 0);
+        if (env.sim.net.anyCut6()) for (0..env.sim.nodes.len) |a| {
+            for (0..env.sim.nodes.len) |b| env.sim.setLink6(@intCast(a), @intCast(b), true);
+        };
         for (0..env.sim.nodes.len) |a| {
             for (0..env.sim.nodes.len) |b| env.sim.setLink(@intCast(a), @intCast(b), true);
         }
@@ -2025,7 +2132,8 @@ pub const Nemesis = struct {
     crashes: bool = false,
     clock_steps: bool = false,
     /// Called on the nemesis task right after it crashes `node`, to restart
-    /// that node's services (for example with `env.spawnOn`).
+    /// that node's services (for example with `env.spawnOn`). Null: a
+    /// `tardis.Cluster` starts its own again.
     restart: ?*const fn (env: *Env, node: NodeId) anyerror!void = null,
 
     // Revision 208; all experimental (docs/stability.md). A nemesis that
@@ -2053,13 +2161,23 @@ pub const Nemesis = struct {
     process_kills: bool = false,
     /// Called on the nemesis task right after it kills `process`, to start
     /// another in its place. A node starts at most 15 processes in a run;
-    /// once it has, none of its processes is killed.
+    /// once it has, none of its processes is killed. Null: as for `restart`.
     process_killed: ?*const fn (env: *Env, process: ProcessId) anyerror!void = null,
     /// The test's own: each is as likely as any other kind of action. It
     /// runs on the nemesis task, on node 0, and can draw with `env.fuzz`.
     actions: []const *const fn (env: *Env) anyerror!void = &.{},
 
-    const Extra = enum { one_way, slow_disk, full_disk, process_kill };
+    // Revision 210.
+
+    /// Slow one direction of a link (`Env.slowLink`), by up to
+    /// `slow_link_ns`: nothing is lost, and what waits may give up.
+    slow_links: bool = false,
+    slow_link_ns: u64 = std.time.ns_per_s,
+    /// Slow a node (`Env.slowNode`), by up to `slow_node_ns` an operation.
+    slow_nodes: bool = false,
+    slow_node_ns: u64 = 10 * std.time.ns_per_ms,
+
+    const Extra = enum { one_way, slow_disk, full_disk, process_kill, slow_link, slow_node };
 };
 
 fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
@@ -2073,6 +2191,8 @@ fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
     if (n.slow_disks) extra.appendAssumeCapacity(.slow_disk);
     if (n.full_disks) extra.appendAssumeCapacity(.full_disk);
     if (n.process_kills) extra.appendAssumeCapacity(.process_kill);
+    if (n.slow_links) extra.appendAssumeCapacity(.slow_link);
+    if (n.slow_nodes) extra.appendAssumeCapacity(.slow_node);
     while (true) {
         const d = s.decider.range(.fault, n.interval_min_ns, @max(n.interval_min_ns, n.interval_max_ns));
         try env.io.sleep(.fromNanoseconds(d), .awake);
@@ -2082,7 +2202,7 @@ fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
         switch (action) {
             0 => {
                 env.healAll();
-                env.healDisks();
+                env.healNodes();
             },
             1 => if (n.partitions and nodes >= 2) {
                 const a: NodeId = @intCast(s.decider.uniform(.fault, nodes));
@@ -2093,12 +2213,13 @@ fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
             3 => if (n.crashes and (nodes >= 2 or n.node_0)) {
                 const node: NodeId = @intCast(if (n.node_0) s.decider.uniform(.fault, nodes) else 1 + s.decider.uniform(.fault, nodes - 1));
                 const mode: CrashMode = if (s.decider.boolean(.fault)) .power_loss else .process_crash;
+                if (n.restart == null and !canStartAgain(s, node, if (n.recovery_crashes) 2 else 1)) continue;
                 if (node == 0) {
                     s.crashNodeSparing(0, mode, s.control);
                 } else env.crashNode(node, mode);
-                if (n.restart) |r| {
-                    try r(env, node);
-                    if (n.recovery_crashes and node != 0) try crashRecovery(env, node, r);
+                if (n.restart != null or s.services != null) {
+                    try startAgain(env, n, node);
+                    if (n.recovery_crashes and node != 0) try crashRecovery(env, n, node);
                 }
             },
             4 => if (n.clock_steps) {
@@ -2123,6 +2244,15 @@ fn nemesisExtra(env: *Env, n: Nemesis, what: Nemesis.Extra) !void {
             const node: NodeId = @intCast(s.decider.uniform(.fault, nodes));
             env.slowDisk(node, s.decider.range(.fault, 0, n.slow_disk_ns));
         },
+        .slow_link => if (nodes >= 2) {
+            const a: NodeId = @intCast(s.decider.uniform(.fault, nodes));
+            const b: NodeId = @intCast((a + 1 + s.decider.uniform(.fault, nodes - 1)) % nodes);
+            env.slowLink(a, b, s.decider.range(.fault, 0, n.slow_link_ns));
+        },
+        .slow_node => {
+            const node: NodeId = @intCast(s.decider.uniform(.fault, nodes));
+            env.slowNode(node, s.decider.range(.fault, 0, n.slow_node_ns));
+        },
         .full_disk => env.fillDisk(@intCast(s.decider.uniform(.fault, nodes)), true),
         .process_kill => {
             var alive: [64]ProcessId = undefined;
@@ -2131,20 +2261,20 @@ fn nemesisExtra(env: *Env, n: Nemesis, what: Nemesis.Extra) !void {
                 const p: ProcessId = .{ .node = @intCast(node), .number = @intCast(number) };
                 if (len == alive.len or !env.processAlive(p)) continue;
                 // It could not be replaced.
-                if (n.process_killed != null and s.procs_next[node] >= Sim.procs_per_node) continue;
+                if (if (n.process_killed != null) s.procs_next[node] >= Sim.procs_per_node else !canStartAgain(s, @intCast(node), 1)) continue;
                 alive[len] = p;
                 len += 1;
             };
             if (len == 0) return;
             const p = alive[@intCast(s.decider.uniform(.fault, len))];
             env.killProcess(p);
-            if (n.process_killed) |f| try f(env, p);
+            if (n.process_killed) |f| try f(env, p) else if (s.services) |c| try c.f(c.ctx, p.node, p.number);
         },
     }
 }
 
 /// `Nemesis.recovery_crashes`: `node` has just been restarted.
-fn crashRecovery(env: *Env, node: NodeId, restart: *const fn (env: *Env, node: NodeId) anyerror!void) !void {
+fn crashRecovery(env: *Env, n: Nemesis, node: NodeId) !void {
     const s = env.sim;
     if (s.crashArmed() or !s.decider.boolean(.fault)) return;
     const crashes = env.nodeCrashCount(node);
@@ -2157,7 +2287,19 @@ fn crashRecovery(env: *Env, node: NodeId, restart: *const fn (env: *Env, node: N
         try env.io.sleep(.fromMilliseconds(1), .awake);
     }
     s.disarmChaos();
-    if (env.nodeCrashCount(node) != crashes) try restart(env, node);
+    if (env.nodeCrashCount(node) != crashes) try startAgain(env, n, node);
+}
+
+/// Whether the nemesis may have a `tardis.Cluster`, if there is one, start
+/// a service on `node` `times` times more: half of the processes a node may
+/// start are left to the test, for its own upgrades.
+fn canStartAgain(s: *const Sim, node: NodeId, times: u8) bool {
+    return s.services == null or s.procs_next[node] + times <= Sim.procs_per_node / 2 + 1;
+}
+
+/// After the nemesis crashed `node`: the test's own way, or its cluster's.
+fn startAgain(env: *Env, n: Nemesis, node: NodeId) !void {
+    if (n.restart) |r| try r(env, node) else if (env.sim.services) |c| try c.f(c.ctx, node, null);
 }
 
 fn expectNoLeaksExcluding(s: *Sim, exclude: Sim.TaskId) !void {
@@ -2283,6 +2425,12 @@ pub const any_program = Sim.any_program;
 /// What a device mounted with `Env.mountDevice` can do.
 pub const DeviceOptions = vfs.DeviceOptions;
 pub const ResourceLimits = vfs.ResourceLimits;
+/// Whose program makes the calls (`Env.setUser`). Experimental
+/// (docs/stability.md).
+pub const User = vfs.User;
+/// A file's owner and permission bits (`Env.fileAttrs`). Experimental
+/// (docs/stability.md).
+pub const FileAttrs = vfs.Attrs;
 
 /// Clones `src` into `dst`: `src`'s blocks replace the same blocks of
 /// `dst`, and the two share them until one is written (a reflink; Linux's
@@ -6599,6 +6747,8 @@ test {
     _ = @import("tests/kill_test.zig");
     _ = @import("tests/open_lock_test.zig");
     _ = @import("tests/disk_damage_test.zig");
+    _ = @import("tests/permissions_test.zig");
+    _ = @import("tests/diff_permissions_test.zig");
     _ = @import("tests/strength_test.zig");
     _ = @import("tests/workload_test.zig");
     _ = omit;
@@ -6633,6 +6783,10 @@ test {
     _ = @import("tests/chaos_test.zig");
     _ = @import("tests/explain_test.zig");
     _ = @import("tests/nemesis_test.zig");
+    _ = @import("tests/link_shape_test.zig");
+    _ = @import("tests/cluster_test.zig");
+    _ = @import("tests/ip6_test.zig");
+    _ = @import("tests/sysnet_diff6_test.zig");
     _ = @import("tests/parallel_test.zig");
     _ = @import("tests/fork_test.zig");
     _ = @import("tests/crash_test.zig");

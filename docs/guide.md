@@ -530,7 +530,7 @@ System-call mode has tables of its own, of fixed sizes a test cannot
 change: 128 descriptors of pipes, socket pairs, eventfds, timerfds,
 epoll sets and Unix-domain sockets; 64 pipes; 8 epoll sets of 64 entries;
 16 Unix-domain sockets not connected, each listener holding 8
-connections; 256 IPv4 sockets; 64 duplicates of files and 64 of sockets;
+connections; 256 IPv4 and IPv6 sockets; 64 duplicates of files and 64 of sockets;
 128 locked ranges and 64 tasks waiting for a lock; 16 files mapped into
 memory and 64 shared mappings; 64 threads the code started. Each is the
 run's, over all its nodes. One that is full is named the same way, as a
@@ -787,7 +787,29 @@ has its own filesystem, heap, clock and address: node `n` is
 | `env.healAll()` | restores every link |
 | `env.crashNode(node, mode)` | crashes and reboots one node; the others see a reset or a timeout |
 | `env.stepClock(node, delta_ns)` | steps a node's time of day |
+| `env.address6(node, port)`, `env.cutIp6(a, b)`, `env.healIp6(a, b)` | with `NetOptions.ipv6`: the node's IPv6 address, and losing IPv6 alone between two nodes |
 | `env.addHost(name, node)` | adds a name to the simulated DNS; `node<N>` and `localhost` always resolve |
+
+A socket hears only the address it is bound to: a server on `127.0.0.1` is
+refused to other nodes, as on a real machine, so let one that others use
+listen on `0.0.0.0` or `env.address(node, port)`.
+
+**IPv6.** With `.net = .{ .ipv6 = true }` every node has an IPv6 address
+beside its IPv4 one (`fd00::(n+1)`), and looking a name up gives both, in
+an order the seed draws. A socket that listens on `::` takes connections
+of both kinds, as on Linux and macOS; under the Windows and FreeBSD
+personas it takes IPv6 only, unless the bind says otherwise. A client
+that tries only the first address it is given passes until the first is
+the one that does not work, so cut IPv6 and leave IPv4:
+
+```zig
+env.cutIp6(0, 1); // until env.healIp6(0, 1) or env.healAll()
+```
+
+Such a packet is lost without a word, as behind a firewall: a connection
+over IPv6 waits, and the client must try the other address meanwhile, as
+`std.Io.net.HostName.connect` does when its `Io` runs `async` calls at
+once.
 
 From [`examples/replica.zig`](../examples/replica.zig): a client on node
 0, a primary on node 1, a replica on node 2, and one partition.
@@ -817,9 +839,89 @@ fn scenario(env: *Env, variant: Variant) !void {
 }
 ```
 
+**Links that differ, and slow machines** (experimental). Every link has
+the latency of `Options.net` and carries any amount at once. To have a far
+region, a thin line or an overloaded machine:
+
+```zig
+.net = .{
+    .bytes_per_s = 100_000_000,
+    // Node 2 is on another continent.
+    .links = &.{
+        .{ .to = 2, .shape = .{ .latency_min_ns = 70 * ms, .latency_max_ns = 90 * ms } },
+        .{ .from = 2, .shape = .{ .latency_min_ns = 70 * ms, .latency_max_ns = 90 * ms } },
+    },
+},
+```
+
+A link is one direction. With a speed, what is sent waits for what was
+sent before it over the same link, by whichever socket, and then takes the
+time its size says; a stream also waits when its window
+(`limits.net.rx_buffer_bytes`, 16 KiB) is full. Connecting and resetting
+take the latency only. In a run, `env.shapeLink(from, to, shape)` changes a
+link for the rest of the run, `env.slowLink(from, to, extra_ns)` until `healAll`, and
+`env.slowNode(node, extra_ns)` makes every operation of a node begin later
+until `healNodes`. Slow is not down: nothing is lost, and what breaks is
+what took "no answer yet" for "no".
+
+**Owners and permission bits.** With `.permissions = true` a file keeps
+the bits it was made with, less the umask, and the code is refused what
+its user may not do, as Linux refuses it: `error.AccessDenied`
+(`EACCES`), or `error.PermissionDenied` (`EPERM`) where only the owner may
+(experimental). It runs as user 1000, whom the root directory belongs to.
+
+- `env.setFileAttrs("secret", .{ .mode = 0o600, .uid = 0, .gid = 0 })`
+  sets the stage: a file of someone else's, a directory that may not be
+  written to. It is durable at once, and works on a Windows host too.
+- `env.setUser(.{ .uid = 2, .gid = 2 })` makes the calling program
+  another user's; `env.fileAttrs(path)` reads what a file has.
+  After a crash of its node a program starts as at first, user 1000; the
+  test body goes on as who it was.
+- A change of bits or owner is lost by a power loss until the file or its
+  directory is synced. A key written first and restricted afterwards can
+  come back open to all: make it with its bits
+  (`.permissions = .fromMode(0o600)`), or sync it before it holds
+  anything.
+
+Off, which is the default, nobody is refused anything. The NTFS persona
+refuses nothing either: Windows has access lists, which are not modelled.
+
 The servers listen and connect with the ordinary `std.Io.net` calls.
 Datagram sockets work the same way; see
 [`examples/udp_retry.zig`](../examples/udp_retry.zig).
+
+### Services, and upgrades while they run
+
+`tardis.Cluster` starts the services of several nodes, each as a process
+of its own, and stops, kills, restarts and upgrades them (experimental).
+A service is a function that runs until it is canceled; two versions of a
+program are two of them. From
+[`examples/rolling_upgrade.zig`](../examples/rolling_upgrade.zig):
+
+```zig
+const Cluster = tardis.Cluster(Variant); // what every service is given
+const v1: Cluster.Service = .{ .name = "version 1", .run = version1 };
+const v2: Cluster.Service = .{ .name = "version 2", .run = version2 };
+
+var cluster: Cluster = .init(env, variant, .{});
+try cluster.start(primary, v1);
+try cluster.start(replica, v1);
+// Writes go on all through the upgrade.
+var upgrade = try env.io.concurrent(Cluster.upgradeEach, .{ &cluster, v2 });
+```
+
+`upgradeEach` takes one node after another, in a drawn order and with drawn
+pauses, so that both versions run side by side; called with the older
+version it is a rollback. A service ends in one of three ways: `.{ .ask =
+ns }` cancels it, as `SIGTERM` would, and kills it if it has not ended by
+then; `.kill` ends it where it is, with what it wrote in the page cache;
+`.{ .crash = mode }` takes the machine down. What it had open is closed
+before the next one starts.
+
+A nemesis with `crashes` or `process_kills` starts what the cluster ran on
+the node again, so it needs no `restart` of its own. A node can start 15
+processes in a run; the nemesis stops at 8, and leaves the others to the
+test. A cluster that ends before the run does is ended with `deinit`.
 
 ### Chaos
 
@@ -853,6 +955,8 @@ to. The rest is off until set too (experimental):
 | `slow_disks`, `slow_disk_ns` | slows every read, write and sync of a node (`env.slowDisk`) |
 | `full_disks` | leaves a node's disk no room for a new page (`env.fillDisk`) |
 | `process_kills`, `process_killed` | kills a process started with `env.spawnProcess`, then calls you to start another (15 a node in one run; then none is killed) |
+| `slow_links`, `slow_link_ns` | delays what one direction of a link carries (`env.slowLink`) |
+| `slow_nodes`, `slow_node_ns` | delays each operation of a node (`env.slowNode`) |
 | `recovery_crashes` | crashes a node again while what `restart` started is still recovering |
 | `node_0` | lets `crashes` take node 0, where the body is; the body and the nemesis live on, and what the body had open is closed |
 | `actions` | functions of the test's own, each as likely as any other kind of action |

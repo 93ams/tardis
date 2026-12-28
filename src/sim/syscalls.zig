@@ -66,8 +66,8 @@ const trace_max = 16;
 /// The argument of a call that is a path, for the calls that take one.
 fn pathArgument(number: u64, a0: u64, a1: u64) u64 {
     return switch (number) {
-        2, 4, 6, 21, 59, 76, 80, 82, 83, 84, 85, 87, 89 => a0, // open, stat, lstat, access, execve, truncate, chdir, rename, mkdir, rmdir, creat, unlink, readlink
-        257, 258, 262, 263, 267, 269, 332, 439 => a1, // openat, mkdirat, newfstatat, unlinkat, readlinkat, faccessat, statx, faccessat2
+        2, 4, 6, 21, 59, 76, 80, 82, 83, 84, 85, 87, 89, 90, 92, 94 => a0, // open, stat, lstat, access, execve, truncate, chdir, rename, mkdir, rmdir, creat, unlink, readlink, chmod, chown, lchown
+        257, 258, 262, 263, 267, 269, 260, 268, 332, 439, 452 => a1, // openat, mkdirat, newfstatat, unlinkat, readlinkat, faccessat, fchownat, fchmodat, statx, faccessat2, fchmodat2
         else => 0,
     };
 }

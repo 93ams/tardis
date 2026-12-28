@@ -117,16 +117,25 @@ pub fn canaryIntact(stack: []const u8) bool {
 pub fn Trampoline(comptime target: *const fn () callconv(.c) noreturn) type {
     return struct {
         pub fn entry() callconv(.naked) noreturn {
+            // The return address is zero, which ends a walk of the stack:
+            // on x86_64 `initContext` puts it on the stack, elsewhere it is
+            // in a register, which holds what the switch left there. A
+            // walk then went on into another fiber's frames and crashed
+            // (found on arm64, by an allocator that keeps its callers).
             switch (builtin.cpu.arch) {
                 .x86_64 => asm volatile ("jmp %[f:P]"
                     :
                     : [f] "X" (target),
                 ),
-                .aarch64 => asm volatile ("b %[f]"
+                .aarch64 => asm volatile (
+                    \\ mov x30, xzr
+                    \\ b %[f]
                     :
                     : [f] "X" (target),
                 ),
-                .riscv64 => asm volatile ("tail %[f]"
+                .riscv64 => asm volatile (
+                    \\ li ra, 0
+                    \\ tail %[f]
                     :
                     : [f] "X" (target),
                 ),
@@ -348,6 +357,26 @@ test "a switch keeps the vector registers a Win64 callee must preserve" {
         : .{ .rax = true, .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .xmm6 = true, .xmm15 = true, .memory = true });
     try std.testing.expectEqual([2]u64{ 0, 0 }, before);
     try std.testing.expectEqual([2]u64{ 0, 0 }, after);
+}
+
+var test_walked: usize = 0;
+
+fn testWalkMain() callconv(.c) noreturn {
+    var addresses: [64]usize = undefined;
+    const trace = std.debug.captureCurrentStackTrace(.{}, &addresses);
+    test_walked = trace.return_addresses.len;
+    while (true) switchTo(&test_fiber, &test_main, test_main_bounds);
+}
+
+test "a walk of a fiber's stack ends at its first frame, whatever the switch left in the registers" {
+    if (!supported) return error.SkipZigTest;
+    test_stack = try std.testing.allocator.alignedAlloc(u8, .@"16", 256 * 1024);
+    defer std.testing.allocator.free(test_stack);
+    test_main_bounds = currentBounds();
+    test_fiber = initContext(test_stack, Trampoline(&testWalkMain).entry);
+    switchTo(&test_main, &test_fiber, boundsOf(test_stack));
+    // `testWalkMain` and little else: not the frames of this test.
+    if (std.debug.sys_can_stack_trace) try std.testing.expect(test_walked > 0 and test_walked < 6);
 }
 
 test "fiber round trips" {

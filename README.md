@@ -21,7 +21,7 @@ New here:
 - [docs/guide.md](docs/guide.md) is the user guide: oracles, faults,
   crashes, several nodes, campaign size, guided exploration, the history
   checkers.
-- [`examples/`](examples) has twenty-six small programs, each with one
+- [`examples/`](examples) has twenty-eight small programs, each with one
   planted bug and its fix.
 
 When a test fails:
@@ -212,7 +212,7 @@ with `Options.mode`.
 |---|---|---|
 | The code does its I/O through | `std.Io` (`env.io`, `env.dir`) | its own system calls: `std.os.linux`, `std.posix`, a C library |
 | Platforms | every one TARDIS runs on | Linux on x86_64, kernel 5.11 or later |
-| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `poll` and `epoll`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
+| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4, IPv6 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `poll` and `epoll`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
 | A call outside that | cannot be made through `env.io` | fails the run with `error.StraySyscall`, naming the call |
 
 Use `.std_io` when the code takes an `Io`: it is the complete simulation,
@@ -250,7 +250,7 @@ C++ program, on musl and on glibc, as part of `zig build test`.
 
 What to know before relying on it:
 
-- IPv4 and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
+- IPv4, IPv6 (`NetOptions.ipv6`) and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
   `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select` and
   `pselect6` wait on descriptors (revision 157), and sleep when they name
   none; `fork` is a stray call. Descriptors are numbered as Linux numbers them, lowest
@@ -263,7 +263,7 @@ What to know before relying on it:
 - A task dropped (by a crash, or the end of a run) inside a C library
   call can leave that library's lock or state behind for later runs; the
   run says so, and so do later failure reports.
-- Owners and permission bits are not modelled. Locks are: `flock`, open-file-description locks and POSIX record locks, as Linux has them between them (revisions 122, 139, 164), POSIX ones owned per process (`env.spawnProcess`, revision 170).
+- Owners and permission bits are modelled when asked for (`Options.permissions`, revision 212); access lists, `setuid` and capabilities are not. Locks are: `flock`, open-file-description locks and POSIX record locks, as Linux has them between them (revisions 122, 139, 164), POSIX ones owned per process (`env.spawnProcess`, revision 170).
 - State a library keeps for the life of the process is carried from one
   run to the next. `check` re-runs every 16th iteration and fails with
   `error.NonDeterministic` when that changes a run; reset such state at

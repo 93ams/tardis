@@ -83,8 +83,9 @@ ran, no run broke a property the test stated. It does not mean more.
   `mmap` of a file (until revision 123), `fork`, and `dup2` and `dup3` (until revision 156), are not
   emulated (each fails the run). Before revision 99 a test linked with libc did not find the
   vDSO, and its C code read the host's clock. Edge-triggered
-  `epoll` reports more edges than Linux (revision 97). Owners,
-  permission bits and record locks are not modelled. State a library keeps
+  `epoll` reports more edges than Linux (revision 97). Owners and
+  permission bits are modelled only with `Options.permissions` (revision
+  212), and access lists and `setuid` not at all. State a library keeps
   for the life of the process is carried from one run to the next.
 - Shared memory between tasks, except through `tardis.atomic.Value`.
 - A property the test did not state.
@@ -99,7 +100,9 @@ ran, no run broke a property the test stated. It does not mean more.
 - The filesystem model has been compared with real NTFS and ext4 for
   whole-file and positional I/O, renames, directories and links, on 2,000
   random sequences per run. It has not been compared for several handles
-  open at once, directory listing, permissions, or on APFS, XFS or ZFS.
+  open at once, directory listing, or on APFS, XFS or ZFS. Permissions
+  have been compared with ext4 for one ordinary user (revision 212); the
+  rules between several users have not.
   That comparison found eight errors in the model when it was first run
   (revisions 59 and 60); it is reasonable to assume it has not found the
   last.
@@ -160,8 +163,9 @@ The suite has passed on:
 System-call mode (R15) has run only on the second row, on kernel 6.18.
 
 It compiles for `aarch64-macos` and has **not** been run there, nor on any
-aarch64 machine, nor on a BSD. This table was last checked at revision 75
-(`CHANGELOG.md`). The workflows in `.github/workflows/` are written to run
+aarch64 machine, nor on a BSD; the library's suite has passed for
+`aarch64-linux-musl` under QEMU's emulation (revision 213). This table was
+last checked at revision 75 (`CHANGELOG.md`). The workflows in `.github/workflows/` are written to run
 the suite on Linux, macOS and Windows; when this was written they had not
 yet passed.
 

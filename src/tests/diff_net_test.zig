@@ -486,13 +486,15 @@ var mismatches: u32 = 0;
 /// Which scenarios `body` plays: the stream ones, with the network's
 /// default range of latencies, or the datagram ones, with one latency.
 var datagrams = false;
+/// Whether `body` plays them over IPv6 (revision 214).
+var over6 = false;
 
 fn body(env: *Env) !void {
     for (std.enums.values(Scenario), 0..) |scenario, i| {
         if (scenario.datagram() != datagrams) continue;
         const port: u16 = 7000 + @as(u16, @intCast(i));
-        const listen_at: IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = port } };
-        const got = try play(env.io, scenario, listen_at, env.address(0, port));
+        const listen_at: IpAddress = if (over6) .{ .ip6 = .unspecified(port) } else .{ .ip4 = .unspecified(port) };
+        const got = try play(env.io, scenario, listen_at, if (over6) env.address6(0, port) else env.address(0, port));
         if (got.eql(real[i])) continue;
         // Known and accepted: on Windows a second listener on a port that
         // has one succeeds through Zig's std, where POSIX systems and
@@ -532,9 +534,22 @@ fn body(env: *Env) !void {
 }
 
 test "diff_net: the simulated network agrees with the real loopback on stream and datagram scenarios" {
+    try compare(false);
+}
+
+test "diff_net: so it does over IPv6" {
+    // A machine without it cannot be compared with.
+    const loopback: IpAddress = .{ .ip6 = .loopback(0) };
+    const probe = loopback.bind(testing.io, .{ .mode = .dgram }) catch return error.SkipZigTest;
+    probe.close(testing.io);
+    try compare(true);
+}
+
+fn compare(six: bool) !void {
     // With the security layer on every check a peer may be an attacker.
     if (tardis.security_by_default) return error.SkipZigTest;
-    const loopback: IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    over6 = six;
+    const loopback: IpAddress = if (six) .{ .ip6 = .loopback(0) } else .{ .ip4 = .loopback(0) };
     for (std.enums.values(Scenario), 0..) |scenario, i| real[i] = try play(testing.io, scenario, loopback, null);
     mismatches = 0;
     // The model alone: no faults, no added delay in calls, no loss.
@@ -543,6 +558,7 @@ test "diff_net: the simulated network agrees with the real loopback on stream an
     try tardis.check(testing.allocator, body, .{
         .iterations = 20,
         .faults = faults,
+        .net = .{ .ipv6 = six },
         .determinism_check_every = 0,
     });
     // One latency for every datagram: a range would reorder them, which
@@ -551,7 +567,7 @@ test "diff_net: the simulated network agrees with the real loopback on stream an
     try tardis.check(testing.allocator, body, .{
         .iterations = 20,
         .faults = faults,
-        .net = .{ .latency_min_ns = 50_000, .latency_max_ns = 50_000 },
+        .net = .{ .latency_min_ns = 50_000, .latency_max_ns = 50_000, .ipv6 = six },
         .determinism_check_every = 0,
     });
     if (mismatches != 0) return error.ModelDisagreesWithHost;
