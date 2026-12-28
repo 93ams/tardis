@@ -54,6 +54,8 @@ fn linkRefusesExisting(env: *Env) !void {
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, "y");
     try testing.expectError(error.PathAlreadyExists, atomic.link(io));
+    // The source is looked for first, as on Linux.
+    try testing.expectError(error.FileNotFound, env.dir.renamePreserve("missing", env.dir, "taken", io));
     var fresh = try env.dir.createFileAtomic(io, "free", .{});
     defer fresh.deinit(io);
     try fresh.file.writeStreamingAll(io, "z");

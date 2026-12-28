@@ -28,11 +28,18 @@
 //! value before every write (see `registerEdges`). Register-only anomalies:
 //! lost updates, internal inconsistency (a transaction not seeing its own
 //! write, or two of its reads disagreeing) and garbage reads.
+//!
+//! `Options.level` says what the store promises (revision 227). Snapshot
+//! isolation is the same graph with other cycles forbidden: those in which
+//! no two anti-dependencies follow one another (Cerone and Gotsman,
+//! "Analysing Snapshot Isolation", PODC 2016), so write skew is allowed.
+//! Causal consistency is in `causal.zig`.
 
 const std = @import("std");
 const Sim = @import("../sim/Sim.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const causal = @import("causal.zig");
 
 /// How a transaction ended. `unknown`: the outcome was never learned, so its
 /// writes may or may not be visible to others; its own reads are not checked.
@@ -59,6 +66,8 @@ pub const Txn = struct {
     ops: []const Op,
     start: u64,
     end: u64,
+    /// The client that made it, one after another (`History.finishIn`).
+    session: ?u32 = null,
 };
 
 /// The transactions of one test run, in the order they finished. A
@@ -82,12 +91,27 @@ pub const History = struct {
 
     /// Call when a transaction starts; pass the result to `finish`.
     pub fn begin(h: *History) u64 {
+        const own = Sim.ownWork();
+        defer own.end();
+        Sim.orderOwn(h, true);
         h.clock += 1;
         return h.clock;
     }
 
     /// Records a finished transaction (ops and read results are copied).
     pub fn finish(h: *History, start: u64, status: Status, ops: []const Op) !void {
+        return h.record(null, start, status, ops);
+    }
+
+    /// As `finish`, for a transaction of the client `session`. A client's
+    /// transactions come one after another, and what it saw or wrote stays
+    /// seen and written for it: every level takes that into account where
+    /// sessions are given, and causal consistency says little without.
+    pub fn finishIn(h: *History, session: u32, start: u64, status: Status, ops: []const Op) !void {
+        return h.record(session, start, status, ops);
+    }
+
+    fn record(h: *History, session: ?u32, start: u64, status: Status, ops: []const Op) !void {
         const own = Sim.ownWork();
         defer own.end();
         const a = h.arena.allocator();
@@ -100,20 +124,21 @@ pub const History = struct {
             };
         }
         h.clock += 1;
-        try h.txns.append(a, .{ .status = status, .ops = copy, .start = start, .end = h.clock });
+        try h.txns.append(a, .{ .status = status, .ops = copy, .start = start, .end = h.clock, .session = session });
+        Sim.orderOwn(h, true);
+        Sim.orderOwn(&h.txns.items[h.txns.items.len - 1], true);
     }
 };
 
-/// The kinds of anomaly `check` reports (see the file header). The cycle
-/// kinds `g0` to `realtime` are declared from most to least severe, and that
-/// order decides which cycle a `Report` keeps.
+/// The kinds of anomaly `check` reports (see the file header). A `Report`
+/// keeps the most severe cycle.
 pub const Anomaly = enum(u8) {
     duplicate_element,
     incompatible_order,
     aborted_read,
     intermediate_read,
-    /// Registers: two committed transactions read the same version of a
-    /// key and both wrote it.
+    /// Two committed transactions read the same version of a key and both
+    /// wrote it (of a list: named at `snapshot_isolation` only).
     lost_update,
     /// A transaction's reads contradict its own earlier reads or writes.
     internal,
@@ -124,17 +149,67 @@ pub const Anomaly = enum(u8) {
     g_single,
     g2,
     realtime,
+    /// A cycle with two or more anti-dependencies, no two in a row: what
+    /// snapshot isolation forbids beyond `g_single` (a long fork).
+    g_nonadjacent,
+    /// A cycle only with the order of a session's own transactions.
+    session,
+    /// Causal levels: a read misses a write that the reader had come after
+    /// (its session's own, or one that something it read had seen).
+    stale_read,
+    /// Causal levels: no order of the writes gives one transaction all its
+    /// reads (it saw a part of another transaction).
+    fractured_read,
+    /// `convergent_causal`: two transactions saw writes in different orders.
+    divergence,
+
+    /// For the choice of the cycle to print.
+    fn severity(a: Anomaly) u8 {
+        return switch (a) {
+            .g0 => 0,
+            .g1c => 1,
+            .g_single => 2,
+            .lost_update => 3,
+            .g_nonadjacent => 4,
+            .g2 => 5,
+            .session => 6,
+            .realtime => 7,
+            else => 8,
+        };
+    }
 };
 
 /// The kind of a dependency edge between two transactions: write-write,
-/// write-read, read-write (anti-dependency) or real time. See the file header.
-pub const EdgeKind = enum(u8) { ww, wr, rw, rt };
+/// write-read, read-write (anti-dependency), real time, session order, or
+/// `wx` (snapshot isolation): both write one key, and the first began before
+/// the second had ended, so it had to end before the second began. See the
+/// file header.
+pub const EdgeKind = enum(u8) { ww, wr, rw, rt, so, wx };
+
+/// What the store promises of its transactions.
+pub const Level = enum {
+    /// Some order of them, one after another, explains all they saw.
+    serializable,
+    /// Each reads as of one moment, and of two that overlap and write one
+    /// key, one does not commit. Allows write skew. With sessions, a
+    /// session's next transaction reads as of after its last; with
+    /// `realtime`, every one as of its begin or later than all that had
+    /// ended.
+    snapshot_isolation,
+    /// Each reads what it, its session and all it read from had come after,
+    /// whole transactions at a time. Allows lost updates, write skew, and
+    /// two clients that see unrelated writes in different orders.
+    causal,
+    /// `causal`, and all see writes in one order ("causal+").
+    convergent_causal,
+};
 
 /// What `check` should look for beyond plain serializability.
 pub const Options = struct {
     /// Add real-time edges (check strict serializability, not just
     /// serializability).
     realtime: bool = false,
+    level: Level = .serializable,
 };
 
 /// Capacity of a `Report`'s cycle buffer, in transactions. A longer cycle
@@ -153,10 +228,15 @@ pub const Report = struct {
     cycle_len: usize = 0,
     cycle_kind: ?Anomaly = null,
     /// Some transactions lie on cycles, all longer than `cycle_max`: the
-    /// anomaly is in `found` (as `g2`, or `realtime` when a real-time edge
-    /// may be part of it; the true kind may be more severe) and there is
+    /// anomaly is in `found` (as `g2`, or as `session` or `realtime` when
+    /// such an edge may be part of it; `g_nonadjacent` under snapshot
+    /// isolation; the true kind may be more severe) and there is
     /// no cycle to print for it.
     cycle_too_long: bool = false,
+    /// Causal levels: a transaction whose reads do not fit, the key if it
+    /// is one, and the write it should have seen (or one of those that
+    /// have no place).
+    misfit: ?struct { reader: u32, key: ?u64, writer: u32 } = null,
 
     /// True if no anomaly of any kind was found.
     pub fn ok(r: *const Report) bool {
@@ -172,25 +252,42 @@ pub const Report = struct {
         while (it.next()) |a| std.debug.print(" {s}", .{@tagName(a)});
         std.debug.print("\n", .{});
         if (r.cycle_too_long) std.debug.print("tardis: some cycles are longer than {d} transactions and are not shown\n", .{cycle_max});
+        if (r.misfit) |m| {
+            std.debug.print("tardis: the reads of ", .{});
+            printTxn(h, m.reader);
+            if (m.key) |key| std.debug.print("\ntardis: miss, at key {d}, what it came after: ", .{key}) else std.debug.print("\ntardis: fit no order of the writes it came after, among them: ", .{});
+            printTxn(h, m.writer);
+            std.debug.print("\n", .{});
+        }
         if (r.cycle_kind) |k| {
             std.debug.print("tardis: {s} cycle:\n", .{@tagName(k)});
+            if (std.mem.indexOfScalar(EdgeKind, r.cycle_edges[0..r.cycle_len], .wx) != null)
+                std.debug.print("tardis: (wx: both write a key, and the first began before the second had ended)\n", .{});
             for (r.cycle[0..r.cycle_len], r.cycle_edges[0..r.cycle_len]) |t, e| {
-                std.debug.print("  T{d} ", .{t});
-                for (h.txns.items[t].ops) |op| switch (op) {
-                    .append => |ap| std.debug.print("[append {d} {d}]", .{ ap.key, ap.value }),
-                    .read => |rd| std.debug.print("[read {d} {any}]", .{ rd.key, rd.values }),
-                    .write => |w| std.debug.print("[w {d} {d}]", .{ w.key, w.value }),
-                    .read_reg => |rd| if (rd.value) |v| std.debug.print("[r {d} {d}]", .{ rd.key, v }) else std.debug.print("[r {d} nil]", .{rd.key}),
-                };
+                std.debug.print("  ", .{});
+                printTxn(h, t);
                 std.debug.print("  --{s}->\n", .{@tagName(e)});
             }
         }
     }
 };
 
-const Edge = struct { from: u32, to: u32, kind: EdgeKind };
+fn printTxn(h: *const History, t: u32) void {
+    std.debug.print("T{d} ", .{t});
+    if (h.txns.items[t].session) |s| std.debug.print("(client {d}) ", .{s});
+    for (h.txns.items[t].ops) |op| switch (op) {
+        .append => |ap| std.debug.print("[append {d} {d}]", .{ ap.key, ap.value }),
+        .read => |rd| std.debug.print("[read {d} {any}]", .{ rd.key, rd.values }),
+        .write => |w| std.debug.print("[w {d} {d}]", .{ w.key, w.value }),
+        .read_reg => |rd| if (rd.value) |v| std.debug.print("[r {d} {d}]", .{ rd.key, v }) else std.debug.print("[r {d} nil]", .{rd.key}),
+    };
+}
+
+/// One transaction has to come before another, and why.
+pub const Edge = struct { from: u32, to: u32, kind: EdgeKind };
 const Loc = struct { txn: u32, op: u32 };
-const KeyValue = struct { key: u64, value: u64 };
+/// A value of a key.
+pub const KeyValue = struct { key: u64, value: u64 };
 
 /// Checks `h` for the anomalies described in the file header. Anomalies are
 /// reported in the returned `Report`, not as errors: the only failure is
@@ -223,7 +320,6 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
         if (t.status != .committed) continue;
         for (t.ops) |op| switch (op) {
             .read => |rd| {
-                if (hasDuplicate(rd.values)) report.found.insert(.duplicate_element);
                 const gop = try order.getOrPut(a, rd.key);
                 if (!gop.found_existing or rd.values.len > gop.value_ptr.len) gop.value_ptr.* = rd.values;
             },
@@ -235,7 +331,37 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
         for (t.ops) |op| switch (op) {
             .read => |rd| {
                 const longest = order.get(rd.key).?;
-                if (!std.mem.startsWith(u64, longest, rd.values)) report.found.insert(.incompatible_order);
+                // Below snapshot isolation a read may miss what is no cause
+                // of it: `causal.zig` sees to the order.
+                if (options.level != .causal and options.level != .convergent_causal and !std.mem.startsWith(u64, longest, rd.values)) report.found.insert(.incompatible_order);
+            },
+            else => {},
+        };
+    }
+
+    // Every element of every read, whatever the level.
+    const took = try effective(a, txns);
+    var values: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (txns, 0..) |t, ti| {
+        if (t.status != .committed) continue;
+        if (!listsAgree(t.ops)) report.found.insert(.internal);
+        for (t.ops, 0..) |op, oi| switch (op) {
+            .read => |rd| {
+                values.clearRetainingCapacity();
+                var last: ?Loc = null;
+                for (rd.values) |v| {
+                    if ((try values.getOrPut(a, v)).found_existing) report.found.insert(.duplicate_element);
+                    const w = writer.get(.{ .key = rd.key, .value = v }) orelse {
+                        report.found.insert(.garbage_read);
+                        last = null;
+                        continue;
+                    };
+                    if (txns[w.txn].status == .aborted) report.found.insert(.aborted_read);
+                    // Its own, before it was appended.
+                    if (w.txn == ti and w.op > oi) report.found.insert(.internal);
+                    if (last) |l| if (l.txn == w.txn and l.op > w.op) report.found.insert(.incompatible_order);
+                    last = w;
+                }
             },
             else => {},
         };
@@ -243,6 +369,32 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
 
     // 3. Edges.
     var edges: std.ArrayList(Edge) = .empty;
+    try sessionEdges(a, txns, &edges);
+    if (options.realtime) try timeEdges(a, txns, &edges);
+    const snapshot = options.level == .snapshot_isolation;
+    const isolated = options.level == .serializable or options.level == .snapshot_isolation;
+    if (!isolated) {
+        // Who saw an element came after it, whichever element.
+        for (txns, 0..) |t, ti| if (t.status == .committed) for (t.ops) |op| switch (op) {
+            .read => |rd| for (rd.values) |v| {
+                const w = writer.get(.{ .key = rd.key, .value = v }) orelse continue;
+                if (w.txn != ti) try edges.append(a, .{ .from = w.txn, .to = @intCast(ti), .kind = .wr });
+            },
+            else => {},
+        };
+        const before = edges.items.len;
+        try registerEdges(a, txns, &report, &edges, false);
+        // What a register's reads say of the order is its own affair here.
+        var kept = before;
+        for (edges.items[before..]) |e| if (e.kind == .wr) {
+            edges.items[kept] = e;
+            kept += 1;
+        };
+        edges.shrinkRetainingCapacity(kept);
+        report.found.remove(.lost_update);
+        try causal.check(a, txns, took, edges.items, options.level == .convergent_causal, &report);
+        return report;
+    }
     var it = order.iterator();
     while (it.next()) |kv| {
         const key = kv.key_ptr.*;
@@ -252,6 +404,13 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
             const p = writer.get(.{ .key = key, .value = vs[i - 1] }) orelse continue;
             const q = writer.get(.{ .key = key, .value = vs[i] }) orelse continue;
             if (p.txn != q.txn) try edges.append(a, .{ .from = p.txn, .to = q.txn, .kind = .ww });
+        }
+        // What nobody read came after what somebody did.
+        const last = writer.get(.{ .key = key, .value = if (vs.len > 0) vs[vs.len - 1] else continue }) orelse continue;
+        var others = writer.iterator();
+        while (others.next()) |w| {
+            if (w.key_ptr.key != key or w.value_ptr.txn == last.txn or !took[w.value_ptr.txn]) continue;
+            if (std.mem.indexOfScalar(u64, vs, w.key_ptr.value) == null) try edges.append(a, .{ .from = last.txn, .to = w.value_ptr.txn, .kind = .ww });
         }
     }
     for (txns, 0..) |t, ti| {
@@ -263,7 +422,6 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
                 if (rd.values.len > 0) {
                     const last = rd.values[rd.values.len - 1];
                     if (writer.get(.{ .key = rd.key, .value = last })) |w| {
-                        if (txns[w.txn].status == .aborted) report.found.insert(.aborted_read);
                         if (w.txn != r) {
                             if (!isLastAppend(txns[w.txn], w.op, rd.key)) report.found.insert(.intermediate_read);
                             try edges.append(a, .{ .from = w.txn, .to = r, .kind = .wr });
@@ -273,7 +431,7 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
                 // The element this read did not see yet, if any.
                 if (rd.values.len < vs.len and std.mem.startsWith(u64, vs, rd.values)) {
                     if (writer.get(.{ .key = rd.key, .value = vs[rd.values.len] })) |x| {
-                        if (x.txn != r) try edges.append(a, .{ .from = r, .to = x.txn, .kind = .rw });
+                        if (x.txn != r) try unseen(a, &edges, txns, r, x.txn, rd.key, snapshot);
                     }
                 } else if (rd.values.len == vs.len) {
                     // An append no read observed must come after every
@@ -284,37 +442,292 @@ pub fn check(gpa: Allocator, h: *const History, options: Options) !Report {
                         if (w.key_ptr.key != rd.key or w.value_ptr.txn == r) continue;
                         if (txns[w.value_ptr.txn].status == .aborted) continue;
                         if (std.mem.indexOfScalar(u64, vs, w.key_ptr.value) != null) continue;
-                        try edges.append(a, .{ .from = r, .to = w.value_ptr.txn, .kind = .rw });
+                        try unseen(a, &edges, txns, r, w.value_ptr.txn, rd.key, snapshot);
                     }
                 }
             },
             else => {},
         };
     }
-    try registerEdges(a, txns, &report, &edges);
-    if (options.realtime) {
-        for (txns, 0..) |t1, i| {
-            if (t1.status != .committed) continue;
-            for (txns, 0..) |t2, j| {
-                if (i == j or t2.status != .committed) continue;
-                if (t1.end < t2.start) try edges.append(a, .{ .from = @intCast(i), .to = @intCast(j), .kind = .rt });
-            }
-        }
-    }
+    try registerEdges(a, txns, &report, &edges, snapshot);
+    try inferOrder(a, txns, took, &edges, snapshot);
 
     // 4. Cycles.
-    const n: u32 = @intCast(txns.len);
-    if (n == 0 or edges.items.len == 0) return report;
-    const g = try Graph.init(a, n, edges.items);
-    const scc = try g.tarjan(a);
-    try classify(a, &g, scc, &report);
+    try cycles(a, @intCast(txns.len), edges.items, if (snapshot) .{ .snapshot_isolation = txns } else .serializable, &report);
     return report;
 }
 
-fn hasDuplicate(vs: []const u64) bool {
-    for (vs, 0..) |v, i| {
-        for (vs[0..i]) |w| if (v == w) return true;
+/// Which cycles are anomalies, and what to call them: `only` is one that
+/// has a name already.
+pub const Forbidden = union(enum) { serializable, snapshot_isolation: []const Txn, only: Anomaly };
+
+/// Finds the cycles of `edges` over `n` transactions that `forbidden` names,
+/// and adds an anomaly for each to `report`.
+pub fn cycles(a: Allocator, n: u32, edges: []const Edge, forbidden: Forbidden, report: *Report) !void {
+    if (n == 0 or edges.len == 0) return;
+    if (forbidden == .snapshot_isolation) return nonadjacent(a, n, edges, forbidden.snapshot_isolation, report);
+    const g = try Graph.init(a, n, edges);
+    const scc = try g.tarjan(a);
+    try classify(a, &g, scc, if (forbidden == .only) forbidden.only else null, null, report);
+}
+
+/// Snapshot isolation: the cycles in which no two anti-dependencies follow
+/// one another. Each transaction is two vertices, by whether it was come to
+/// by an anti-dependency; from the second (`v + n`) none leads on.
+fn nonadjacent(a: Allocator, n: u32, edges: []const Edge, txns: []const Txn, report: *Report) !void {
+    var twice: std.ArrayList(Edge) = .empty;
+    for (edges) |e| if (e.kind == .rw) {
+        try twice.append(a, .{ .from = e.from, .to = e.to + n, .kind = .rw });
+    } else {
+        try twice.append(a, .{ .from = e.from, .to = e.to, .kind = e.kind });
+        try twice.append(a, .{ .from = e.from + n, .to = e.to, .kind = e.kind });
+    };
+    const g = try Graph.init(a, 2 * n, twice.items);
+    const scc = try g.tarjan(a);
+    try classify(a, &g, scc, null, txns, report);
+    for (report.cycle[0..report.cycle_len]) |*v| v.* %= n;
+    // With two of them, none in a row, it is not `g2`.
+    if (report.found.contains(.g2)) {
+        report.found.remove(.g2);
+        report.found.insert(.g_nonadjacent);
+        if (report.cycle_kind == .g2) report.cycle_kind = .g_nonadjacent;
     }
+}
+
+/// Reads of a list within one transaction: what the last one saw, and what
+/// it appended since.
+fn listsAgree(ops: []const Op) bool {
+    for (ops, 0..) |op, i| switch (op) {
+        .read => |rd| {
+            // Backwards from the read, its own appends since the last read.
+            var left = rd.values;
+            var j = i;
+            while (j > 0) {
+                j -= 1;
+                switch (ops[j]) {
+                    .append => |ap| if (ap.key == rd.key) {
+                        if (left.len == 0 or left[left.len - 1] != ap.value) return false;
+                        left = left[0 .. left.len - 1];
+                    },
+                    .read => |was| if (was.key == rd.key) {
+                        if (!std.mem.eql(u64, was.values, left)) return false;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    };
+    return true;
+}
+
+/// A session's transactions, one after another. One whose outcome was never
+/// learned came after the last, but may have taken effect at any time since.
+fn sessionEdges(a: Allocator, txns: []const Txn, edges: *std.ArrayList(Edge)) !void {
+    var order: std.ArrayList(u32) = .empty;
+    for (txns, 0..) |t, i| if (t.session != null and t.status != .aborted) try order.append(a, @intCast(i));
+    std.mem.sort(u32, order.items, txns, struct {
+        fn less(all: []const Txn, x: u32, y: u32) bool {
+            const sx = all[x].session.?;
+            const sy = all[y].session.?;
+            return if (sx == sy) all[x].start < all[y].start else sx < sy;
+        }
+    }.less);
+    var last: ?u32 = null;
+    for (order.items) |t| {
+        if (last) |l| if (txns[l].session.? != txns[t].session.?) {
+            last = null;
+        };
+        if (last) |l| try edges.append(a, .{ .from = l, .to = t, .kind = .so });
+        if (txns[t].status == .committed) last = t;
+    }
+}
+
+/// Whose writes are there: all that committed, and those of unknown outcome
+/// that a committed one read.
+fn effective(a: Allocator, txns: []const Txn) ![]bool {
+    const took = try a.alloc(bool, txns.len);
+    var doubtful: std.AutoHashMapUnmanaged(KeyValue, u32) = .empty;
+    for (txns, took, 0..) |t, *x, i| {
+        x.* = t.status == .committed;
+        if (t.status == .unknown) for (t.ops) |op| switch (op) {
+            inline .append, .write => |w| try doubtful.put(a, .{ .key = w.key, .value = w.value }, @intCast(i)),
+            else => {},
+        };
+    }
+    if (doubtful.count() == 0) return took;
+    for (txns) |t| if (t.status == .committed) for (t.ops) |op| switch (op) {
+        .read => |rd| for (rd.values) |v| if (doubtful.get(.{ .key = rd.key, .value = v })) |u| {
+            took[u] = true;
+        },
+        .read_reg => |rd| if (rd.value) |v| if (doubtful.get(.{ .key = rd.key, .value = v })) |u| {
+            took[u] = true;
+        },
+        else => {},
+    };
+    return took;
+}
+
+/// Real time: one that ended before another began came before it. One of
+/// unknown outcome came after what had ended, and before nothing. Only the
+/// edges that no chain of others gives.
+fn timeEdges(a: Allocator, txns: []const Txn, edges: *std.ArrayList(Edge)) !void {
+    const Ended = struct { end: u64, start: u64, txn: u32 };
+    var ended: std.ArrayList(Ended) = .empty;
+    for (txns, 0..) |t, i| if (t.status == .committed) try ended.append(a, .{ .end = t.end, .start = t.start, .txn = @intCast(i) });
+    std.mem.sort(Ended, ended.items, {}, struct {
+        fn less(_: void, x: Ended, y: Ended) bool {
+            return x.end < y.end;
+        }
+    }.less);
+    // The latest begin among those that ended so far.
+    var latest: u64 = 0;
+    for (ended.items) |*e| {
+        latest = @max(latest, e.start);
+        e.start = latest;
+    }
+    for (txns, 0..) |t, i| {
+        if (t.status == .aborted) continue;
+        var lo: usize = 0;
+        var hi = ended.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ended.items[mid].end < t.start) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) continue;
+        const since = ended.items[lo - 1].start;
+        while (lo > 0 and ended.items[lo - 1].end >= since) {
+            lo -= 1;
+            try edges.append(a, .{ .from = ended.items[lo].txn, .to = @intCast(i), .kind = .rt });
+        }
+    }
+}
+
+/// The order of writes, as far as it follows from the edges, until nothing
+/// more does.
+///
+/// Two moments of each transaction are put in order, its begin and its end
+/// (one and the same for `serializable`). `a` came before `b`: `a` ended
+/// before `b` began. An anti-dependency: `a` began before `b` ended. Then,
+/// of a register read by `r` from `f`, and another writer `w` of the key:
+///
+/// * `w` ended before `r` began: `w` came before `f`;
+/// * `f` came before `w`: `r` did not see `w`.
+///
+/// And under snapshot isolation, of two writers of one key (lists too): one
+/// that began before the other ended had ended before the other began.
+fn inferOrder(a: Allocator, txns: []const Txn, took: []const bool, edges: *std.ArrayList(Edge), snapshot: bool) !void {
+    const Read = struct { key: u64, from: u32, reader: u32 };
+    const n: u32 = @intCast(txns.len);
+    var reads: std.ArrayList(Read) = .empty;
+    var writer: std.AutoHashMapUnmanaged(KeyValue, u32) = .empty;
+    var writers: std.AutoArrayHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+    for (txns, took, 0..) |t, there, i| for (t.ops) |op| switch (op) {
+        inline .write, .append => |w, tag| {
+            if (tag == .write) try writer.put(a, .{ .key = w.key, .value = w.value }, @intCast(i));
+            if (!there or (tag == .append and !snapshot)) continue;
+            const of = try writers.getOrPut(a, w.key);
+            if (!of.found_existing) of.value_ptr.* = .empty;
+            const items = of.value_ptr.items;
+            if (items.len == 0 or items[items.len - 1] != i) try of.value_ptr.append(a, @intCast(i));
+        },
+        else => {},
+    };
+    if (writers.count() == 0) return;
+    for (txns, 0..) |t, i| if (t.status == .committed) for (t.ops, 0..) |op, o| switch (op) {
+        .read_reg => |rd| {
+            if (for (t.ops[0..o]) |was| {
+                if (was == .write and was.write.key == rd.key) break true;
+            } else false) continue;
+            const from = writer.get(.{ .key = rd.key, .value = rd.value orelse continue }) orelse continue;
+            if (from != i and took[from]) try reads.append(a, .{ .key = rd.key, .from = from, .reader = @intCast(i) });
+        },
+        else => {},
+    };
+    // Begins are 0..n; ends follow, or are the same.
+    const ends: u32 = if (snapshot) n else 0;
+    var past: causal.Past = try .initEmpty(a, n + ends);
+    var order: std.ArrayList(Edge) = .empty;
+    var round: std.heap.ArenaAllocator = .init(a);
+    defer round.deinit();
+    var few: causal.Few = .{};
+    while (true) {
+        _ = round.reset(.retain_capacity);
+        order.clearRetainingCapacity();
+        if (snapshot) for (0..n) |t| try order.append(a, .{ .from = @intCast(t), .to = @intCast(t + n), .kind = .so });
+        for (edges.items) |e| try order.append(a, if (e.kind == .rw)
+            .{ .from = e.from, .to = e.to + ends, .kind = .rw }
+        else
+            .{ .from = e.from + ends, .to = e.to, .kind = e.kind });
+        // A cycle already: there is nothing to look for.
+        if (!try past.fill(round.allocator(), order.items)) return;
+        const had = edges.items.len;
+        for (reads.items) |rd| {
+            const all = (writers.get(rd.key) orelse continue).items;
+            // Of those that came before the reader, the last ones.
+            few.clear();
+            var i = all.len;
+            while (i > 0) {
+                i -= 1;
+                const w = all[i];
+                if (w == rd.from or w == rd.reader or !past.before(w + ends, rd.reader)) continue;
+                if (past.before(w + ends, rd.from)) continue;
+                if (few.any(past, .after, w + ends, 0)) continue;
+                few.add(w);
+                try edges.append(a, .{ .from = w, .to = rd.from, .kind = .ww });
+            }
+            // Of those that came after what was read, the first ones.
+            few.clear();
+            for (all) |w| {
+                if (w == rd.from or w == rd.reader or !past.before(rd.from + ends, w)) continue;
+                if (past.before(rd.reader, w + ends)) continue;
+                if (few.any(past, .before, w, ends)) continue;
+                few.add(w);
+                try unseen(a, edges, txns, rd.reader, w, rd.key, snapshot);
+            }
+        }
+        if (snapshot) for (writers.values()) |all| for (all.items) |x| {
+            few.clear();
+            for (all.items) |y| {
+                if (x == y or !past.before(x, y + ends) or past.before(x + ends, y)) continue;
+                if (few.any(past, .before, y, ends)) continue;
+                few.add(y);
+                try edges.append(a, .{ .from = x, .to = y, .kind = .wx });
+            }
+        };
+        if (edges.items.len == had) return;
+    }
+}
+
+/// `reader` did not see `writer`'s write to `key`: it comes before it. If
+/// it writes the key as well, then under snapshot isolation it ended before
+/// the other began.
+fn unseen(a: Allocator, edges: *std.ArrayList(Edge), txns: []const Txn, reader: u32, writer: u32, key: u64, snapshot: bool) !void {
+    try edges.append(a, .{ .from = reader, .to = writer, .kind = .rw });
+    if (snapshot and writesKey(txns[reader].ops, key)) try edges.append(a, .{ .from = reader, .to = writer, .kind = .wx });
+}
+
+/// Both read one version of a key and then wrote the key.
+fn sameVersion(x: Txn, y: Txn) bool {
+    for (x.ops, 0..) |p, i| for (y.ops, 0..) |q, j| {
+        const key = switch (p) {
+            .read => |u| if (q == .read and q.read.key == u.key and std.mem.eql(u64, u.values, q.read.values)) u.key else continue,
+            .read_reg => |u| if (q == .read_reg and q.read_reg.key == u.key and std.meta.eql(u.value, q.read_reg.value)) u.key else continue,
+            else => continue,
+        };
+        // Not a read of what it wrote itself.
+        if (writesKey(x.ops[0..i], key) or writesKey(y.ops[0..j], key)) continue;
+        if (writesKey(x.ops[i..], key) and writesKey(y.ops[j..], key)) return true;
+    };
+    return false;
+}
+
+fn writesKey(ops: []const Op, key: u64) bool {
+    for (ops) |op| switch (op) {
+        inline .append, .write => |w| if (w.key == key) return true,
+        else => {},
+    };
     return false;
 }
 
@@ -356,7 +769,7 @@ fn versionOf(key: u64, value: ?u64) Version {
 /// writer(b). A reader of the initial value precedes every writer of the
 /// key. Sound (no edge that is not implied by the history) but incomplete:
 /// version orders no read-then-write reveals are not guessed.
-fn registerEdges(a: Allocator, txns: []const Txn, report: *Report, edges: *std.ArrayList(Edge)) !void {
+fn registerEdges(a: Allocator, txns: []const Txn, report: *Report, edges: *std.ArrayList(Edge), snapshot: bool) !void {
     var writer: std.AutoHashMapUnmanaged(KeyValue, Loc) = .empty;
     var writers_of: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
     for (txns, 0..) |t, ti| {
@@ -443,7 +856,7 @@ fn registerEdges(a: Allocator, txns: []const Txn, report: *Report, edges: *std.A
         if (!kv.key_ptr.initial) continue;
         const ws = writers_of.get(kv.key_ptr.key) orelse continue;
         for (kv.value_ptr.items) |r| for (ws.items) |w| {
-            if (r != w) try edges.append(a, .{ .from = r, .to = w, .kind = .rw });
+            if (r != w) try unseen(a, edges, txns, r, w, kv.key_ptr.key, snapshot);
         };
     }
     for (pairs.items) |p| {
@@ -453,7 +866,7 @@ fn registerEdges(a: Allocator, txns: []const Txn, report: *Report, edges: *std.A
             if (from.txn != to) try edges.append(a, .{ .from = from.txn, .to = to, .kind = .ww });
         }
         if (readers.get(p.from)) |rs| for (rs.items) |r| {
-            if (r != to) try edges.append(a, .{ .from = r, .to = to, .kind = .rw });
+            if (r != to) try unseen(a, edges, txns, r, to, p.from.key, snapshot);
         };
     }
 }
@@ -464,13 +877,15 @@ fn keyState(comptime KeyState: type, a: Allocator, state: *std.ArrayList(KeyStat
     return &state.items[state.items.len - 1];
 }
 
-const Graph = struct {
+/// Edges by where they start.
+pub const Graph = struct {
     n: u32,
     /// Edges sorted by `from`; `offsets[v]..offsets[v+1]` are v's.
     edges: []Edge,
     offsets: []u32,
 
-    fn init(a: Allocator, n: u32, unsorted: []const Edge) !Graph {
+    /// Of `n` vertices; `a` is an arena.
+    pub fn init(a: Allocator, n: u32, unsorted: []const Edge) !Graph {
         const edges = try a.dupe(Edge, unsorted);
         std.mem.sort(Edge, edges, {}, struct {
             fn less(_: void, x: Edge, y: Edge) bool {
@@ -484,7 +899,8 @@ const Graph = struct {
         return .{ .n = n, .edges = edges, .offsets = offsets };
     }
 
-    fn out(g: *const Graph, v: u32) []const Edge {
+    /// The edges that start at `v`.
+    pub fn out(g: *const Graph, v: u32) []const Edge {
         return g.edges[g.offsets[v]..g.offsets[v + 1]];
     }
 
@@ -555,15 +971,19 @@ fn bit(k: EdgeKind) KindMask {
     return @as(KindMask, 1) << @intCast(@backingInt(k));
 }
 
+/// The memory of `bfs`, used again and again.
+const Search = struct { parent: []u32, parent_kind: []EdgeKind, queue: std.ArrayList(u32) = .empty };
+
 /// Shortest path `from` -> `to` inside component `c` using edge kinds in
 /// `mask`; writes vertices (excluding `to`) and edge kinds into `report`'s
 /// cycle buffer starting at `offset`. Returns the path length, or null.
-fn bfs(a: Allocator, g: *const Graph, comp: []const u32, c: u32, from: u32, to: u32, mask: KindMask, report: *Report, offset: usize) !?usize {
-    const parent = try a.alloc(u32, g.n);
-    const parent_kind = try a.alloc(EdgeKind, g.n);
+fn bfs(a: Allocator, search: *Search, g: *const Graph, comp: []const u32, c: u32, from: u32, to: u32, mask: KindMask, report: *Report, offset: usize) !?usize {
+    const parent = search.parent;
+    const parent_kind = search.parent_kind;
     const none = std.math.maxInt(u32);
     @memset(parent, none);
-    var queue: std.ArrayList(u32) = .empty;
+    const queue = &search.queue;
+    queue.clearRetainingCapacity();
     try queue.append(a, from);
     parent[from] = from;
     var head: usize = 0;
@@ -596,6 +1016,9 @@ fn bfs(a: Allocator, g: *const Graph, comp: []const u32, c: u32, from: u32, to: 
     var v = if (to == from) queue.items[0] else parent[to];
     var k = parent_kind[to];
     while (true) {
+        // Of a session's transactions in a row, or of some that each ended
+        // before the next began, the first and the last say it all.
+        if (len > 0 and k == kinds[len - 1] and (k == .rt or k == .so)) len -= 1;
         if (len == cycle_max) return null;
         path[len] = v;
         kinds[len] = k;
@@ -612,15 +1035,19 @@ fn bfs(a: Allocator, g: *const Graph, comp: []const u32, c: u32, from: u32, to: 
     return len;
 }
 
-fn classify(a: Allocator, g: *const Graph, comp: []const u32, report: *Report) !void {
+/// `snapshot`: the transactions, where a vertex stands for one twice.
+fn classify(a: Allocator, g: *const Graph, comp: []const u32, only: ?Anomaly, snapshot: ?[]const Txn, report: *Report) !void {
+    var search: Search = .{ .parent = try a.alloc(u32, g.n), .parent_kind = try a.alloc(EdgeKind, g.n) };
     // Component sizes.
     const sizes = try a.alloc(u32, g.n);
     @memset(sizes, 0);
     for (comp) |c| sizes[c] += 1;
     const ww = bit(.ww);
     const wwwr = ww | bit(.wr);
-    const no_rt = wwwr | bit(.rw);
-    const all = no_rt | bit(.rt);
+    const forward = wwwr | bit(.wx);
+    const no_rt = forward | bit(.rw);
+    const no_real = no_rt | bit(.so);
+    const all = no_real | bit(.rt);
 
     var best: ?Anomaly = null;
     for (0..g.n) |v_usize| {
@@ -629,11 +1056,15 @@ fn classify(a: Allocator, g: *const Graph, comp: []const u32, report: *Report) !
         if (sizes[c] < 2) continue;
         var kind: ?Anomaly = null;
         var scratch: Report = .{};
-        if (try bfs(a, g, comp, c, v, v, ww, &scratch, 0)) |len| {
+        if (try bfs(a, &search, g, comp, c, v, v, ww, &scratch, 0)) |len| {
             kind = .g0;
             scratch.cycle_len = len;
-        } else if (try bfs(a, g, comp, c, v, v, wwwr, &scratch, 0)) |len| {
+        } else if (try bfs(a, &search, g, comp, c, v, v, wwwr, &scratch, 0)) |len| {
             kind = .g1c;
+            scratch.cycle_len = len;
+        } else if (try bfs(a, &search, g, comp, c, v, v, forward, &scratch, 0)) |len| {
+            // Each of two writers of a key began before the other ended.
+            kind = .g_single;
             scratch.cycle_len = len;
         } else {
             // G-single: one rw edge v -> w, then back to v without rw.
@@ -642,35 +1073,47 @@ fn classify(a: Allocator, g: *const Graph, comp: []const u32, report: *Report) !
                 scratch.cycle[0] = v;
                 scratch.cycle_edges[0] = .rw;
                 if (e.to == v) continue;
-                if (try bfs(a, g, comp, c, e.to, v, wwwr, &scratch, 1)) |len| {
+                if (try bfs(a, &search, g, comp, c, e.to, v, forward, &scratch, 1)) |len| {
                     kind = .g_single;
                     scratch.cycle_len = len + 1;
                     break;
                 }
             }
             if (kind == null) {
-                if (try bfs(a, g, comp, c, v, v, no_rt, &scratch, 0)) |len| {
-                    kind = .g2;
+                if (try bfs(a, &search, g, comp, c, v, v, no_rt, &scratch, 0)) |len| {
+                    // The one rw edge may leave another than `v`.
+                    kind = if (std.mem.countScalar(EdgeKind, scratch.cycle_edges[0..len], .rw) == 1) .g_single else .g2;
                     scratch.cycle_len = len;
-                } else if (try bfs(a, g, comp, c, v, v, all, &scratch, 0)) |len| {
+                } else if (try bfs(a, &search, g, comp, c, v, v, no_real, &scratch, 0)) |len| {
+                    kind = .session;
+                    scratch.cycle_len = len;
+                } else if (try bfs(a, &search, g, comp, c, v, v, all, &scratch, 0)) |len| {
                     kind = .realtime;
                     scratch.cycle_len = len;
                 }
             }
         }
+        if (kind == .g_single and scratch.cycle_len == 2) if (snapshot) |txns| {
+            if (sameVersion(txns[scratch.cycle[0] % txns.len], txns[scratch.cycle[1] % txns.len])) kind = .lost_update;
+        };
         // A component of two or more transactions has a cycle through
         // each of them. When none of the searches above found one short
         // enough to hold (`cycle_max`), it is still an anomaly: reported
         // as the weakest kind, without a cycle to print.
+        if (only) |name| kind = if (kind == null) null else name;
         const k = kind orelse {
-            var has_rt = false;
-            for (g.out(v)) |e| has_rt = has_rt or (e.kind == .rt and comp[e.to] == c);
-            report.found.insert(if (has_rt) .realtime else .g2);
+            var weakest: Anomaly = .g2;
+            for (g.out(v)) |e| {
+                if (comp[e.to] != c) continue;
+                if (e.kind == .rt) weakest = .realtime;
+                if (e.kind == .so and weakest == .g2) weakest = .session;
+            }
+            report.found.insert(only orelse weakest);
             report.cycle_too_long = true;
             continue;
         };
         report.found.insert(k);
-        if (best == null or @backingInt(k) < @backingInt(best.?)) {
+        if (best == null or k.severity() < best.?.severity()) {
             best = k;
             report.cycle = scratch.cycle;
             report.cycle_edges = scratch.cycle_edges;
@@ -680,7 +1123,7 @@ fn classify(a: Allocator, g: *const Graph, comp: []const u32, report: *Report) !
     }
 }
 
-/// Checks `h`; on any anomaly prints the report (if `report`) and returns
+/// Checks `h` at `options.level`; on any anomaly prints the report (if `report`) and returns
 /// `error.TransactionalAnomaly`.
 pub fn expectSerializable(gpa: Allocator, h: *const History, options: Options, report: bool) !void {
     const r = try check(gpa, h, options);
@@ -688,6 +1131,9 @@ pub fn expectSerializable(gpa: Allocator, h: *const History, options: Options, r
     if (report) r.print(h);
     return error.TransactionalAnomaly;
 }
+
+/// The same under the name that fits `Options.level`.
+pub const expectConsistent = expectSerializable;
 
 // ----------------------------------------------------------------------
 // Tests

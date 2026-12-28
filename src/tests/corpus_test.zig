@@ -50,7 +50,12 @@ test "trace_dir: a failure leaves the trace of the run as found and of the shrun
     var found_events: usize = 0;
     var shrunk_events: usize = 0;
     var it = tmp.dir.iterate();
+    var pages: usize = 0;
     while (try it.next(testing.io)) |e| {
+        if (std.mem.endsWith(u8, e.name, ".html")) {
+            pages += 1;
+            continue;
+        }
         try testing.expect(std.mem.endsWith(u8, e.name, ".trace.json"));
         // Named for the persona and the seed of the replay line.
         try testing.expect(std.mem.indexOf(u8, e.name, "-linux_ext4-") != null);
@@ -72,6 +77,8 @@ test "trace_dir: a failure leaves the trace of the run as found and of the shrun
     try testing.expectEqual(@as(usize, 3), found);
     try testing.expectEqual(@as(usize, 2), shrunk);
     try testing.expectEqual(@as(usize, 3), numbered);
+    // One page for each failure (`page_test.zig`).
+    try testing.expectEqual(found, pages);
     // The shrunk file is the shrunk run: it wrote no file.
     try testing.expect(shrunk_events < found_events);
 }

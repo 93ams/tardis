@@ -20,15 +20,18 @@ New here:
   shrunk and fixed bug.
 - [docs/guide.md](docs/guide.md) is the user guide: oracles, faults,
   crashes, several nodes, campaign size, guided exploration, the history
-  checkers.
-- [`examples/`](examples) has twenty-eight small programs, each with one
+  checkers (linearizability, transactions, a TLA+ specification), and
+  services and programs that stand in for real ones.
+- [`examples/`](examples) has thirty small programs, each with one
   planted bug and its fix.
 
 When a test fails:
 
 - [docs/reproducing.md](docs/reproducing.md) takes a failure from a CI log
   to your machine.
-- [docs/trace.md](docs/trace.md) reads a run as a timeline in Perfetto.
+- [docs/trace.md](docs/trace.md) reads a run as a timeline in Perfetto,
+  or a failure as a page in a browser.
+- [docs/editor.md](docs/editor.md) runs and replays tests from VS Code.
 
 Reference:
 
@@ -55,6 +58,9 @@ Design record:
   is not.
 - [plan3.md](plan3.md) is the proposal for getting to a release.
 - [CHANGELOG.md](CHANGELOG.md) lists what each revision changed.
+
+- [docs/trials.md](docs/trials.md) has what TARDIS found in public code,
+  and what was in its way.
 
 Contributors:
 
@@ -114,7 +120,7 @@ test "config survives a power loss" {
 ```
 
 This test fails, and that is the point: the rename is durable but the new
-file's contents are not, which ext4 forgives and XFS does not. `env.io` is a
+file's contents are not: ext4 can leave it full of zeros and XFS empty. `env.io` is a
 `std.Io`; code under test uses it and `env.dir` as it would use the real
 ones. `zig build run` runs the same body on six filesystem personas.
 
@@ -139,11 +145,12 @@ events, and prints two ways to run it again:
 | `TARDIS_SHRINK_SECONDS=<s>`, `TARDIS_SHRINK_RUNS=<n>` | nothing: a shrink stops after that much wall time or that many runs and reports the smallest failing run it found; `TARDIS_SHRINK_RUNS=0` does not shrink ([`docs/reproducing.md`](docs/reproducing.md)) |
 | `TARDIS_CAMPAIGN_SALT=<number>` | nothing: it gives every `check` other seeds than its usual ones, for a long run on new ground |
 | `TARDIS_ITERATIONS_SCALE=<n>` | nothing: it multiplies every `check`'s iterations |
+| `TARDIS_FULL_SPEED=1` | nothing: on Windows, a run in the background is not slowed down to save power |
 | `TARDIS_CORPUS_DIR=<dir>` | nothing: each `check` keeps a file there, and the next campaign runs the runs that failed first and goes on exploring where the last stopped |
 | `TARDIS_RESUME=1` | nothing: with `TARDIS_CORPUS_DIR`, a campaign stopped before its end goes on in the next where it stopped ([`docs/guide.md`](docs/guide.md) §8) |
 | `TARDIS_EXPLORE=guided` | nothing: every `check` explores guided by coverage |
 | `TARDIS_PRESET=quick\|thorough\|nightly` | nothing: it sizes every `check` whose `iterations` is the default 100, written out or not (20, 1,000 or 10,000; `nightly` is also guided) |
-| `TARDIS_TRACE_DIR=<dir>` | nothing: a failing check that is reported writes a Chrome trace of the failing run and of the shrunk run there ([`docs/trace.md`](docs/trace.md)) |
+| `TARDIS_TRACE_DIR=<dir>` | nothing: a failing check that is reported writes the failure there as one HTML page, and as Chrome traces of the failing run and of the shrunk run ([`docs/trace.md`](docs/trace.md)) |
 | `TARDIS_RECORD_CALLS=<file>` | nothing: every `check` writes the operations its runs made there, as `env.calls().expect(...)` lines to copy (`Options.record_calls`) |
 | `TARDIS_REPLAY_COMMAND=<command>` | nothing: replay lines end in it, not in `zig build test`; a build script sets it on a run step ([`docs/reproducing.md`](docs/reproducing.md)) |
 | `TARDIS_REPLAY_FUZZY=2` | with `TARDIS_REPLAY`: if the token no longer fails because the code now draws a little differently, try it with its decisions moved by up to 2 draws |
@@ -166,8 +173,8 @@ path from a failed CI run to a local replay, and what must match.
 | `personas` | `linux_ext4` | filesystems to simulate: `linux_ext4`, `linux_xfs`, `windows_ntfs`, `posix_strict`, `macos_apfs`, `freebsd_zfs` |
 | `nodes` | 1 | simulated machines, each with its own files, heap and network address |
 | `faults`, `net` | on | fault and network rates (loss, latency, short I/O) |
-| `explore` | `.random` | `.guided` keeps runs that reach new coverage and mutates them |
-| `workers` | 1 | threads; the result does not depend on the count (one in system-call mode with libc) |
+| `explore` | `.random` | `.guided` keeps runs that reach new coverage and mutates them; `.directed` goes for each fault at each place; `.branching` goes on from the first run to reach something |
+| `workers` | 1 | threads (processes in system-call mode with libc); the result does not depend on the count |
 | `setup`, `fork` | off | a warm-up, then each iteration from a copy of what it left: a snapshot when setup only wrote files, a forked process with `fork` on Linux, else setup again |
 | `shrink` | on | reduce a failure to the decisions that cause it |
 | `chaos` | off | a schedule of partitions, crashes and clock steps |
@@ -197,7 +204,11 @@ Two other entry points:
 - `tardis.verify(gpa, body, options, .{})` runs such a search and says what
   it shows: proved within its bounds, disproved with a replay token, or
   what was left out ([guide](docs/guide.md#verdicts)). For small
-  configurations; experimental.
+  configurations; experimental. In a test built with `addRaceTest`,
+  `.skip = .equivalent` leaves out orders no task could tell apart.
+- `.explore = .branching` goes on from the middle of a run: what is rare to
+  reach (`env.cover`, `sometimes`) is reached once, and later runs start
+  there ([guide](docs/guide.md#going-on-from-the-middle-of-a-run)).
 - `.explore = .directed` goes for every fault an operation could have met
   and did not, by replaying the run with that fault taken, and reports
   which were reached; with an armed crash, for every operation it could
@@ -216,7 +227,7 @@ with `Options.mode`.
 |---|---|---|
 | The code does its I/O through | `std.Io` (`env.io`, `env.dir`) | its own system calls: `std.os.linux`, `std.posix`, a C library |
 | Platforms | every one TARDIS runs on | Linux on x86_64, kernel 5.11 or later |
-| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4, IPv6 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `poll`, `epoll` and `io_uring`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
+| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4, IPv6 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `inotify`, `poll`, `epoll` and `io_uring`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
 | A call outside that | cannot be made through `env.io` | fails the run with `error.StraySyscall`, naming the call |
 
 Use `.std_io` when the code takes an `Io`: it is the complete simulation,

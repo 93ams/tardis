@@ -30,6 +30,7 @@ const fuzz = @import("../search/fuzz.zig");
 const net_mod = @import("../model/net.zig");
 const pipe_mod = @import("../model/pipe.zig");
 const explore = @import("../search/explore.zig");
+const branch = @import("../search/branch.zig");
 const directed = @import("../search/directed.zig");
 const places_mod = @import("../search/places.zig");
 const edges = @import("../search/edges.zig");
@@ -38,9 +39,11 @@ const seam = @import("sec_seam.zig");
 const syscalls = @import("syscalls.zig");
 const sysstep = @import("sysstep.zig");
 const weak_mod = @import("weak.zig");
+pub const Orders = @import("orders.zig").Orders;
 const signal_mod = @import("signal.zig");
 const sysemu = @import("sysemu.zig");
 const sysnet = @import("sysnet.zig");
+const sysnotify = @import("sysnotify.zig");
 const sysfd = @import("sysfd.zig");
 const systhread = @import("systhread.zig");
 const sysuring = @import("sysuring.zig");
@@ -109,6 +112,9 @@ pub const pct_points_max = 7;
 /// change point gives one in `pct_changed..pct_base`; a task that kept
 /// another waiting for `pct_spin_max` steps gets the next one below
 /// `pct_changed`, counting down.
+/// The events a trace holds at least when it is written to a file.
+pub const trace_file_events = 4096;
+
 const pct_base: u32 = 1 << 30;
 const pct_changed: u32 = 1 << 29;
 /// Steps a runnable task may wait. PCT as published starves every task
@@ -206,6 +212,16 @@ const no_prog: u8 = 0xFF;
 pub const Program = struct {
     name: []const u8,
     start: *const fn (context: *const anyopaque, result: *anyopaque) void,
+    /// Null: a function runs, whatever the arguments.
+    answering: ?Answering = null,
+};
+
+/// Chooses what a command gives (`Env.answerProgram`) when it is spawned.
+pub const Answering = struct {
+    ctx: *anyopaque,
+    pick: *const fn (ctx: *anyopaque, argv: []const []const u8) std.process.SpawnError!*anyopaque,
+    /// The spawn that this was picked for has failed after all.
+    back: *const fn (picked: *anyopaque) void,
 };
 
 /// A spawned process: a task on its parent's node running a registered
@@ -218,6 +234,8 @@ const Proc = struct {
     generation: u16 = 0,
     /// Which one it is of those the run started.
     started: u64 = 0,
+    /// What `Answering.pick` chose for it.
+    answer: ?*anyopaque = null,
     task: TaskId = 0,
     node: NodeId = 0,
     /// The child's standard streams (handle values).
@@ -263,6 +281,7 @@ pub const ProcView = struct {
     /// Handle values: files first, then directories.
     given: []const u32,
     given_files: u8,
+    answer: ?*anyopaque,
 };
 
 pub const Block = union(enum) {
@@ -446,8 +465,17 @@ const PendingStore = struct { addr: usize, bits: u64, size: u8 };
 
 threadlocal var tls_sim: ?*Sim = null;
 
-/// Runs begun in this process, by every simulator (`run_serial`).
-var runs_begun: std.atomic.Value(u64) = .init(0);
+/// Numbers for runs, no two the same in this process (`run_serial`). A
+/// thread takes a thousand at a time: one count that every worker writes
+/// at every run is a line of memory they all wait for.
+var serials_taken: std.atomic.Value(u64) = .init(0);
+threadlocal var serial_last: u64 = 0;
+
+fn nextSerial() u64 {
+    if (serial_last % 1024 == 0) serial_last = serials_taken.fetchAdd(1024, .monotonic);
+    serial_last += 1;
+    return serial_last;
+}
 
 /// `gpa_given`, its calls made untrapped (`syscalls.untrappedAllocator`,
 /// revision 169).
@@ -499,6 +527,9 @@ hosts: []Host,
 hosts_len: u8,
 /// Guided exploration (M3): this run's coverage map, when collecting.
 coverage: ?explore.Map,
+/// `Explore.branching`: what this run reached, and when.
+reached: ?*branch.Reached = null,
+branching: ?*branch.Branching = null,
 prev_kind: u64,
 /// Shrinking (M3): when set, only these decisions keep their natural value.
 overlay: ?*const decide.Overlay,
@@ -557,7 +588,7 @@ crash_at: ?CrashArm = null,
 limits_hit: u32 = 0,
 /// The resource limits (`Env.setResourceLimits`) this run was refused by
 /// and has noted in its trace: one bit per `vfs_mod.ResourceKind`.
-resources_noted: u8 = 0,
+resources_noted: u16 = 0,
 /// The limits named on standard error so far by this simulator: once each,
 /// not once per run.
 limits_printed: u32,
@@ -736,7 +767,8 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.config = config;
     s.decider = .init(0);
 
-    s.trace_ring = try gpa.alloc(trace_mod.Event, limits.trace_ring_len);
+    // A trace that is written to a file should hold the run.
+    s.trace_ring = try gpa.alloc(trace_mod.Event, if (config.trace_dir != null) @max(limits.trace_ring_len, trace_file_events) else limits.trace_ring_len);
     errdefer gpa.free(s.trace_ring);
     s.trace = .init(s.trace_ring);
 
@@ -752,6 +784,8 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.shrunk_shown = false;
     s.omit = if (config.omit) |j| .{ .job = j } else null;
     s.op_log = null;
+    s.reached = null;
+    s.branching = null;
     s.edge_watch = null;
     s.targets = null;
     s.rule_short = null;
@@ -965,12 +999,12 @@ pub fn destroy(s: *Sim) void {
 }
 
 pub fn io(s: *Sim) Io {
-    return .{ .userdata = s, .vtable = &vtable };
+    return .{ .userdata = s, .vtable = if (s.ordersNow() != null) &telling_vtable else &vtable };
 }
 
 /// Returns the simulator behind `io`, or null if `io` is not a TARDIS io.
 pub fn fromIo(i: Io) ?*Sim {
-    if (i.vtable != &vtable) return null;
+    if (i.vtable != &vtable and i.vtable != &telling_vtable) return null;
     return @ptrCast(@alignCast(i.userdata.?));
 }
 
@@ -983,7 +1017,7 @@ fn fromUserdata(userdata: ?*anyopaque) *Sim {
 
 pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     tls_sim = s;
-    s.run_serial = runs_begun.fetchAdd(1, .monotonic) + 1;
+    s.run_serial = nextSerial();
     s.starting = true;
     s.crash_at = null;
     s.limits_hit = 0;
@@ -1000,6 +1034,8 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.next_thread_id = thread_id_base + 1;
     s.decider.ctx = &s.tasks[0].keys;
     s.decider.overlay = s.overlay;
+    s.decider.armBranches();
+    if (s.reached) |r| r.begin();
     s.decider.recorder = s.recorder;
     s.decider.domain_log = s.domain_log;
     s.decider.anchors = s.anchors;
@@ -1527,7 +1563,7 @@ fn warmOnlySnapshotState(s: *const Sim) bool {
     if (s.crash_at != null or s.limits_hit != 0 or s.resources_noted != 0) return false;
     if (s.plan.hasTargeted() or !s.net.pristine()) return false;
     // Nor are rules registered by setup (`Env.calls`).
-    if (s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0) return false;
+    if (s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0 or s.anyOuterLock()) return false;
     // Programs registered by setup, processes and pipes are not in a snapshot.
     if (s.programs_len != 0 or !s.pipes.pristine()) return false;
     if (s.catalog.len != s.warm.catalog_len or s.catalogReached() != s.warm.catalog_reached) return false;
@@ -1724,6 +1760,25 @@ pub const History = struct {
     len: usize = 0,
     /// Something the histories do not capture: no more points are logged.
     blind: bool = false,
+    how: How = .nodes,
+    /// With `.tasks`.
+    orders: ?*Orders = null,
+    /// With `.whole`: the draws taken in.
+    drawn: usize = 0,
+
+    /// What makes two states one.
+    pub const How = enum {
+        /// Each node did the same (above).
+        nodes,
+        /// The whole run went the same way, but for preemptions after which
+        /// the same task went on: every choice there was is in `global`, so
+        /// nothing is assumed of what tasks share, and nothing makes it
+        /// blind (revision 223).
+        whole,
+        /// Each task did the same, after the same steps of the others
+        /// (`orders.zig`, revision 223).
+        tasks,
+    };
 
     pub const inboxes_max = 32;
 
@@ -1734,6 +1789,11 @@ pub const History = struct {
     pub fn init(nodes: []u64, points: []Point) History {
         @memset(nodes, 0);
         return .{ .nodes = nodes, .points = points };
+    }
+
+    /// Something happened that the hashes do not hold.
+    fn goBlind(h: *History) void {
+        if (h.how != .whole) h.blind = true;
     }
 
     pub fn slice(h: *const History) []const Point {
@@ -1753,21 +1813,109 @@ pub const History = struct {
 /// An event that stays inside the current task's node.
 fn historyNode(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {
     const h = s.history orelse return;
-    const n = &h.nodes[s.tasks[s.current].node];
     const lh: u64 = if (label.len == 0) 0 else explore.labelHash(label);
-    n.* = decide.mix(decide.mix(n.*, (@as(u64, @backingInt(kind)) << 16) | s.current), decide.mix(decide.mix(a, b), decide.mix(c, lh)));
+    const what = decide.mix(decide.mix(a, b), decide.mix(c, lh));
+    const who = (@as(u64, @backingInt(kind)) << 16) | s.current;
+    switch (h.how) {
+        .nodes => {
+            const n = &h.nodes[s.tasks[s.current].node];
+            n.* = decide.mix(decide.mix(n.*, who), what);
+        },
+        .whole => h.global = decide.mix(decide.mix(h.global, who), what),
+        .tasks => {
+            h.orders.?.use(s.current, Orders.key(.node, s.tasks[s.current].node), true);
+            h.orders.?.note(s.current, decide.mix(who, what));
+        },
+    }
+}
+
+/// The history of each task, if that is the one kept (`History.How`).
+pub fn ordersNow(s: *Sim) ?*Orders {
+    const h = s.history orelse return null;
+    return h.orders;
+}
+
+/// The running task uses the program's memory: what the simulator does for
+/// it, and the loads and stores of an instrumented program.
+pub fn orderMemory(s: *Sim, addr: usize, len: usize, changes: bool) void {
+    const o = s.ordersNow() orelse return;
+    o.memory(s.current, addr, len, changes);
+}
+
+/// The simulator of this thread whose program's loads and stores are asked
+/// for (`programAccess`).
+pub threadlocal var watching: ?*Sim = null;
+
+/// An instrumented program (`addRaceTest`) is about to load or store. What
+/// the simulator does for itself, and inside a call that tells what it uses
+/// (`telling`), is no concern of the program's.
+pub fn programAccess(s: *Sim, addr: usize, len: usize, changes: bool) void {
+    const o = s.ordersNow() orelse return;
+    if (s.switching or s.starting or s.own_work > 0 or o.inside[s.current] > 0) return;
+    o.accesses += 1;
+    o.memory(s.current, addr, len, changes);
+}
+
+/// From here to `leave` the running task's loads and stores are the
+/// simulator's.
+fn enterOrders(s: *Sim) void {
+    if (s.ordersNow()) |o| o.inside[s.current] += 1;
+}
+
+fn leaveOrders(s: *Sim) void {
+    if (s.ordersNow()) |o| o.inside[s.current] -|= 1;
+}
+
+/// The program's code runs in a call it made (`async` run at once).
+fn startInline(s: *Sim, start: anytype, args: anytype) void {
+    const o = s.ordersNow() orelse return @call(.auto, start, args);
+    const was = o.inside[s.current];
+    o.inside[s.current] = 0;
+    @call(.auto, start, args);
+    o.inside[s.current] = was;
+}
+
+/// Part of tardis with state of its own, which it does not tell of, shares
+/// it among tasks: its loads and stores are not the program's.
+pub fn orderUnknown(s: *Sim) void {
+    if (s.ordersNow() != null) if (s.history) |h| h.goBlind();
+}
+
+/// The running task looks at what a test keeps in a type of tardis's own,
+/// or changes it: the program's code is told of, that type's is not.
+pub fn orderOwn(what: anytype, changes: bool) void {
+    const s = activeOrNull() orelse return;
+    s.orderMemory(@intFromPtr(what), @sizeOf(@typeInfo(@TypeOf(what)).pointer.child), changes);
+}
+
+/// The running task does what may matter to any other, and leaves no event
+/// that says so.
+pub fn orderAll(s: *Sim) void {
+    if (s.ordersNow()) |o| o.fence(0x616C_6C);
 }
 
 /// An event that may matter to any node: nothing commutes with it.
 fn historyGlobal(s: *Sim, x: u64) void {
     const h = s.history orelse return;
-    h.global = decide.mix(h.combined(), x);
+    switch (h.how) {
+        .nodes => h.global = decide.mix(h.combined(), x),
+        .whole => h.global = decide.mix(decide.mix(h.global, s.current), x),
+        .tasks => h.orders.?.fence(x),
+    }
 }
 
 /// The current task used the datagram inbox at (node, port).
 fn historyInbox(s: *Sim, node: NodeId, port: u16) void {
     const h = s.history orelse return;
     const key = (@as(u32, node) << 16) | port;
+    switch (h.how) {
+        .nodes => {},
+        .whole => {
+            h.global = decide.mix(h.global, key);
+            return;
+        },
+        .tasks => return h.orders.?.use(s.current, Orders.key(.inbox, key), true),
+    }
     const at = for (h.inbox_keys[0..h.inboxes_len], 0..) |k, i| {
         if (k == key) break i;
     } else blk: {
@@ -1790,9 +1938,11 @@ fn historyInbox(s: *Sim, node: NodeId, port: u16) void {
 fn historyDraw(ctx: *anyopaque, stream: decide.Stream, key: u64, value: u64) void {
     const s: *Sim = @ptrCast(@alignCast(ctx));
     const h = s.history orelse return;
-    if (stream == .schedule) return;
+    // The whole order takes them from the domain log (`historyPoint`).
+    if (stream == .schedule or h.how == .whole) return;
     // The run's own draws (its swarm): there is no task yet.
     if (s.starting) return s.historyGlobal(decide.mix(key, value));
+    if (h.orders) |o| return o.note(s.current, decide.mix(key, value));
     const n = &h.nodes[s.tasks[s.current].node];
     n.* = decide.mix(n.*, decide.mix(key, value));
 }
@@ -1800,16 +1950,47 @@ fn historyDraw(ctx: *anyopaque, stream: decide.Stream, key: u64, value: u64) voi
 /// The state before a scheduling choice.
 fn historyPoint(s: *Sim) void {
     const h = s.history orelse return;
+    // Whoever runs next was not drawn: this is not the state of a run that
+    // is here and may pick.
+    if (s.gives_way) return;
     // A security layer keeps state across nodes, and a pending targeted
     // fault counts operations on every node: the histories miss both.
     // So do rules' counts (revision 178).
-    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0) h.blind = true;
+    if (s.sec != null or s.plan.hasTargeted() or s.rules.len != 0 or s.strays.len != 0 or s.holds.len != 0 or s.anyOuterLock()) h.goBlind();
+    // Watches count the steps of all tasks, and a program's system calls
+    // tell nothing of what they use.
+    if (h.orders) |o| if (o.full or s.watches_armed > 0 or s.config.emulate_syscalls) h.goBlind();
     if (h.blind or h.len == h.points.len) {
         h.blind = true;
         return;
     }
-    var x = decide.mix(h.combined(), s.now_ns);
+    if (h.how == .whole) {
+        // Every draw but the scheduler's: whom it picked shows as the task
+        // that runs, and a preemption after which the same task goes on is
+        // none. `futexWakeNoYield` says whom it woke.
+        const l = s.domain_log.?;
+        for (l.slice()[h.drawn..]) |d| switch (d.kind) {
+            .preempt, .pick => {},
+            else => h.global = decide.mix(h.global, decide.mix(@as(u64, @backingInt(d.kind)) << 32 | @backingInt(d.stream), decide.mix(d.outcomes, d.outcome))),
+        };
+        h.drawn = l.len;
+        // Draws that are not logged are not in it.
+        if (l.overflowed) {
+            h.blind = true;
+            return;
+        }
+    }
+    var x = decide.mix(switch (h.how) {
+        .nodes => h.combined(),
+        .whole => h.global,
+        .tasks => h.orders.?.state(),
+    }, s.now_ns);
     for (s.runq.words) |w| x = decide.mix(x, w);
+    // The steps a watch has counted, of which some leave no trace: a
+    // preemption after which the same task goes on.
+    if (s.watches_armed > 0) for (&s.watches) |*w| {
+        if (w.armed) x = decide.mix(x, decide.mix(w.last_ns, if (w.within_steps != 0) s.sched_points - w.last_step else 0));
+    };
     h.points[h.len] = .{ .draws = if (s.domain_log) |l| l.len else 0, .state = x };
     h.len += 1;
 }
@@ -1883,9 +2064,26 @@ pub fn recordHistory(s: *Sim, kind: u8, id: u64, content: u64) HistoryStamp {
     return .{ .run = s.run_serial, .seq = s.trace.count, .task = s.current, .ns = s.now_ns };
 }
 
-pub fn record(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {
+/// To the trace, and to nothing else that follows a run.
+pub fn traceOnly(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {
+    s.trace.node = s.tasks[s.current].node;
     s.trace.record(s.now_ns, s.current, kind, a, b, c, label);
-    if (s.step_log != null or s.history != null) switch (kind) {
+}
+
+pub fn record(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []const u8) void {
+    s.traceOnly(kind, a, b, c, label);
+    if (s.ordersNow()) |o| switch (kind) {
+        // Draws and picks show in what follows from them; a task's end and
+        // beginning, and its waits, are told where they are made.
+        .decision, .switch_to, .finish => {},
+        .spawn => o.note(s.current, decide.mix(b, c)),
+        .futex_wait, .futex_wake, .sleep, .random => o.note(s.current, decide.mix(decide.mix(@backingInt(kind), a), decide.mix(b, c))),
+        else => {},
+    };
+    if (s.ordersNow() == null or switch (kind) {
+        .decision, .switch_to, .finish, .spawn, .futex_wait, .futex_wake, .sleep, .random => false,
+        else => true,
+    }) if (s.step_log != null or s.history != null) switch (kind) {
         // The task's own keyed draws: folded as they are made.
         .decision => {},
         // Which task runs on its node (not which one ran before it, on
@@ -1909,13 +2107,15 @@ pub fn record(s: *Sim, kind: trace_mod.Kind, a: u64, b: u64, c: u64, label: []co
             s.historyGlobal(decide.mix(decide.mix(@backingInt(kind), a), decide.mix(b, c)));
         },
     };
-    if (s.coverage) |m| {
+    if (s.coverage != null or s.reached != null) {
         switch (kind) {
             // Scheduling noise and decision markers are not behaviour.
             .switch_to, .clock_advance, .sleep, .decision, .spawn, .finish => {},
             else => {
                 const lh: u64 = if (label.len == 0) 0 else explore.labelHash(label);
-                m.set(decide.mix(decide.mix(s.prev_kind, @backingInt(kind)), lh));
+                const feature = decide.mix(decide.mix(s.prev_kind, @backingInt(kind)), lh);
+                if (s.coverage) |m| m.set(feature);
+                if (s.reached) |r| r.note(feature, s.decider.keyed_draws, false);
                 s.prev_kind = @backingInt(kind);
             },
         }
@@ -2080,6 +2280,7 @@ fn earliestDeadline(s: *Sim) ?u64 {
 /// next resumed. The current task may or may not be runnable.
 fn reschedule(s: *Sim) void {
     s.endStep();
+    if (s.ordersNow()) |o| if (o.calls[s.current] > 0) o.use(s.current, Orders.key(.node, s.currentNode()), true);
     if (s.spinning > 0 and s.tasks[s.current].block != .spin) s.wakeSpinning();
     while (true) {
         s.fireTimers();
@@ -2093,6 +2294,9 @@ fn reschedule(s: *Sim) void {
                 return;
             }
             s.historyPoint();
+            // Asked whom to run, a task that goes on begins anew: how long it
+            // had gone on is no part of a state.
+            if (s.config.schedule == .random and !s.gives_way) s.alone = 0;
             const next = if (s.config.schedule == .pct) next: {
                 s.pct_clock += 1;
                 s.pctFair();
@@ -2102,6 +2306,7 @@ fn reschedule(s: *Sim) void {
             } else if (s.gives_way) s.runq.after(s.current) else s.runq.pickNth(s.decider.pick(s.runq.count));
             s.gives_way = false;
             s.beginStep(next);
+            if (s.ordersNow()) |o| if (o.calls[next] > 0) o.use(next, Orders.key(.node, s.tasks[next].node), true);
             s.switchToTask(next);
             return;
         }
@@ -2144,7 +2349,7 @@ fn wakeSpinning(s: *Sim) void {
 pub fn blockSpin(s: *Sim, came: bool) void {
     if (came and s.spinning > 0) s.wakeSpinning();
     s.touchGlobal();
-    if (s.history) |h| h.blind = true;
+    if (s.history) |h| h.goBlind();
     s.spinning += 1;
     s.block(.spin, null, false);
 }
@@ -2166,7 +2371,7 @@ pub fn drawThreadPreempt(s: *Sim) ?u64 {
 /// The running thread is stopped between two instructions.
 pub fn preemptThread(s: *Sim) void {
     s.touchGlobal();
-    if (s.history) |h| h.blind = true;
+    if (s.history) |h| h.goBlind();
     s.record(.note, s.current, 0, 0, "stopped between two instructions");
     if (s.watches_armed > 0) s.watchStep();
     if (s.runq.count <= 1) return;
@@ -2374,6 +2579,10 @@ fn blockOnce(s: *Sim, reason: Block, deadline_ns: ?u64, cancelable: bool) void {
     t.block = reason;
     t.cancelable_block = cancelable;
     t.deadline_ns = deadline_ns;
+    // Until when, and below what the clock said: time goes on only when all
+    // tasks wait, so what they did tells it already, but for what a node's
+    // own clock adds.
+    if (s.ordersNow()) |o| if (deadline_ns) |d| o.note(s.current, d);
     s.timers[id] = deadline_ns orelse no_timer;
     if (deadline_ns) |d| s.timerPush(d, id);
     t.woke_by_timeout = false;
@@ -2421,7 +2630,7 @@ pub fn weakLoad(s: *Sim, w: *weak_mod.Weak, addr: usize, bits: u64, order: std.b
     };
     const n = w.readable(s.current, at, order);
     if (n == 1 or !s.decider.chanceOf(.schedule, .stale_load, weak_mod.odds_ppm)) return w.load(s.current, at, 0, order);
-    if (s.history) |h| h.blind = true;
+    if (s.history) |h| h.goBlind();
     return w.load(s.current, at, if (n == 2) 1 else s.decider.range(.schedule, 1, n - 1), order);
 }
 
@@ -2431,7 +2640,7 @@ pub fn weakStore(s: *Sim, w: *weak_mod.Weak, addr: usize, was: u64, bits: u64, o
         w.fence(s.current);
         return true;
     };
-    if (s.history) |h| h.blind = true;
+    if (s.history) |h| h.goBlind();
     // All but the last place, which is the benign one.
     return w.store(s.current, at, s.weakBack(w.placeable(s.current, at, order), .store_before), bits, order);
 }
@@ -2457,7 +2666,7 @@ pub fn weakPick(s: *Sim, w: *weak_mod.Weak, addr: usize, was: u64, expected: ?u6
         w.fence(s.current);
         return .{ .at = null, .back = 0, .bits = was };
     };
-    if (s.history) |h| h.blind = true;
+    if (s.history) |h| h.goBlind();
     const back = s.weakBack(w.exchangeable(s.current, at, expected, success, failure), .stale_load);
     return .{ .at = at, .back = back, .bits = w.bitsAt(at, back) };
 }
@@ -2482,7 +2691,7 @@ pub fn weakSpurious(s: *Sim) bool {
 pub fn atomicBuffer(s: *Sim, addr: usize, bits: u64, size: u8) void {
     const t = &s.tasks[s.current];
     // The histories do not hold what is buffered: no more states merge.
-    if (s.history) |h| h.blind = true;
+    if (s.history) |h| h.goBlind();
     if (t.stores_len == stores_max) s.atomicDrain();
     t.stores[t.stores_len] = .{ .addr = addr, .bits = bits, .size = size };
     t.stores_len += 1;
@@ -2503,7 +2712,10 @@ pub fn atomicBuffered(s: *Sim, addr: usize) ?u64 {
 /// a point where another task may run. The task's buffered stores drain
 /// here unless a keyed decision holds them (benign: they drain).
 pub fn atomicPoint(s: *Sim, hold_ppm: decide.Ppm) void {
-    s.touchGlobal();
+    s.enterOrders();
+    defer s.leaveOrders();
+    // Which memory, `atomicOrders` tells.
+    if (s.ordersNow() == null) s.touchGlobal();
     if (s.tasks[s.current].stores_len > 0 and !s.decider.chanceOf(.schedule, .store_held, hold_ppm)) s.atomicDrain();
     if (s.watches_armed > 0) s.watchStep();
     if (s.runq.count <= 1) return;
@@ -2543,6 +2755,7 @@ fn nodeSpeed(s: *Sim) void {
 
 /// A scheduling point: possibly yield to another runnable task.
 fn maybeYield(s: *Sim) void {
+    if (s.history) |h| if (h.how == .whole) s.historyGlobal(0x6F70);
     s.atomicFlush(); // a simulated operation: the store buffer has drained
     if (s.watches_armed > 0) s.watchStep();
     s.nodeSpeed();
@@ -2642,6 +2855,14 @@ fn freeTask(s: *Sim, id: TaskId) void {
     assert(id != 0);
     const t = &s.tasks[id];
     s.secSync(.release, id, seam.endedKey(t.node));
+    if (s.ordersNow()) |o| {
+        // Which slot is free decides the next task's: what was done in
+        // this one goes on in that.
+        if (id != s.current) o.after(id, s.current);
+        o.use(s.current, Orders.key(.slots, 0), true);
+        if (id != s.current) o.done[id] = 0;
+        o.calls[id] = 0;
+    }
     t.state = .free;
     s.runq.remove(id);
     s.free_ids[s.free_len] = id;
@@ -2708,6 +2929,7 @@ fn fiberMain() callconv(.c) noreturn {
 }
 
 fn finishCurrent(s: *Sim) noreturn {
+    s.enterOrders();
     if (syscalls.supported) sysproc.finishing(s);
     s.atomicFlush();
     const id = s.current;
@@ -2721,6 +2943,9 @@ fn finishCurrent(s: *Sim) noreturn {
     }
     s.runq.remove(id);
     syssignal.ended(s, id);
+    // What ends with a process of its own is the node's.
+    if (t.proc != 0) s.orderAll();
+    if (t.group) |g| s.orderMemory(@intFromPtr(g), @sizeOf(Io.Group), true);
     if (t.group) |g| s.secSync(.release, id, @intFromPtr(g)) else if (t.start != .daemon) s.secSync(.release, id, seam.futureKey(id));
     if (t.group) |g| {
         t.group = null;
@@ -2841,7 +3066,14 @@ fn setProgramArgs(s: *Sim, p: *Proc, args: ProgramArgs) void {
 pub fn programToRun(s: *Sim, path: []const u8, argv: []const []const u8) std.process.SpawnError!u8 {
     s.secCapability(.process_spawn, argv);
     if (s.rulesAtPath(std.process.SpawnError, .spawn, rootDir(), path)) |e| return e;
-    return s.findProgram(path) orelse error.FileNotFound;
+    const program = s.findProgram(path) orelse return error.FileNotFound;
+    s.procs[s.tasks[s.current].prog].answer = try s.answerOf(program, argv);
+    return program;
+}
+
+fn answerOf(s: *Sim, program: u8, argv: []const []const u8) std.process.SpawnError!?*anyopaque {
+    const a = s.programs[program].answering orelse return null;
+    return try a.pick(a.ctx, argv);
 }
 
 /// The running task, the first of its program and at the top of its own
@@ -3407,7 +3639,10 @@ pub fn securityFailed(s: *Sim, cwe: u16, what: []const u8) void {
 /// look away until `end`.
 pub fn ownWork() OwnWork {
     const s = activeOrNull();
-    if (s) |x| x.own_work += 1;
+    if (s) |x| {
+        if (x.ordersNow()) |o| o.use(x.current, Orders.key(.records, 0), true);
+        x.own_work += 1;
+    }
     return .{ .s = s };
 }
 
@@ -3500,6 +3735,7 @@ fn secViolationThunk(ctx: *anyopaque, cwe: u16) void {
 }
 
 fn secEgress(s: *Sim, sink: seam.Sink, bytes: []const u8) void {
+    s.orderMemory(@intFromPtr(bytes.ptr), bytes.len, false);
     const a = s.sec orelse return;
     if (bytes.len == 0) return;
     const cwe = a.provider.egress(a.ctx, sink, bytes);
@@ -3508,6 +3744,7 @@ fn secEgress(s: *Sim, sink: seam.Sink, bytes: []const u8) void {
 
 /// The first `n` bytes of `data` were just filled from `sink`.
 fn secIngress(s: *Sim, sink: seam.Sink, data: []const []u8, n: usize) void {
+    if (s.ordersNow() != null) for (data) |d| s.orderMemory(@intFromPtr(d.ptr), d.len, true);
     const a = s.sec orelse return;
     var left = n;
     for (data) |d| {
@@ -3520,6 +3757,15 @@ fn secIngress(s: *Sim, sink: seam.Sink, data: []const []u8, n: usize) void {
 
 /// Tells the security layer what orders tasks (`seam.TaskSync`).
 fn secSync(s: *Sim, op: seam.TaskSync, a: usize, b: usize) void {
+    if (s.ordersNow()) |o| switch (op) {
+        .spawn => {
+            o.use(a, Orders.key(.slots, 0), true);
+            o.begin(a, b);
+        },
+        .wake => o.after(a, b),
+        .release => o.use(a, Orders.key(.sync, b), true),
+        .acquire => o.use(a, Orders.key(.sync, b), false),
+    };
     const at = s.sec orelse return;
     const f = at.provider.task_sync orelse return;
     f(at.ctx, op, a, b);
@@ -3539,6 +3785,7 @@ fn sawEnd(s: *Sim, id: TaskId, node: NodeId) void {
 /// An atomic operation of `atomic.zig` at `addr`, for the security layer:
 /// at a store, before other tasks can see it.
 pub fn atomicOrders(s: *Sim, addr: usize, order: std.builtin.AtomicOrder, loads: bool, stores: bool) void {
+    s.orderMemory(addr, 1, stores);
     if (s.sec == null) return;
     if (loads) switch (order) {
         .acquire, .acq_rel, .seq_cst => s.secSync(.acquire, s.current, addr),
@@ -4123,6 +4370,36 @@ pub fn emulating(s: *Sim) *u8 {
 }
 
 /// `Vfs.openHandle`, for the process of the running task.
+/// Something happened through an open file, for the node's `inotify`
+/// watches, if it has any (`sysnotify.zig`).
+pub fn notifyHandle(s: *Sim, value: u32, mask: u32, by_path: bool) void {
+    if (!syscalls.supported) return;
+    if (s.vfs.notify != null) sysnotify.onHandle(s, value, mask, by_path);
+}
+
+/// A program has opened `value`: its close will be told too. What a system
+/// call opens is told by it (`sysemu.open`), if it is not for itself.
+fn openedByTask(s: *Sim, value: u32) void {
+    if (s.tasks[s.current].emulating == 0) s.noteOpened(value);
+}
+
+pub fn noteOpened(s: *Sim, value: u32) void {
+    if (!syscalls.supported) return;
+    (s.vfs.handle(value) catch return).opened = true;
+    s.notifyHandle(value, sysnotify.in_open, true);
+}
+
+pub fn notifyAttributes(s: *Sim, ino: vfs_mod.InodeId, entry: u32) void {
+    if (!syscalls.supported) return;
+    if (s.vfs.notify != null) sysnotify.onInode(s, ino, entry, sysnotify.in_attrib);
+}
+
+fn notifyClose(s: *Sim, value: u32) void {
+    if (!syscalls.supported) return;
+    const h = s.vfs.handle(value) catch return;
+    if (h.opened and h.refs == 1) s.notifyHandle(value, if (h.writable) sysnotify.in_close_write else sysnotify.in_close_nowrite, true);
+}
+
 fn openHandle(s: *Sim, ino: vfs_mod.InodeId, readable: bool, writable: bool) vfs_mod.Error!u32 {
     const v = try s.vfs.openHandle(ino, readable, writable);
     (s.vfs.handle(v) catch unreachable).proc = s.opener();
@@ -4596,6 +4873,7 @@ pub const Limit = enum(u5) {
     sys_ring_requests,
     sys_ring_completions,
     sys_ring_buffers,
+    sys_watches,
 
     /// One of system-call mode's tables, whose size is fixed: a test
     /// cannot raise it. (The `Options.limits` variants are the first;
@@ -4640,6 +4918,7 @@ pub const Limit = enum(u5) {
             .sys_ring_requests => .{ "`io_uring` requests that are not complete", "`io_uring_enter` took fewer than were submitted" },
             .sys_ring_completions => .{ "`io_uring` completions for which their ring has no room", "a completion was lost, and counted in the ring's `overflow`" },
             .sys_ring_buffers => .{ "buffers, or groups of them, for the kernel to pick from in `io_uring`", "buffers could not be registered: ENOMEM" },
+            .sys_watches => .{ "`inotify` watches (and 16 instances, and 64 removed files still open)", "a watch failed with ENOSPC, an instance with EMFILE, or events of a removed file were lost" },
         };
     }
 
@@ -4672,6 +4951,7 @@ pub const Limit = enum(u5) {
             .sys_ring_requests => sysuring.requests_max,
             .sys_ring_completions => sysuring.waiting_max,
             .sys_ring_buffers => sysuring.buffers_max,
+            .sys_watches => sysnotify.watches_max,
         };
     }
 };
@@ -4688,7 +4968,7 @@ pub fn limitHit(s: *Sim, limit: Limit, node: NodeId) void {
     s.limits_reached |= bit;
     // In the trace, so a run and its repeat agree; not a step of its own
     // for exploration, which the failed operation already is.
-    s.trace.record(s.now_ns, s.current, .note, node, @backingInt(limit), limit.value(s.config.limits), "limit reached");
+    s.traceOnly(.note, node, @backingInt(limit), limit.value(s.config.limits), "limit reached");
     if (s.config.report and s.limits_printed & bit == 0) {
         s.limits_printed |= bit;
         s.printLimit(limit, node);
@@ -4757,13 +5037,13 @@ fn vfsLimitThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.LimitKind
 fn vfsResourceThunk(ctx: *anyopaque, v: *const vfs_mod.Vfs, kind: vfs_mod.ResourceKind, max: u64, device: u8) void {
     const s: *Sim = @ptrCast(@alignCast(ctx));
     // One note a run for each kind, and one more for a device's own limit.
-    const bit = @as(u8, 1) << (@as(u3, @backingInt(kind)) + @as(u3, if (device != 0) 4 else 0));
+    const bit = @as(u16, 1) << (@as(u4, @backingInt(kind)) + @as(u4, if (device != 0) 8 else 0));
     if (s.resources_noted & bit != 0) return;
     s.resources_noted |= bit;
     const node: NodeId = for (s.nodes, 0..) |*n, i| {
         if (&n.vfs == v) break @intCast(i);
     } else 0;
-    s.trace.record(s.now_ns, s.current, .note, node, @backingInt(kind), max, if (device != 0) "device limit reached" else "resource limit reached");
+    s.traceOnly(.note, node, @backingInt(kind), max, if (device != 0) "device limit reached" else "resource limit reached");
 }
 
 /// What a node has open besides files and directories: its sockets (one
@@ -5820,6 +6100,148 @@ const vtable: Io.VTable = blk: {
     break :blk v;
 };
 
+/// The same calls for a run whose tasks' orders are compared
+/// (`History.How.tasks`): one that does not tell what it uses comes
+/// after all its node did, and what the caller gave it is used.
+const telling_vtable: Io.VTable = blk: {
+    @setEvalBranchQuota(100_000);
+    var v = vtable;
+    const table = @typeInfo(Io.VTable).@"struct";
+    for (table.field_names, table.field_types) |name, T| {
+        @field(v, name) = telling(name, T, @field(vtable, name));
+    }
+    break :blk v;
+};
+
+/// The calls that tell what they use themselves, or use nothing but the
+/// caller's own.
+fn tellsAll(name: []const u8) bool {
+    const names = [_][]const u8{
+        "async",                     "concurrent",  "await",
+        "cancel",                    "groupAsync",  "groupConcurrent",
+        "groupAwait",                "groupCancel", "recancel",
+        "swapCancelProtection",      "checkCancel", "futexWait",
+        "futexWaitUncancelable",     "futexWake",   "now",
+        "clockResolution",           "sleep",       "random",
+        "randomSecure",              "fileIsTty",   "fileSupportsAnsiEscapeCodes",
+        "fileEnableAnsiEscapeCodes",
+    };
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+fn telling(comptime name: []const u8, comptime P: type, comptime orig: anytype) P {
+    const info = @typeInfo(@typeInfo(P).pointer.child).@"fn";
+    const R = info.return_type.?;
+    const p = info.param_types;
+    if (p.len == 0 or p[0].? != ?*anyopaque) return orig;
+    return switch (p.len) {
+        1 => &struct {
+            fn f(u: ?*anyopaque) R {
+                const c = Call(tellsAll(name)).begin(u, .{});
+                defer c.end(.{});
+                return orig(u);
+            }
+        }.f,
+        2 => &struct {
+            fn f(u: ?*anyopaque, a: p[1].?) R {
+                const c = Call(tellsAll(name)).begin(u, .{a});
+                defer c.end(.{a});
+                return orig(u, a);
+            }
+        }.f,
+        3 => &struct {
+            fn f(u: ?*anyopaque, a: p[1].?, b: p[2].?) R {
+                const c = Call(tellsAll(name)).begin(u, .{ a, b });
+                defer c.end(.{ a, b });
+                return orig(u, a, b);
+            }
+        }.f,
+        4 => &struct {
+            fn f(u: ?*anyopaque, a: p[1].?, b: p[2].?, c_: p[3].?) R {
+                const c = Call(tellsAll(name)).begin(u, .{ a, b, c_ });
+                defer c.end(.{ a, b, c_ });
+                return orig(u, a, b, c_);
+            }
+        }.f,
+        5 => &struct {
+            fn f(u: ?*anyopaque, a: p[1].?, b: p[2].?, c_: p[3].?, d: p[4].?) R {
+                const c = Call(tellsAll(name)).begin(u, .{ a, b, c_, d });
+                defer c.end(.{ a, b, c_, d });
+                return orig(u, a, b, c_, d);
+            }
+        }.f,
+        6 => &struct {
+            fn f(u: ?*anyopaque, a: p[1].?, b: p[2].?, c_: p[3].?, d: p[4].?, e: p[5].?) R {
+                const c = Call(tellsAll(name)).begin(u, .{ a, b, c_, d, e });
+                defer c.end(.{ a, b, c_, d, e });
+                return orig(u, a, b, c_, d, e);
+            }
+        }.f,
+        7 => &struct {
+            fn f(u: ?*anyopaque, a: p[1].?, b: p[2].?, c_: p[3].?, d: p[4].?, e: p[5].?, g: p[6].?) R {
+                const c = Call(tellsAll(name)).begin(u, .{ a, b, c_, d, e, g });
+                defer c.end(.{ a, b, c_, d, e, g });
+                return orig(u, a, b, c_, d, e, g);
+            }
+        }.f,
+        else => @compileError("std.Io." ++ name ++ " takes more arguments than `telling` wraps"),
+    };
+}
+
+/// A call into the simulator by a task whose orders are compared: it uses
+/// all its node has when it begins, when it ends, and at each step
+/// between (`reschedule`).
+///
+/// `tells`: the call does that itself (`tellsAll`).
+fn Call(comptime tells: bool) type {
+    return struct {
+        s: *Sim,
+
+        fn begin(userdata: ?*anyopaque, args: anytype) @This() {
+            const c: @This() = .{ .s = fromUserdata(userdata) };
+            c.uses(args);
+            c.s.enterOrders();
+            if (!tells) if (c.s.ordersNow()) |o| {
+                o.calls[c.s.current] += 1;
+            };
+            return c;
+        }
+
+        fn end(c: @This(), args: anytype) void {
+            if (!tells) if (c.s.ordersNow()) |o| {
+                o.calls[c.s.current] -|= 1;
+            };
+            c.uses(args);
+            c.s.leaveOrders();
+        }
+
+        fn uses(c: @This(), args: anytype) void {
+            if (tells) return;
+            const o = c.s.ordersNow() orelse return;
+            o.use(c.s.current, Orders.key(.node, c.s.currentNode()), true);
+            inline for (args) |a| used(o, c.s.current, a);
+        }
+
+        /// The memory the caller gave: all it points to, one step deep, and
+        /// the buffers of a list of them.
+        fn used(o: *Orders, task: TaskId, a: anytype) void {
+            switch (@typeInfo(@TypeOf(a))) {
+                .pointer => |p| switch (p.size) {
+                    .slice => {
+                        o.memory(task, @intFromPtr(a.ptr), a.len * @sizeOf(p.child), !p.attrs.@"const");
+                        if (@typeInfo(p.child) == .pointer and @typeInfo(p.child).pointer.size == .slice) for (a) |b| used(o, task, b);
+                    },
+                    .one => if (@typeInfo(p.child) != .@"opaque" and @typeInfo(p.child) != .@"fn") o.memory(task, @intFromPtr(a), @sizeOf(p.child), !p.attrs.@"const"),
+                    else => {},
+                },
+                .optional => if (a) |b| used(o, task, b),
+                else => {},
+            }
+        }
+    };
+}
+
 /// No simulated file is a terminal. (`std.Io.failing` has `unreachable`
 /// for these three, which a program that asks would run into.)
 fn fileIsTty(userdata: ?*anyopaque, file: File) Io.Cancelable!bool {
@@ -5971,7 +6393,7 @@ fn async(
         }
     }
     s.record(.spawn, 0, 2, 0, "inline");
-    start(context.ptr, result.ptr);
+    s.startInline(start, .{ context.ptr, result.ptr });
     return null;
 }
 
@@ -6000,12 +6422,14 @@ fn taskIdOf(s: *Sim, any_future: *Io.AnyFuture) TaskId {
 
 fn awaitTask(s: *Sim, id: TaskId, result: []u8) void {
     const t = &s.tasks[id];
+    if (s.ordersNow()) |o| o.use(s.current, Orders.key(.sync, seam.futureKey(id)), true);
     while (t.state != .finished) {
         assert(t.state != .free); // awaiting an abandoned task
         t.awaiter = s.current;
         s.block(.{ .await_task = id }, null, false);
     }
     @memcpy(result, t.result_buf[0..result.len]);
+    s.orderMemory(@intFromPtr(result.ptr), result.len, true);
     s.weakFence();
     s.secSync(.acquire, s.current, seam.futureKey(id));
     s.freeTask(id);
@@ -6021,11 +6445,13 @@ fn cancel(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, result
     _ = result_alignment;
     const s = fromUserdata(userdata);
     const id = s.taskIdOf(any_future);
+    s.orderAll();
     s.requestCancel(id);
     s.awaitTask(id, result);
 }
 
 fn groupAdd(s: *Sim, g: *Io.Group) void {
+    s.orderMemory(@intFromPtr(g), @sizeOf(Io.Group), true);
     g.state += 1;
     g.token.store(@ptrCast(s), .release);
 }
@@ -6047,7 +6473,7 @@ fn groupAsync(
         }
     }
     s.record(.spawn, 0, 3, 0, "inline");
-    start(context.ptr);
+    s.startInline(start, .{context.ptr});
 }
 
 fn groupConcurrent(
@@ -6065,6 +6491,7 @@ fn groupConcurrent(
 }
 
 fn cancelGroupMembers(s: *Sim, g: *Io.Group) void {
+    s.orderAll();
     for (s.tasks, 0..) |*t, i| {
         if (t.state == .free or t.state == .finished) continue;
         if (t.group != g) continue;
@@ -6076,6 +6503,7 @@ fn groupAwait(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) Io.Can
     _ = token;
     const s = fromUserdata(userdata);
     var canceled = false;
+    s.orderMemory(@intFromPtr(group), @sizeOf(Io.Group), true);
     while (group.state > 0) {
         if (!canceled) {
             s.cancelPoint() catch {
@@ -6152,6 +6580,10 @@ fn deadlineFrom(s: *Sim, timeout: Io.Timeout) ?u64 {
 }
 
 fn futexWaitImpl(s: *Sim, ptr: *const u32, expected: u32, deadline_ns: ?u64, ends: enum { woken, canceled, signaled }) void {
+    if (s.ordersNow()) |o| {
+        o.memory(s.current, @intFromPtr(ptr), 4, false);
+        o.use(s.current, Orders.key(.futex, @intFromPtr(ptr)), true);
+    }
     if (@atomicLoad(u32, ptr, .acquire) != expected) {
         s.maybeYield();
         return;
@@ -6220,6 +6652,7 @@ fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
 /// woken.
 pub fn futexWakeNoYield(s: *Sim, ptr: *const u32, max_waiters: u32) u32 {
     const addr = @intFromPtr(ptr);
+    if (s.ordersNow()) |o| o.use(s.current, Orders.key(.futex, addr), true);
     var woken: u32 = 0;
     while (woken < max_waiters) {
         var count: u64 = 0;
@@ -6228,6 +6661,7 @@ pub fn futexWakeNoYield(s: *Sim, ptr: *const u32, max_waiters: u32) u32 {
         }
         if (count == 0) break;
         var pick = s.decider.pick(count);
+        if (s.history) |h| if (h.how == .whole) s.historyGlobal(pick);
         for (s.tasks, 0..) |*t, i| {
             if (t.state != .blocked or t.block != .futex or t.block.futex != addr) continue;
             if (pick == 0) {
@@ -6249,6 +6683,7 @@ fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
     const s = fromUserdata(userdata);
     var t: i128 = s.localTime(s.now_ns);
     if (clock == .real) t += @as(i128, s.config.epoch_offset_ns) + s.nodes[s.currentNode()].real_offset_ns;
+    if (s.ordersNow()) |o| o.note(s.current, @truncate(@as(u128, @bitCast(t))));
     return .{ .nanoseconds = @intCast(t) };
 }
 
@@ -6280,6 +6715,7 @@ pub fn sleepSyscall(s: *Sim, timeout: Io.Timeout) Io.Cancelable!void {
 fn random(userdata: ?*anyopaque, buffer: []u8) void {
     const s = fromUserdata(userdata);
     s.decider.fill(.random, buffer);
+    s.orderMemory(@intFromPtr(buffer.ptr), buffer.len, true);
     s.record(.random, buffer.len, 0, 0, "");
 }
 
@@ -6342,6 +6778,7 @@ fn dirCreateDirPathOpenRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8
     const h = s.openHandle(r.inode, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.mkdir, 2, h, 0, sub_path);
+    if (options.iterate) s.openedByTask(h);
     return .{ .handle = toHandle(h) };
 }
 
@@ -6360,6 +6797,8 @@ fn dirOpenDirRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options:
     const h = s.openHandle(ino, true, false) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, 1, 0, sub_path);
+    // (To be only gone through it is an `O_PATH`, of which nobody hears.)
+    if (options.iterate) s.openedByTask(h);
     return .{ .handle = toHandle(h) };
 }
 
@@ -6432,6 +6871,8 @@ fn dirCreateFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, optio
     const h = s.openHandle(ino, options.read, true) catch |err| return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.create, h, ino, 0, sub_path);
+    s.openedByTask(h);
+    if (s.vfs.truncated and s.tasks[s.current].emulating == 0) s.notifyHandle(h, sysnotify.in_modify, false);
     const file = makeFile(h);
     if (options.lock != .none) try s.lockOpened(E, file, options.lock, options.lock_nonblocking);
     if (lock_first and options.truncate) {
@@ -6465,6 +6906,7 @@ fn dirOpenFileRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options
         return vfsError(E, err);
     s.ruleMarkHandle(h, dir, sub_path);
     s.record(.open, h, ino, 0, sub_path);
+    if (!options.path_only) s.openedByTask(h);
     const file = makeFile(h);
     if (options.lock != .none) try s.lockOpened(E, file, options.lock, options.lock_nonblocking);
     return file;
@@ -6495,6 +6937,7 @@ fn dirClose(userdata: ?*anyopaque, dirs: []const Dir) void {
         } else |_| {}
         if (programOf(s.currentProc())) |slot| closedOwn(&s.procs[slot], v);
         s.record(.close, v, 1, 0, "");
+        s.notifyClose(v);
         s.vfs.closeHandle(v);
         if (unlocks) s.wakeBlocked(.lock);
     }
@@ -6590,6 +7033,7 @@ fn dirSetPermissions(userdata: ?*anyopaque, dir: Dir, permissions: Dir.Permissio
     try s.enter(E);
     const ino = s.dirInode(dir) catch |err| return vfsError(E, err);
     try s.changeMode(E, ino, permissions, "");
+    s.notifyAttributes(ino, vfs_mod.no_entry);
 }
 
 const dirSetFilePermissions = expecting(dirSetFilePermissionsRaw);
@@ -6608,7 +7052,9 @@ fn dirSetFilePermissionsRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u
     };
     // A link has no bits of its own to change.
     if (s.vfs.inodes[ino].kind == .symlink) return vfsError(E, error.OperationUnsupported);
+    const entry = s.vfs.last_entry;
     try s.changeMode(E, ino, permissions, sub_path);
+    s.notifyAttributes(ino, entry);
 }
 
 fn fileSetPermissions(userdata: ?*anyopaque, file: File, permissions: File.Permissions) File.SetPermissionsError!void {
@@ -6617,6 +7063,7 @@ fn fileSetPermissions(userdata: ?*anyopaque, file: File, permissions: File.Permi
     try s.enter(E);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     try s.changeMode(E, h.inode, permissions, "");
+    s.notifyHandle(handleValue(file.handle), sysnotify.in_attrib, false);
 }
 
 fn dirSetOwner(userdata: ?*anyopaque, dir: Dir, owner: ?File.Uid, group: ?File.Gid) Dir.SetOwnerError!void {
@@ -6625,6 +7072,7 @@ fn dirSetOwner(userdata: ?*anyopaque, dir: Dir, owner: ?File.Uid, group: ?File.G
     try s.enter(E);
     const ino = s.dirInode(dir) catch |err| return vfsError(E, err);
     try s.changeOwner(E, ino, owner, group, "");
+    s.notifyAttributes(ino, vfs_mod.no_entry);
 }
 
 const dirSetFileOwner = expecting(dirSetFileOwnerRaw);
@@ -6639,7 +7087,9 @@ fn dirSetFileOwnerRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, own
         error.NotDir => return error.FileNotFound,
         else => return vfsError(E, err),
     };
+    const entry = s.vfs.last_entry;
     try s.changeOwner(E, ino, owner, group, sub_path);
+    s.notifyAttributes(ino, entry);
 }
 
 fn fileSetOwner(userdata: ?*anyopaque, file: File, owner: ?File.Uid, group: ?File.Gid) File.SetOwnerError!void {
@@ -6648,6 +7098,7 @@ fn fileSetOwner(userdata: ?*anyopaque, file: File, owner: ?File.Uid, group: ?Fil
     try s.enter(E);
     const h = s.fileHandle(file) catch |err| return vfsError(E, err);
     try s.changeOwner(E, h.inode, owner, group, "");
+    s.notifyHandle(handleValue(file.handle), sysnotify.in_attrib, false);
 }
 
 /// Like `dirRename`, but fails with `error.PathAlreadyExists` instead of
@@ -6668,6 +7119,8 @@ fn dirRenamePreserveRaw(userdata: ?*anyopaque, old_dir: Dir, old_sub_path: []con
     if (s.heldByAnother(E, old_dir, old_sub_path, true, false, error.FileBusy)) |e| return e;
     const old_parent = s.dirInode(old_dir) catch |err| return vfsError(E, err);
     const new_parent = s.dirInode(new_dir) catch |err| return vfsError(E, err);
+    // The source is looked up first, as Linux does.
+    _ = s.vfs.lookupEx(old_parent, old_sub_path, false) catch |err| return vfsError(E, err);
     if (s.vfs.lookupEx(new_parent, new_sub_path, false)) |_| {
         return error.PathAlreadyExists;
     } else |err| switch (err) {
@@ -6723,6 +7176,7 @@ fn dirCreateFileAtomicRaw(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8,
         const h = s.openHandle(ino, true, true) catch |err| return vfsError(E, err);
         s.ruleMarkHandle(h, dir, sub_path);
         s.record(.create, h, ino, 0, &name);
+        s.openedByTask(h);
         return .{
             .file = makeFile(h),
             .file_basename_hex = name_value,
@@ -6791,6 +7245,7 @@ fn fileClose(userdata: ?*anyopaque, files: []const File) void {
             if (h.lock != .none and h.refs == 1) s.secFileLock(h.inode, false);
         } else |_| {}
         s.record(.close, v, 0, 0, "");
+        s.notifyClose(v);
         s.vfs.closeHandle(v);
     }
     s.wakeBlocked(.lock);
@@ -6847,6 +7302,7 @@ fn fileWritePositionalRaw(userdata: ?*anyopaque, file: File, header: []const u8,
     const at = if (h.append) s.vfs.inodes[ino].cur_len_bytes else offset;
     const n = try s.writeVectors(E, ino, header, data, splat, at);
     s.record(.write, ino, at, n, "");
+    if (n > 0) s.notifyHandle(handleValue(file.handle), sysnotify.in_modify, true);
     return n;
 }
 
@@ -6957,6 +7413,7 @@ fn fileReadPositionalRaw(userdata: ?*anyopaque, file: File, data: []const []u8, 
     const n = s.readVectors(ino, data, offset);
     if (s.damagesDisk()) s.damageRead(h, ino, data, n);
     s.record(.read, ino, offset, n, "");
+    if (n > 0) s.notifyHandle(handleValue(file.handle), sysnotify.in_access, true);
     return n;
 }
 
@@ -7032,6 +7489,7 @@ fn fileSetLengthRaw(userdata: ?*anyopaque, file: File, length: u64) File.SetLeng
     s.syncClock();
     s.vfs.setLength(ino, length) catch |err| return vfsError(E, err);
     s.record(.set_length, ino, length, 0, "");
+    if (!h.opening) s.notifyHandle(handleValue(file.handle), sysnotify.in_modify, false);
 }
 
 const readStreaming = expecting(readStreamingRaw);
@@ -7053,6 +7511,7 @@ fn readStreamingRaw(s: *Sim, op: Io.Operation.FileReadStreaming) Io.Operation.Fi
     const n = s.readVectors(ino, op.data, pos);
     if (s.damagesDisk()) s.damageRead(h, ino, op.data, n);
     s.record(.read, ino, pos, n, "stream");
+    if (n > 0) s.notifyHandle(handleValue(op.file.handle), sysnotify.in_access, true);
     if (n == 0 and total > 0) return error.EndOfStream;
     h.pos = pos + n;
     return n;
@@ -7080,6 +7539,7 @@ fn writeStreamingRaw(s: *Sim, op: Io.Operation.FileWriteStreaming) Io.Operation.
     const n = try s.writeVectors(E, ino, op.header, op.data, op.splat, pos);
     h.pos = pos + n;
     s.record(.write, ino, pos, n, "stream");
+    if (n > 0) s.notifyHandle(handleValue(op.file.handle), sysnotify.in_modify, true);
     return n;
 }
 
@@ -7112,6 +7572,7 @@ fn dirRead(userdata: ?*anyopaque, r: *Dir.Reader, entries: []Dir.Entry) Dir.Read
     const slots: u32 = @intCast(s.vfs.dentrySlots());
     assert(r.buffer.len > dir_reader_state_bytes);
     const state: *[2]u32 = @ptrCast(r.buffer[0..dir_reader_state_bytes]);
+    s.orderMemory(@intFromPtr(r.buffer.ptr), r.buffer.len, true);
     // A reader that has read nothing has no order yet. That is one in
     // `.reset`, and also one std made already `.reading`
     // (`Dir.iterateAssumeFirstIteration`, which `Dir.deleteTree` uses):
@@ -7151,6 +7612,7 @@ fn dirRead(userdata: ?*anyopaque, r: *Dir.Reader, entries: []Dir.Entry) Dir.Read
     }
     if (r.index >= slots) r.state = .finished;
     s.record(.dir_read, dir_ino, n, 0, "");
+    s.notifyHandle(handleValue(r.dir.handle), sysnotify.in_access, true);
     return n;
 }
 
@@ -7185,9 +7647,11 @@ fn fileLock(userdata: ?*anyopaque, file: File, lock: File.Lock) File.LockError!v
     const ino = first.inode;
     if (taking) s.secFileLock(ino, true);
     errdefer if (taking) s.secFileLock(ino, false);
-    while (want != .none and s.vfs.lockConflicts(v, want)) {
+    while (want != .none) {
+        const until = s.outerLockUntil(ino, want == .exclusive);
+        if (until == null and !s.vfs.lockConflicts(v, want)) break;
         s.record(.lock, v, @backingInt(want), 1, "wait");
-        s.block(.lock, null, true);
+        s.block(.lock, if (until == std.math.maxInt(u64)) null else until, true);
         try s.cancelPoint();
         _ = s.fileHandle(file) catch |err| return vfsError(E, err);
     }
@@ -7202,6 +7666,7 @@ fn fileTryLock(userdata: ?*anyopaque, file: File, lock: File.Lock) File.LockErro
     const want = toLockKind(lock);
     if (want != .none and s.omits(.file_lock, h)) return true;
     if (want != .none and s.vfs.lockConflicts(handleValue(file.handle), want)) return false;
+    if (want != .none and s.outerLockUntil(h.inode, want == .exclusive) != null) return false;
     s.setLock(file, want);
     return true;
 }
@@ -7232,7 +7697,43 @@ fn fileDowngradeLock(userdata: ?*anyopaque, file: File) File.DowngradeLockError!
 /// Windows locks are mandatory: I/O through another handle fails while a
 /// handle holds an exclusive lock.
 fn lockViolation(s: *Sim, file: File) bool {
-    return s.persona.mandatoryLocks() and s.vfs.lockedByOther(handleValue(file.handle));
+    if (!s.persona.mandatoryLocks()) return false;
+    if (s.vfs.lockedByOther(handleValue(file.handle))) return true;
+    const h = s.fileHandle(file) catch return false;
+    // Through a lock of its own none is held outside.
+    return s.outerLockUntil(h.inode, false) != null;
+}
+
+/// Until when a program outside the test has a lock on `ino` that is in
+/// the way of one of this kind; null: none has.
+pub fn outerLockUntil(s: *Sim, ino: vfs_mod.InodeId, exclusive: bool) ?u64 {
+    if (s.vfs.outer_len == 0) return null;
+    // Time ends it, and another task may add one.
+    s.touchGlobal();
+    return s.vfs.outerBlocks(ino, exclusive, s.now_ns);
+}
+
+fn anyOuterLock(s: *const Sim) bool {
+    for (s.nodes) |*n| if (n.vfs.outer_len != 0) return true;
+    return false;
+}
+
+/// `Env.lockedByAnother`.
+pub fn lockedByAnother(s: *Sim, path: []const u8, exclusive: bool, ns: u64) (vfs_mod.Error || error{ LockedInTest, TooManyLocks })!void {
+    s.touchGlobal();
+    _ = try s.seedFile(path, "");
+    const who = s.vfs.who;
+    defer s.vfs.who = who;
+    s.vfs.who = null;
+    const ino = try s.vfs.lookupEx(vfs_mod.root_inode, std.mem.trimStart(u8, path, "/"), true);
+    if (s.vfs.inodes[ino].kind != .file) return error.IsDir;
+    for (s.vfs.handles) |*h| {
+        if (h.used and h.inode == ino and h.lock != .none and (exclusive or h.lock == .exclusive)) return error.LockedInTest;
+    }
+    if (syscalls.supported and sysemu.anyLock(s.currentNode(), ino, exclusive)) return error.LockedInTest;
+    if (ns == 0) return;
+    s.vfs.outerAdd(.{ .ino = ino, .exclusive = exclusive, .until_ns = s.now_ns +| ns }, s.now_ns) orelse return error.TooManyLocks;
+    s.record(.note, ino, ns, @intFromBool(exclusive), "locked by another program");
 }
 
 // --- network ---------------------------------------------------------------
@@ -7447,6 +7948,8 @@ pub fn yieldNow(s: *Sim) void {
 
 /// A scheduling point, as any simulated operation is.
 pub fn yieldPoint(s: *Sim) void {
+    s.enterOrders();
+    defer s.leaveOrders();
     s.maybeYield();
 }
 
@@ -7724,6 +8227,17 @@ fn netLookupRaw(userdata: ?*anyopaque, host: ionet.HostName, resolved: *Io.Queue
     s.maybeYield();
     const name = host.bytes;
     if (s.rulesAtLookup(ionet.HostName.LookupError, name)) |e| return e;
+    // An address is its own answer, and nobody is asked, unless the test
+    // gave it to a node as a name.
+    const given = for (s.hosts[0..s.hosts_len]) |*h| {
+        if (std.ascii.eqlIgnoreCase(name, h.name[0..h.name_len])) break true;
+    } else false;
+    if (!given) {
+        if (ionet.IpAddress.parse(name, options.port)) |address| {
+            if (options.family) |f| if ((f == .ip6) != (address == .ip6)) return error.UnknownHostName;
+            return answerLookup(sio, resolved, host, options, address);
+        } else |_| {}
+    }
     const localhost = std.ascii.eqlIgnoreCase(name, "localhost");
     const found: ?NodeId = blk: {
         if (localhost) break :blk s.currentNode();
@@ -7754,6 +8268,17 @@ fn netLookupRaw(userdata: ?*anyopaque, host: ionet.HostName, resolved: *Io.Queue
             error.Closed => unreachable,
         };
     }
+    return answerLookup(sio, resolved, host, options, null);
+}
+
+/// The last of a lookup's answers: an address, if one is left to give, and
+/// the canonical name.
+fn answerLookup(sio: Io, resolved: *Io.Queue(ionet.HostName.LookupResult), host: ionet.HostName, options: ionet.HostName.LookupOptions, address: ?ionet.IpAddress) ionet.HostName.LookupError!void {
+    if (address) |a| resolved.putOne(sio, .{ .address = a }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => unreachable,
+    };
+    const name = host.bytes;
     var canonical = host;
     if (options.canonical_name_buffer) |buf| {
         @memcpy(buf[0..name.len], name);
@@ -7864,6 +8389,8 @@ fn batchRun(s: *Sim, b: *Io.Batch, deadline: ?u64) (Io.Cancelable || Io.Timeout.
             const op = b.storage[i].submission.operation;
             const pre = if (first) s.preOperate(op, false) else null;
             if (pre orelse s.stepOperate(op)) |result| {
+                s.orderMemory(@intFromPtr(b), @sizeOf(Io.Batch), true);
+                s.orderMemory(@intFromPtr(b.storage.ptr), b.storage.len * @sizeOf(Io.Operation.Storage), true);
                 if (pre == null) s.expectOperation(op, result);
                 // Its draws are among the batch's others': left out, and
                 // counted as such.
@@ -8145,6 +8672,7 @@ pub fn registerProgram(s: *Sim, program: Program) error{ TooManyPrograms, NameTo
     for (s.programs[0..s.programs_len]) |*have| {
         if (std.mem.eql(u8, have.name, program.name)) {
             have.start = program.start;
+            have.answering = program.answering;
             return;
         }
     }
@@ -8153,7 +8681,7 @@ pub fn registerProgram(s: *Sim, program: Program) error{ TooManyPrograms, NameTo
     // The run keeps its own copy of the name.
     const buf = &s.program_names[s.programs_len];
     @memcpy(buf[0..program.name.len], program.name);
-    s.programs[s.programs_len] = .{ .name = buf[0..program.name.len], .start = program.start };
+    s.programs[s.programs_len] = .{ .name = buf[0..program.name.len], .start = program.start, .answering = program.answering };
     s.programs_len += 1;
 }
 
@@ -8246,6 +8774,7 @@ pub fn procView(s: *Sim, slot: u8) ProcView {
         .stderr = makeFile(p.stdio[2]),
         .given = p.given[0 .. p.given_files + p.given_dirs],
         .given_files = p.given_files,
+        .answer = p.answer,
     };
 }
 
@@ -8393,6 +8922,9 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     var used: usize = 0;
     for (options.argv) |a| used += a.len;
     if (used > proc_argv_bytes) return error.SystemResources;
+    const answer = try s.answerOf(program, options.argv);
+    // A spawn that fails for another reason did not use it up.
+    errdefer if (answer) |a| s.programs[program].answering.?.back(a);
     // The environment: the one given, or the spawning program's own.
     const parent_prog = s.currentProg();
     var env_count: usize = 0;
@@ -8480,7 +9012,7 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     }
 
     // (`p` is not the spawning program's slot: that one is in use.)
-    p.* = .{ .used = true, .started = s.nextStarted(), .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .holds = holds, .cwd = cwd, .parent = s.currentProc() };
+    p.* = .{ .used = true, .started = s.nextStarted(), .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .holds = holds, .cwd = cwd, .parent = s.currentProc(), .answer = answer };
     var at: usize = 0;
     for (options.argv, 0..) |a, i| {
         @memcpy(p.argv_bytes[at..][0..a.len], a);
@@ -8816,6 +9348,8 @@ fn netReceiveStep(s: *Sim, op: Io.Operation.NetReceive) ?Io.Operation.NetReceive
         const m = &op.message_buffer[count];
         m.from = net_mod.Net.name(s.net.sockets[slot].stack.v6, dg.wire6, dg.from_loopback, dg.src_node, dg.src_port);
         m.data = out[0..dg.len];
+        s.orderMemory(@intFromPtr(m), @sizeOf(Io.net.IncomingMessage), true);
+        s.orderMemory(@intFromPtr(m.data.ptr), m.data.len, true);
         if (!op.flags.peek) if (s.sec) |a| a.provider.ingress(a.ctx, s.socketSink(.datagram, slot, dg.src_node), m.data);
         m.control = m.control[0..0];
         m.flags = .{ .eor = false, .trunc = dg.truncated, .ctrunc = false, .oob = false, .errqueue = false };
@@ -8917,6 +9451,8 @@ fn fileCloneRaw(s: *Sim, src: File, dst: File) CloneError!void {
     // In the trace: a = the destination's inode, b = 2 (a clone), c = the
     // source's.
     s.record(.fs_link, dst_ino, 2, src_ino, "clone");
+    s.notifyHandle(handleValue(src.handle), sysnotify.in_access, true);
+    s.notifyHandle(handleValue(dst.handle), sysnotify.in_modify, true);
 }
 
 /// Makes the directory `sub_path` (made if it is not there, with its
@@ -8940,6 +9476,8 @@ pub fn setResourceLimits(s: *Sim, limits: vfs_mod.ResourceLimits) void {
     // Later operations depend on them: no step commutes with this one.
     s.touchGlobal();
     s.record(.note, limits.disk_pages orelse std.math.maxInt(u32), limits.files orelse std.math.maxInt(u32), (@as(u64, limits.open_files orelse std.math.maxInt(u32)) << 16) | @as(u64, limits.symlink_hops orelse 0xFFFF), "resource limits set");
+    // Only when set: a test without them traces as before revision 235.
+    if (limits.watches != null or limits.watch_events != null) s.record(.note, limits.watches orelse std.math.maxInt(u32), limits.watch_events orelse std.math.maxInt(u32), 0, "watch limits set");
 }
 
 /// `Env.seedFile`: a file the code under test finds as if it had been
@@ -8953,6 +9491,9 @@ pub fn seedFile(s: *Sim, path: []const u8, contents: []const u8) vfs_mod.Error!b
         }
     }
     s.syncClock();
+    const listener = s.vfs.notify;
+    s.vfs.notify = null;
+    defer s.vfs.notify = listener;
     const made = try s.vfs.seed(path, contents);
     // What was seeded, so that runs that seed differently trace differently.
     s.record(.note, @intFromBool(made), std.hash.Wyhash.hash(0, path), std.hash.Wyhash.hash(1, contents), "file seeded");
@@ -8979,12 +9520,21 @@ fn dirReadLink(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, buffer: []
     const E = Dir.ReadLinkError;
     try s.enter(E);
     const parent = s.dirInode(dir) catch |err| return vfsError(E, err);
+    s.orderMemory(@intFromPtr(buffer.ptr), buffer.len, true);
     return s.vfs.readLink(parent, sub_path, buffer) catch |err| return vfsError(E, err);
 }
 
-/// Adds a coverage feature (guided exploration); no-op otherwise.
+/// Adds a coverage feature (guided and branching exploration); no-op
+/// otherwise.
 pub fn cover(s: *Sim, feature: u64) void {
     if (s.coverage) |m| m.set(feature);
+    if (s.reached) |r| r.note(feature, s.decider.keyed_draws, false);
+}
+
+/// The same for one the test itself names.
+pub fn coverNamed(s: *Sim, feature: u64) void {
+    if (s.coverage) |m| m.set(feature);
+    if (s.reached) |r| r.note(feature, s.decider.keyed_draws, true);
 }
 
 /// Ends a deterministic setup phase: from here on the run draws from
@@ -8994,6 +9544,8 @@ pub fn cover(s: *Sim, feature: u64) void {
 pub fn reseed(s: *Sim, seed: u64) void {
     s.seed = seed;
     s.decider.reseed(seed);
+    // No run branches in setup: it is the same every time.
+    if (s.reached) |r| r.begin();
     s.plan = .init(s.config.faults);
     if (s.config.swarm) s.plan.drawSwarm(&s.decider);
     for (s.nodes) |*n| n.heap.oom_ppm = if (s.plan.isEnabled(.oom)) s.config.faults.oom_ppm else 0;

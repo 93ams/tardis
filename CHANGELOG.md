@@ -5,6 +5,53 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 237 (trials: three public crates; plan5.md item 23)
+
+`tempfile`, `redis` and `hickory-resolver`, as published, under system-call mode (docs/trials.md, `zig build test-trials`).
+
+- **`redis` 1.7.1**: after a write timeout in the middle of a command the connection still says it is open, and the next command goes out as the rest of the one before. The same on Linux without TARDIS. Reported to nobody.
+- The other two held.
+- **Of TARDIS**: a crate that counts something for the life of the process does not run the same twice, and system-call mode has no way to give each run a process of its own.
+
+**Also fixed.** Since revision 219 the library did not compile for any processor but x86_64 (ARM on Linux, macOS and Windows, RISC-V): signal code called a function made of an x86_64 instruction. It compiles again for `aarch64` on all three, `riscv64` on Linux, and `x86_64` on macOS and FreeBSD. The arm64 code for watched atomics (revision 217) had never been compiled: it was called by a name Zig no longer has. For `aarch64-linux-musl`, under QEMU, the security layer's eleven test programs pass, and of the library's 1,112 tests the first 977 ran in 90 minutes (717 passed, 260 were skipped, none failed); the rest was not run there, and nothing was run on the other platforms named.
+
+**Also fixed: a run that never ended.** With simulated threads (revision 215) a thread that waits by reading memory could spin for ever, in about one of a hundred runs of one test, and in none of 2,000 now. The timer that begins the search for such a loop could come in the last instructions of the simulator's own handler, whose return then took the processor's trap flag away; the search was never done and no other was begun. The next tick begins another now. What a seed does is as before.
+
+**Evidence.** 400 seeds for each property. Six faults planted in the peers or the harness are each found, by the sixth seed at the latest.
+
+**Review.** An independent review built the library again and ran `redis`' case outside TARDIS with the same result. The page now quotes what the crate says of `is_open`, which does not promise that a write timeout closes the connection; and a run in which nobody gets the name fails the `tempfile` test.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 236 (checks: runs held to a TLA+ specification; plan5.md item 27)
+
+A design checked in TLA+ says nothing of the program that is meant to be it.
+
+- **`tardis.tla.Traces`**: runs record what they did as events, and TLC, the TLA+ model checker, says of each whether the specification allows it. The specification stays as it is; a module beside it, written once, says which action an event may be, and each step is held to its `Next` as well. `expectAllowed` names the event that is not allowed and the token that replays its run.
+- Equal histories are kept once, and all are held to the specification by one start of TLC.
+- Steps nobody recorded may come in between, if the module says which (`Options.hidden`).
+
+**Limits.** TLC is not part of TARDIS: the test names its `tla2tools.jar`, and Java runs it. TLC's numbers have 32 bits, a run 4,096 events. It is evidence that these runs were right, not that the program can do all the specification allows. Worker processes (a program that links libc) do not share what they record.
+
+**Evidence** (`src/tests/tla_test.zig`, `test/tla/`). **TLC itself has not been run**: it is not on the machine this was written on. What is written for it and how its answer is read are tested; the test that runs it is skipped unless `TARDIS_TLC` names its jar. Of ten planted faults, four were caught; tests were added for five more, and one changes nothing that can be seen.
+
+**Review.** A fresh reviewer found these, all fixed. The test's lock without a fence never outlived its lease, so the test with TLC would have failed on its first use: it goes on longer now, and a checker of that one specification, written by hand, holds both locks to it in every test run. Two checks at the same time wrote the same files, and a refused run could be reported as allowed: each has a directory of its own, and an answer about other runs is an error. The token did not replay a run of a guided campaign (140 of 672): it has the forced decisions now. `Next` was not asked, so a bound that stands only there was not kept. A null in a nested record, a reserved word as a field's name, and a text with `\x` in it were written wrong.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 235 (system-call mode: `inotify`; plan5.md item 30)
+
+- **`inotify_init`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`** are answered: every event of `IN_ALL_EVENTS`, `IN_IGNORED`, `IN_Q_OVERFLOW`, `IN_ONESHOT`, `IN_EXCL_UNLINK`, `IN_MASK_ADD` and the rest, with `read`, `poll`, `epoll`, `io_uring` and `FIONREAD` on the descriptor. What the test does through `env.dir` is seen too, as another program's.
+- **`ResourceLimits.watch_events` and `.watches`**: a queue as short as the test likes, so that a watcher that ignores `IN_Q_OVERFLOW` is caught in a few events, not 16,384.
+
+**Limits.** The order of an open and its truncation is that of Linux 6.18; older kernels have it the other way round. `IN_UNMOUNT` never comes. A mapping does not keep a deleted file from being gone. 16 instances and 512 watches at a time.
+
+**Evidence** (`src/tests/inotify_test.zig`). Random sequences of 60 calls (opens, writes, renames, links, removals, changes of mode, watches with 18 masks) run in the simulator and on the kernel (Linux 6.18), and every event read is compared, cookies and names included: 6,000 sequences agree, 1,500 of them in the test. The comparison found four things the model first had wrong: `IN_DELETE_SELF` comes before the directory's `IN_DELETE`; `IN_EXCL_UNLINK` silences the file's own watch too; a removed file that is open keeps its removed directory alive; `chmod` without `Options.permissions` told nobody. A watcher that ignores a full queue is caught, and one that misses a file made before its new directory was watched; the careful versions of both pass. Of ten planted faults, seven were caught; tests were added for two more, and one changes nothing that can be seen.
+
+**Review.** By a fresh agent, with 8,000 longer sequences of more kinds of calls. Fixed: `watch_events` above what a queue holds ran past its end; a `readv` that reads nothing is told on Linux, and was not; the test left directories behind. Found beside it: `renameat2` with `RENAME_NOREPLACE` and no source gave `EEXIST` where Linux gives `ENOENT`.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 234 (search: a fault beside a branch, and kept runs that stay kept; plan5.md item 16)
 
 Item 16 was built twice at once. Revision 222 is the version kept; this one fixes in it what the tests and the review of the other showed.
@@ -26,6 +73,180 @@ Item 16 was built twice at once. Revision 222 is the version kept; this one fixe
 **Review.** By a fresh agent, with experiments. Found and fixed: the check for room on the stack did not see the threads a program starts; the double free above; with a security report no two processes knew each other's runs, since addresses were compared; an operation that makes several draws of one fault was called open though the fault came, and before a branch its first draw was taken for the nearest; faults past the 32nd in a run were not seen beside a branch. Six faults the reviewer planted in the pairs' code passed the tests as they were. Held up: no kept target is lost at any of some 240 allocations that fail; what is kept does not grow while runs keep failing; found as fast with four other tasks writing beside the branch.
 
 **Verified.** On Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes. On Linux two of the last four runs of the main test program had to be repeated: they never ended, stuck in tests that step threads one instruction at a time (revisions 215 to 219). Revision 222 does the same, in 5 of 38 runs of those tests; the cause is not known. `aarch64-macos` does not compile, as at revision 222 (`syscalls.raw6`).
+
+## Revision 233 (faults: a file lock held by another program; plan5.md item 31)
+
+Tasks and processes of a test already stood in each other's way at a file lock. A lock held by a program the test does not have was missing: a package manager's, a second copy started by hand.
+
+- **`Env.lockedByAnother(path, .exclusive, ns)`**: `tryLock` and `flock` with `LOCK_NB` are refused, `lock` waits until the other program lets go, in both modes, for `flock` and `fcntl`. On `windows_ntfs`, whose locks are mandatory, reads and writes fail too. For the rest of the run with `maxInt`: code that waits without a limit is then a deadlock.
+
+**Limits.** It is one lock on a whole file. With system calls it counts for `flock` and for `fcntl` both, where a real program has one of them.
+
+**Evidence** (`src/tests/outer_lock_test.zig`): refused, waited for and let go on every persona; a program that waits for ever and one that gives up at once are caught, one that tries for longer passes; the lock follows the file through a rename, ends with it and with the power, and outlives a crash of the process under test. Of ten planted faults, four were caught; tests were added for the others.
+
+**Review.** By a fresh agent; two locks at once, several waiters, a canceled one and a second node behaved. Said now: a lock file that is not there yet is made as `seedFile` makes one, which also keeps the names that wait for a sync.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 232 (tests: answers for commands, and a quieter report; plan5.md items 28 and 29)
+
+- **`Env.answerProgram(name, answers)`**: a program that runs other programs could be tested only by writing a function for each. Now a list says what a command gives, by its arguments: output, exit code, how long it takes, or an error of the spawn, once or always. The result has every command that was run, with its input. One that no answer fits fails the run with `error.UnexpectedCommand` and is named, whatever the program made of the error.
+- A directed campaign whose runs have nothing a fault or a crash can meet says so in one line, where it printed a count of zeros.
+
+**Evidence** (`src/tests/answers_test.zig`): git asked in three ways, by `std.process.run`, by a spawn that is given its input, and by `fork` and `execve` in system-call mode; answers used up in order, in every run anew; output larger than a pipe; and an unexpected command that the program ignores. Of nine planted faults, eight were caught; a test was added for the other.
+
+**Review.** By a fresh agent. Fixed: a spawn that failed for another reason, such as a missing directory to run in, had used its answer up.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 231 (tests: an HTTP service and an object store that fail; plan5.md item 26)
+
+A client of a service could be tested only against a server the test's author wrote, which failed in the ways its author thought of.
+
+- **`tardis.services.Http`** serves a handler of the test's over the simulated network and fails as real services do: refused before the work, limited, done and the connection closed, done and answered 502, done and the answer cut short, late, or never answered. The test sees in the service's state which it was.
+- **`tardis.services.ObjectStore`** is an object store with S3's interface: objects, ranges, conditional writes, copies, lists in pages and uploads in parts, with S3's own failures, the 200 that carries an error among them.
+- A failure is a decision of the run, named in the explanation of a failing run, and at most two follow each other for one request, so that a client that tries again gets through.
+- **`examples/http_retry.zig`**: a payment made twice. **`examples/object_lock.zig`**: a lock taken by a client that believes it was refused.
+
+**Changed behaviour.** A name that is an address (`10.0.0.2`) is looked up without a name server, as `std.Io.Threaded` does; it was `error.UnknownHostName`.
+
+**Limits.** No TLS, HTTP/2 or signatures, and nothing of an object but its bytes. What the store does not know it answers with 501, and does not do.
+
+**Found on the way**, in Zig 0.17's `std.http.Client`, and not reported: it takes a body that ends early for a whole one, and after a 204 or 304 it waits for a body until the server closes the connection.
+
+**Evidence** (`src/tests/services_test.zig`): each kind of failure is met, and is done or not done as it says; both examples' bugs are found and their fixes pass. Of ten planted faults, two were caught; tests were added for the others.
+
+**Review.** By a fresh agent: 15,033 pages of lists against a model of its own and 1,500 runs of clients that leave in the middle agreed. Fixed: an upload begun after another was given up had the name of a third and wiped it; `?tagging` and the like were carried out as if not there, instead of answered with 501; a `DELETE` with a body, or a `POST` without a length, was read wrongly; a service with no file left to open ran for ever; a part could be put under another key and `*` passed for its tag; tags quoted as Go does were refused; `If-Match` on a `DELETE` and `Content-MD5` were not looked at. The guide had promised that a third try always gets through.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 230 (tools: run and replay from VS Code; plan5.md item 25)
+
+`editors/vscode/` is an extension for VS Code ([`docs/editor.md`](docs/editor.md)). Above each Zig test is a line to run it. When it fails under TARDIS, the failure is a problem at the test, and two more lines appear: replay it, by the shrunk token, and show its page (revision 229) beside the code. A token from a build's log can be replayed in the test at the cursor.
+
+It is plain JavaScript with no dependencies, reads only the lines of a report that are promised to stay ([`docs/stability.md`](docs/stability.md)) and the one that names the page, starts the build without a shell, and does nothing in a workspace that is not trusted. It is not in the marketplace: `editors/vscode/pack.js` makes the file that VS Code installs.
+
+**Limits.** One editor. One run at a time. `zig build` does not run a test again that passed, when nothing it is built from has changed, and does not see that the replay's variable has: the extension then says that nothing was run, and that any change to the test runs it.
+
+**Evidence** (`editors/vscode/test/`): the reading of tests, reports and tokens under Node; and the extension inside a VS Code of its own, where a test fails, is replayed by its token, shows its page, is stopped, and is refused while another runs. There a script stands for the build; the lines about kept results are from a real build. Run on Windows with VS Code 1.148.
+
+**Review.** By a fresh agent, with a VS Code of its own and real builds. Fixed: the folder was to be copied into VS Code's extensions, which an editor in use does not look at; a run that ended the process was not read as a failure; "passed" was said when the filter had found no test or the test was skipped; two clicks on a file with unsaved changes started two runs, one of which could not be stopped; a crafted line of 1,600 spaces held the editor for three seconds; a second test's run took away the first one's problem; a `TARDIS_TRACE_DIR` of the user's was overridden; and a report could name any file as its page. The page is shown with a rule that it may load nothing.
+
+## Revision 229 (reports: a failure as a page; plan5.md item 24)
+
+A failure could be read as the last events in the log, or as a trace in another program. Now a failing check that has a directory for it (`TARDIS_TRACE_DIR=<dir>`, `Options.trace_dir`) leaves one HTML file for the failure, beside the traces.
+
+- **What it shows**: the error, seed and replay line; the decisions the failure needs, in words, each linked to its place in the run; the run, with a column for each task under its node, faults and crashes marked and the failing step in red; and the run beside the nearest one that passes.
+- **It needs nothing**: no script, no font, no network. Scheduling and the full list of decisions are hidden behind two boxes, with CSS alone.
+- One page for a failure: that of the shrunk run takes the place of the first.
+
+**Changed behaviour.** With a trace directory a run's last 4,096 events are kept, not 64, in the traces too. A check with `report = false` and a `trace_dir` now looks for what its shrunk failure needs (up to 33 runs more), as a printed one does; `explain = false` turns it off. The report's lines that name the files have changed.
+
+**Limits.** Text is the program's own and at most 40 bytes for an event. The findings of the security layer are on the page only as the note their run ended with; the trace has them all.
+
+**Evidence** (`src/tests/page_test.zig`): the page of a failure on two nodes has both, the crash, the decision it needed, the failing step and the program's own text with its `<` and `&` escaped; every tag is closed in order; there is no script, link or address in it. A page was looked at in a browser. Of ten planted faults, five were caught; tests were added for the others.
+
+**Review.** By a fresh agent, which fed it hostile names and compared the rows of large runs with the trace: nothing got out of the text, and every row was right. Fixed: the step in red was the end of the body for every failure but an assertion or a deadlock; a full disk, a slowed node, a failed call and other faults that are notes were not marked, and the end of a cut link was; a run whose token was too long to print had a replay line that did not say it was for another run (the printed report had nothing); and when the page could not be written the trace beside it was no longer named.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 228 (crash model: held to every power cut of a real ext4; plan5.md item 22)
+
+What a power loss leaves was checked against a real kernel for steps somebody had thought of. Now random programs run on a real ext4 in a virtual machine, the power is cut at every write the disk gets, and the model has to be able to give each outcome ([`docs/power-cut.md`](docs/power-cut.md), "Every power cut").
+
+- **Six of the model's rules promised more than ext4 gives**, and are corrected: a file can be found with a length it had on the way; a rename over a file keeps the new file's length and not its data; still less when it was written to again before the rename; an `fsync` that may have committed leaves the next one nothing to commit; a file written anew several times without a sync can come back as a version in between; and what a truncation cut off can be zeros, not the old bytes.
+- **`scripts/powercut/vm.py`** makes the outcomes, as an ordinary user with QEMU and KVM.
+
+**Changed behaviour.** On `linux_ext4` a file written and renamed over another without an `fsync` can now be full of zeros after a power loss, as on a real one. A test that passed because of it fails now, with cause: add the `fsync`. `freebsd_zfs` keeps such data, `linux_xfs` never did. The lengths on the way are possible on every persona: a file emptied and written again without a sync can be found empty, on `freebsd_zfs` too, and `CrashSurvival` counts it as at risk even when the new bytes are the old ones. That an `fsync` may or may not have committed applies to `linux_xfs` as well.
+
+**Limits.** ext4 only: XFS and btrfs are prepared and were not run, NTFS, APFS and ZFS have no measurement. "Rule by rule" there says so for each. One directory, files up to 32 KiB. The kernel's own timed writing of data is not in the model.
+
+**Evidence** (`src/tests/powercut_test.zig`): 3,040 programs in 51 campaigns with 31,727 outcomes, all of which the model gives, 6,950 of them in campaigns run after its last correction; 640 programs with 6,648 outcomes run with the suite, those among them that refused the old rules. Fourteen planted faults, each rule taken back in turn, are all caught.
+
+**Review.** By a fresh agent, who took each correction back to see that the outcomes refuse it, and tried what they do not cover. Fixed: old bytes came back when a file that had been shortened, renamed and lost its data grew again; a file emptied and rewritten with the same bytes could be lost and be reported as clean; an `fsync` could lose what it must commit after an `fdatasync` that wrote in place; two outcomes the way ext4 works allows were refused, of which new campaigns then met one 115 times. That found two more in turn: more than four lengths on the way, and an `fdatasync` taken to have committed a rename.
+
+A second agent, with 400 random programs for each persona, up to six crashes in each. Fixed: a sync after a reboot panicked, or kept too much, when an earlier one had been in doubt; with more than four such syncs a directory's `fsync` no longer kept a rename, so that a correct program lost its file; pages past the end of a file cut back came out when it grew again; a file emptied before a reboot counted as emptied after it; an `fsync` with nothing to commit ended what others were owed; with no page free, bytes were left past a file's end.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 227 (checks: snapshot isolation and causal consistency; plan5.md item 21)
+
+`tardis.elle` could say one thing of a history of transactions: serializable or not. Most stores promise less, and a test of one had nothing to check them against.
+
+- **`elle.Options.level`**: `.serializable` (as before), `.snapshot_isolation`, `.causal` and `.convergent_causal` (all see conflicting writes in one order). `elle.expectConsistent` is `expectSerializable` under a name that fits.
+- **Sessions**: `History.finishIn(client, …)` records which client a transaction was of. What a client saw or wrote stays seen and written for it, at every level; causal consistency says little without.
+- **The report** names the transaction whose reads do not fit and the write it should have seen, with the clients. New anomalies: `g_nonadjacent` (a long fork), `session`, `stale_read`, `fractured_read`, `divergence`.
+
+**Changed behaviour.** The check finds more at the level it had, so a history that passed can fail now, with cause. Of lists: a read that lacks what its own transaction appended, has it too early, or differs from its last (`internal`); any element that nobody appended (`garbage_read`; record what the store held at the start as a transaction) or that an aborted one did, not only the last; and the appends of one transaction out of order. Of registers: orders of writes that follow from what others read. A transaction of unknown outcome that somebody saw counts as committed, by the clock too. Checks with `realtime` take a fraction of the memory.
+
+**Limits.** Values must be unique per key. Whether a history is snapshot isolated can depend on an order of writes that no rule here decides; the check then passes it. That happened to 20 random histories in 132,602 to refuse, all with registers, and to none at the other levels. Memory grows with the square of the transactions: 4,096 took 10 to 22 MB, or up to 200 MB where each read a list of 400.
+
+**Evidence** (`src/tests/levels_test.zig`): eighteen histories from the literature, each accepted or refused at each level by name. Random histories against the definitions tried by hand, every order of the transactions or of their begins and commits, by two oracles, the second written by the reviewer (`levels_odd_test.zig`): against that one, in 800,000 histories of up to seven transactions, with overlap, real time, aborted and unknown ones, at four levels, none was refused that is allowed. A simulated store of versions passes as snapshot isolated and not as serializable, and without its last look at commit as neither. Of ten planted faults, eight were caught; tests were added for the others.
+
+**Review.** By a fresh agent with an oracle of its own. No false alarm. Fixed: the causal levels took memory by the cube of the transactions (3 GB were not enough for 4,096) and registers had become up to 150 times slower to check; snapshot isolation passed two transactions that each missed the other and wrote one key; a stronger level passed what a weaker one refused (garbage, aborted and misordered elements in the middle of a list, unknown transactions that were seen); a transaction could read what it had not appended yet; `lost_update` named cycles that are none, one anti-dependency was also called a long fork, and a report could name a write that had nothing to do with it.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 226 (campaigns: scaling over cores, and Windows' power saving; plan5.md item 20)
+
+- **`Options.full_speed`** (`TARDIS_FULL_SPEED=1` for a test run) asks Windows not to slow the program down. Windows runs a program in the background, as one started by an editor or a script is, at a lower clock and on the smaller cores. Off by default, since it costs the power Windows meant to save. It changes nothing on other systems, nor for a program whose window is in front.
+- **Iterations are handed out as workers get free**, a few at a time, instead of in fixed shares. Workers are not equally fast, and all waited for the slowest. The run that is reported is the same as before.
+- **The number each run is given** comes from a block of the worker's own: one counter was a line of memory that every worker wrote at every run.
+
+**Evidence.** Measured before and after on a processor of 6 fast and 8 small cores (docs/measurements.md, "Several workers"): on Windows in the background, twenty workers ran 401,000 file campaigns a second and now run 1,600,000 with `full_speed`. At full speed before and after, the two other changes give 7 to 20 % at twenty workers and nothing beyond the noise at eight. Independent programs side by side are no faster than as many workers up to eight. What workers still share is named there.
+
+**Review.** By a fresh agent. Fixed: asking for full speed cleared other settings of the process that Windows keeps in the same place; counts of interleaved runs were multiplied by the workers.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 225 (system-call mode: campaigns of C programs on several cores; plan5.md item 19)
+
+A program that links libc ran its campaign on one thread, whatever `Options.workers` said, since a process has one C library and threads would share its locks and buffers.
+
+- **`Options.workers` starts processes for such a program**, each a fork of the test with a C library of its own, for random and for guided campaigns. The failure reported, its shrunk token, `keep_going`'s log and the `sometimes` counts are those of one worker (a guided campaign's those of any number above one).
+- **A run that takes its process down** is known by its iteration: it is run again in the test's own process, which then ends as it would have with one worker.
+- Worker processes end with the test, also when it is killed.
+
+**Changed behaviour.** `workers` above 1 did nothing for a program that links libc in system-call mode; now what the body writes to variables of the test stays in the worker that ran it. Return results through `env`, or use one worker.
+
+**Limits.** With the security layer attached, directed and branching campaigns: one worker still. A process that has other threads, or `resume_campaign`: one worker, too. A library that keeps something from one run to the next is no more repeatable than before, and a failure that needs it may come only with one worker.
+
+**Evidence** (`test/cpp.zig`): the same failure and the same shrunk token on 1, 2, 3 and 7 workers; the same log of every failure on 1, 2 and 5; the same guided campaign on 2, 3 and 6; a run with a fault of its own ends the test with a report that names its seed. A campaign over C's stdio ran 31,000 runs a second on one worker, 181,000 on eight and 245,000 on sixteen. Of seventeen planted faults, eleven were caught; tests were added for four more, and two change nothing that can be seen.
+
+**Review.** Twice, by fresh agents, the second with twelve findings. Fixed: a fork while another thread held the allocator's lock hung, so a process with other threads now keeps to one and says so; so does `resume_campaign`; a guided campaign hung when the program ignored `SIGCHLD`; a worker that crashed did not stop the others; what C code had printed came out once for each worker; a small campaign was slower than on one worker (7.3 s, now 1.0 s); a failure that did not come again said nothing of the worker it came from.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 224 (search: going on from the middle of a run; plan5.md item 18)
+
+A bug that needs a rare state and then a rare step in it took as many runs as both chances multiplied.
+
+- **`Options.explore = .branching`** (`TARDIS_EXPLORE=branching`): when a run is the first to reach a place, an `env.cover` point, a `sometimes` that holds or else a new pair of events, later runs make the same draws up to there and fresh ones after it, and so on from the places those reach. Tokens, shrinking, `keep_going` and kept failures work as before. `ExploreReport` counts the places and the runs that began at one.
+
+**Limits.** One worker, no fork, at most 16 branches to a place and 4,096 places. A place in `setup` or after the last draw is none. The run up to the place is made again each time: it saves runs, not the time before the place. `env.seed`, `env.iteration` and the reported iteration are those of the run branched from. The places are not kept between campaigns.
+
+**Evidence** (`src/tests/branch_test.zig`): a bug one run in 200,000 meets is found in five campaigns after 4,992 runs together; random campaigns of as many runs each do not find it. Twelve steps of one in eight, each after the one before, and eight files of one in six without a named place are climbed too, which random runs do not do in as many. With three personas, a setup that draws, crashes and tasks, every run repeats. Where a place can help nothing, 20 campaigns find a bug of one run in 500 as often as random ones do (16 and 16, 17 and 16). Of 19 faults planted, the tests found 10 at first and 17 after tests were added. One of the two left changes nothing, and the code it was planted in is gone; the other was in the room kept for named places, which was then rewritten and has a test of its own.
+
+**Review.** By a fresh agent, which compared 40 campaigns each way, replayed 630 branched runs draw by draw (the same up to the place, all of them) and failed 1,622 allocations. Fixed: a named place after the last draw took six runs of eight and each repeated the first, so that a bug random runs found in 35 campaigns of 40 was found in 8; a place in `setup` changed the setup, which is to be the same every time, and gave the body the same draws again; what the security layer counts passed for places the test had named; after 512 events a run lost its named places; and `ExploreReport.failed_at` kept the value of an earlier campaign. Written down: whose iteration and seed a run has, and that `resume_campaign` begins anew.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 223 (proofs: orders that make no difference are run once; plan5.md item 17)
+
+`tardis.verify` ran every order of every two steps, also of steps that have nothing to do with each other, so a proof was out of reach a few steps earlier than it had to be.
+
+- **`VerifyOptions.skip`**: `.repeats`, the default, does not go on with an execution that came the same way as another; it assumes nothing. `.equivalent` also skips those in which the same steps ran in another order that no task could tell. `.nothing` is as before.
+- **What tasks share is seen, not declared**: `.equivalent` needs a test built with `addRaceTest`, whose loads and stores are told; without it `verify` returns `error.NotInstrumented` (`tardis.instrumented` says which it is). `Verdict.assumptions` names what the proof then rests on, and the JSON says how many executions were cut short.
+
+**Changed behaviour.** `verify` takes about half as many executions as before, and `search.executions` says so; the verdicts are the same, but where the search had ended at `executions_max` and now does not. A run in which one task goes on for more than 4,096 operations while others could run may take another order than before under the same seed or token.
+
+**Limits.** Files and sockets of a node are one thing. A crash, a link or any call of `Env` orders everything. Nothing is skipped in system-call mode, with a security layer, with rules, targeted faults or `expectProgress`, or after a weak store of `tardis.atomic`. Memory shared only through code without instrumentation is not seen. Nor are atomic operations on floating point and `@atomicRmw` with `.Max` or `.Min`, which the compiler does not report.
+
+**Evidence** (`src/sec/tests/orders_test.zig`): random programs of two or three tasks over plain and atomic memory, a mutex, a futex, a queue, files, datagrams, sleeps, the heap, tasks and groups, each searched under all three settings, 393 of them complete: the same verdict and the same set of ends each time, in 310,043, 163,717 and 81,139 runs. 101 of them run with the suite, some with I/O latency. A lost update, a check outside its lock and memory of another allocator are found under each. Thirty planted faults, each a thing the state no longer takes in: 16 are caught. The other 14 change no verdict in the tests. For the draws the reason is known: what a task drew also shows in what it then loads and stores. The others may be recorded twice in the same way or not be tested.
+
+**Review.** By a fresh agent, with 605 random programs of its own, which agreed. Fixed: both ways of skipping were unsound at places the programs did not reach. A task made to give way was taken for one that had chosen to; the steps `expectProgress` counts were not in the state; the types of TARDIS that a test shares (histories, ledgers, heap watches) did not tell what they change; nor did the buffers a datagram, a directory entry, a link or a batch is written to.
+
+**Verified.** With revisions 223 to 237 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
 
 ## Revision 222 (search: directed exploration finished; plan5.md item 16)
 

@@ -28,7 +28,15 @@ ALIAS = re.compile(r"^\s*pub const [A-Za-z_][A-Za-z0-9_]* = (?:@import\(.*\)|[A-
 def undocumented(path):
     out = []
     lines = open(path, encoding="utf-8").read().splitlines()
+    in_test = False
     for i, line in enumerate(lines):
+        # Types a test makes for itself are no one's reference.
+        if line.startswith("test "):
+            in_test = not line.rstrip().endswith("{}")
+        elif line.startswith("}"):
+            in_test = False
+        if in_test:
+            continue
         m = DECL.match(line)
         if not m or ALIAS.match(line):
             continue

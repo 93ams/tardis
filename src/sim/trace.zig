@@ -60,6 +60,8 @@ pub const Kind = enum(u8) {
 pub const Event = struct {
     time_ns: u64,
     task: u16,
+    /// The node the task was on. Not in the hash.
+    node: u16 = 0,
     kind: Kind,
     a: u64,
     b: u64,
@@ -80,6 +82,8 @@ pub const Trace = struct {
     count: u64,
     ring: []Event,
     ring_next: usize,
+    /// The node of the events recorded next.
+    node: u16 = 0,
 
     pub fn init(ring: []Event) Trace {
         return .{ .hash = 0, .count = 0, .ring = ring, .ring_next = 0 };
@@ -116,6 +120,7 @@ pub const Trace = struct {
         const n: u8 = @intCast(@min(label.len, label_bytes_max));
         e.time_ns = time_ns;
         e.task = task;
+        e.node = t.node;
         e.kind = kind;
         e.a = a;
         e.b = b;

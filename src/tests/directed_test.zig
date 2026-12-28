@@ -454,7 +454,7 @@ test "directed: when every node crashes, what each keeps is its own target" {
 }
 
 /// Replaces a synced config with a file it did not sync. With the name
-/// kept, ext4 and zfs keep the data too; xfs may lose it.
+/// kept, zfs keeps the data too; ext4 and xfs may lose it, and xfs the length.
 fn replaceSynced(env: *Env) std.Io.Cancelable!void {
     const io = env.io;
     var f = env.dir.createFile(io, "config", .{}) catch return;
@@ -485,9 +485,9 @@ test "directed: what a crash can leave is asked of each persona, and what it can
     for (report.list()) |*t| if (t.kind == .delete and t.outcome.kind == .crash and t.outcome.survival == .names_only) {
         names_only += 1;
         try testing.expectEqual(tardis.TargetStatus.reached, t.status);
-        try testing.expectEqual(tardis.Persona.linux_xfs, t.persona.?);
+        try testing.expect(t.persona.? != .freebsd_zfs);
     };
-    try testing.expectEqual(@as(u32, 1), names_only);
+    try testing.expectEqual(@as(u32, 2), names_only);
     try testing.expectEqual(@as(u32, 0), report.open + report.not_reached);
     try testing.expect(left_empty > 0);
 }

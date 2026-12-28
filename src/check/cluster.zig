@@ -73,6 +73,7 @@ pub fn Cluster(comptime Context: type) type {
         /// one, ends that. One cluster at a time has the nemesis's
         /// restarts: the one that started a service last.
         pub fn init(env: *Env, context: Context, options: Options) Self {
+            env.sim.orderUnknown();
             return .{ .env = env, .context = context, .options = options, .slots = @splat(.{}) };
         }
 

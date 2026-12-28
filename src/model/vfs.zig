@@ -132,11 +132,19 @@ pub const Persona = enum {
     pub fn clockTickNs(p: Persona) ?u64 {
         return if (p.syncNeedsOwnChange()) 10 * std.time.ns_per_ms else null;
     }
-    /// ext4 `auto_da_alloc`: rename over an existing file flushes the source's data.
+    /// A rename over an existing file that a crash keeps has kept the
+    /// source's data: ZFS, whose changes reach the disk in their order.
     pub fn renameFlushesData(p: Persona) bool {
-        return p == .linux_ext4 or p == .freebsd_zfs;
+        return p == .freebsd_zfs;
     }
-    /// Unsynced data survives a power loss all-or-nothing per file.
+    /// ext4 `auto_da_alloc`: a rename over an existing file starts to write
+    /// the source's data and does not wait for it. The journal can commit
+    /// the file's new length with the rename before the data is there, so
+    /// the file is not found empty, and can be found full of zeros. Seen on
+    /// ext4 (`docs/power-cut.md`).
+    pub fn renameFlushesLength(p: Persona) bool {
+        return p == .linux_ext4;
+    }
     /// A file can share its blocks with another (`Vfs.clone`: Linux's
     /// `FICLONE`, macOS's `clonefile`). XFS (made with `reflink=1`, the
     /// default since xfsprogs 5.1) and APFS can; ext4 and NTFS cannot, and
@@ -145,6 +153,7 @@ pub const Persona = enum {
     pub fn reflinks(p: Persona) bool {
         return p == .linux_xfs or p == .macos_apfs;
     }
+    /// Unsynced data survives a power loss all-or-nothing per file.
     pub fn atomicWrites(p: Persona) bool {
         return p == .freebsd_zfs;
     }
@@ -191,10 +200,39 @@ pub const ResourceLimits = struct {
     /// model's own bound is `symlink_hops_max`, Linux's 40. 0 refuses any
     /// path through a link.
     symlink_hops: ?u8 = null,
+    /// System-call mode: `inotify` watches on the node (`ENOSPC`), as
+    /// `fs.inotify.max_user_watches` limits them.
+    watches: ?u32 = null,
+    /// System-call mode: events an `inotify` instance holds unread, as
+    /// `fs.inotify.max_queued_events` (16,384, and no more here): those
+    /// past them are lost, and one `IN_Q_OVERFLOW` says so.
+    watch_events: ?u32 = null,
 };
 
 /// Which of `ResourceLimits` an operation failed on.
-pub const ResourceKind = enum { disk_pages, files, open_files, symlink_hops };
+pub const ResourceKind = enum { disk_pages, files, open_files, symlink_hops, watches, watch_events };
+
+/// A change of names, told as it happens (`Vfs.notify`).
+pub const NameChange = struct {
+    /// `linked`: another name for a file. `gone`: its last name and its
+    /// last handle are (told by `removed` alone when the name was the last
+    /// of the two).
+    what: enum { made, linked, removed, moved, gone },
+    ino: InodeId,
+    parent: InodeId = root_inode,
+    name: []const u8 = "",
+    new_parent: InodeId = root_inode,
+    new_name: []const u8 = "",
+    /// What a rename replaces.
+    victim: ?InodeId = null,
+    /// The slot of the name that goes: the one removed, or the victim's.
+    entry: u32 = no_entry,
+};
+
+pub const NotifyHook = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, v: *Vfs, change: NameChange) void };
+
+/// No slot of a name (`Handle.entry`).
+pub const no_entry = std.math.maxInt(u32);
 
 /// Told when an operation fails on a resource limit the test set.
 pub const ResourceHook = struct {
@@ -235,6 +273,10 @@ pub const Error = error{
     /// A hard link or a clone on a device that has none (`EOPNOTSUPP`).
     OperationUnsupported,
 };
+
+/// A file's lock of a program that is not in the test.
+pub const OuterLock = struct { ino: InodeId, exclusive: bool, until_ns: u64 };
+pub const outer_max = 8;
 
 /// The most devices one filesystem tree is made of: the root's, and those
 /// mounted in it (`Vfs.mountDevice`).
@@ -357,6 +399,17 @@ pub const Inode = struct {
     check_to: u32 = std.math.maxInt(u32),
     /// The page `dataDiffers` last found to differ, looked at first.
     differs_at: u32 = 0,
+    /// Lengths the file had since its last sync and has no more, the least
+    /// first: a crash can leave one of them (`Vfs.lengthPassed`).
+    passed: [8]u64 = @splat(0),
+    passed_len: u8 = 0,
+    /// Counts the changes of the file's bytes and length.
+    changes: u32 = 0,
+    /// How many states of the file the filesystem began to write out on its
+    /// own since the last sync (`Vfs.startWrite`).
+    started: u8 = 0,
+    /// Emptied, and no writer has closed it since.
+    emptied: bool = false,
     /// The owner and the permission bits, now and after a power loss: a
     /// change of them is a change of names' kind, in the journal.
     attrs: Attrs = .{},
@@ -383,6 +436,8 @@ const JournalOp = struct {
     kind: OpKind,
     inode: InodeId,
     replaced_existing: bool,
+    /// `Inode.changes` when this was done.
+    changes: u32,
     parent: InodeId,
     name_len: u8,
     name: [name_bytes_max]u8,
@@ -430,6 +485,13 @@ pub const Handle = struct {
     /// System-call mode: where a `getdents64` listing has got to (entries
     /// passed, first slot, stride).
     list: [3]u32 = @splat(0),
+    /// The slot of the name it was opened by (it holds another file's name
+    /// once this one is removed), and whether a program opened it, not the
+    /// simulator for itself: for `inotify`.
+    entry: u32 = no_entry,
+    opened: bool = false,
+    /// Its open is not over: a change of length is told with it.
+    opening: bool = false,
 };
 
 pub const LockKind = enum(u8) { none, shared, exclusive };
@@ -515,6 +577,14 @@ pub const root_handle_value: u32 = 0x3FFF_FFFF;
 /// Which of `Limits` an operation failed on.
 pub const LimitKind = enum { pages_max, file_pages_max, inodes_max, dentries_max, handles_max };
 
+/// A sync that may have committed the first `len` changes of the journal,
+/// for what was last touched at `seq` to `last`: one, or several that are
+/// told of as one.
+const Bump = struct { seq: u64, last: u64, len: u32 };
+
+const started_max = 12;
+const Started = struct { ino: InodeId, pages: u32 };
+
 /// Told when an operation fails because a limit is reached, not because
 /// of anything the model of the file system decides (`Sim.limitHit`).
 pub const LimitHook = struct {
@@ -544,6 +614,10 @@ pub const Vfs = struct {
     /// passed over. The filesystem has them on disk; the model keeps them
     /// waiting, and commits them at the `fsync` of any inode they name.
     timed_len: u32,
+    /// The syncs that may have committed everything, or nothing
+    /// (`syncAs`): the sequence each ended, and the journal's length then.
+    bumps: [8]Bump = undefined,
+    bumps_len: u8 = 0,
     /// The devices of the tree: 0 is the root's, the others are mounted
     /// (`mountDevice`). An index is never used twice in a run.
     devices: [devices_max]Device,
@@ -571,6 +645,11 @@ pub const Vfs = struct {
     inodes: []Inode,
     cur_slots: []u32,
     dur_slots: []u32,
+    /// States of files that began to be written out, the oldest first
+    /// (`startWrite`), and their pages one after the other.
+    started: [started_max]Started = undefined,
+    started_len: u8 = 0,
+    started_slots: []u32,
 
     cur_dentries: []Dentry,
     dur_dentries: []Dentry,
@@ -585,6 +664,11 @@ pub const Vfs = struct {
 
     handles: []Handle,
 
+    /// Locks held by programs outside the simulation
+    /// (`Env.lockedByAnother`).
+    outer: [outer_max]OuterLock = undefined,
+    outer_len: u8 = 0,
+
     /// Who makes the calls from here on, or null: nobody is refused
     /// anything, and what is made has the default owner and bits (no
     /// permissions modelled, or the test itself).
@@ -595,6 +679,12 @@ pub const Vfs = struct {
     path_bufs: [2][path_bytes_max]u8,
     /// The directory in which `lookupEx` found the last name it followed.
     last_dir: InodeId = root_inode,
+    /// The slot of the name found or made last.
+    last_entry: u32 = no_entry,
+    /// Whether the last `createFile` cut short a file that was there.
+    truncated: bool = false,
+    /// Told of changes of names, once somebody listens.
+    notify: ?NotifyHook = null,
 
     pub fn init(gpa: Allocator, limits: Limits, persona: Persona) !Vfs {
         assert(limits.pages_max >= 2);
@@ -610,6 +700,8 @@ pub const Vfs = struct {
         v.now_ns = 0;
         v.epoch = 0;
         v.commit_seq = 1;
+        v.bumps_len = 0;
+        v.started_len = 0;
         v.txn_start_ns = no_txn;
         v.timed_len = 0;
         v.chunks = try gpa.alloc(?[*]align(page_bytes) u8, (limits.pages_max + chunk_pages - 1) / chunk_pages);
@@ -630,6 +722,8 @@ pub const Vfs = struct {
         errdefer gpa.free(v.cur_slots);
         v.dur_slots = try gpa.alloc(u32, slots);
         errdefer gpa.free(v.dur_slots);
+        v.started_slots = try gpa.alloc(u32, @as(usize, limits.file_pages_max) * 2);
+        errdefer gpa.free(v.started_slots);
         v.cur_dentries = try gpa.alloc(Dentry, limits.dentries_max);
         errdefer gpa.free(v.cur_dentries);
         v.dur_dentries = try gpa.alloc(Dentry, @as(usize, limits.dentries_max) + limits.journal_max);
@@ -652,6 +746,7 @@ pub const Vfs = struct {
         v.gpa.free(v.journal);
         v.gpa.free(v.dur_dentries);
         v.gpa.free(v.cur_dentries);
+        v.gpa.free(v.started_slots);
         v.gpa.free(v.dur_slots);
         v.gpa.free(v.cur_slots);
         v.gpa.free(v.inodes);
@@ -669,6 +764,8 @@ pub const Vfs = struct {
         v.now_ns = 0;
         v.epoch = 1; // handle values must be identical across runs of a seed
         v.commit_seq = 1;
+        v.bumps_len = 0;
+        v.started_len = 0;
         v.txn_start_ns = no_txn;
         v.timed_len = 0;
         v.flushed_pages = 0;
@@ -689,6 +786,8 @@ pub const Vfs = struct {
             v.free_pages_len += 1;
         }
         v.page_hwm = 1;
+        v.outer_len = 0;
+        v.notify = null;
         // Only inodes below the high-water mark can have state or pages.
         const n_slots = v.inode_hwm * v.limits.file_pages_max;
         for (v.inodes[0..v.inode_hwm]) |*i| i.* = std.mem.zeroes(Inode);
@@ -725,7 +824,7 @@ pub const Vfs = struct {
     }
 
     /// An operation is refused by a limit the test set.
-    fn refused(v: *const Vfs, kind: ResourceKind, max: u64, device: u8) void {
+    pub fn refused(v: *const Vfs, kind: ResourceKind, max: u64, device: u8) void {
         if (v.resource_hook) |h| h.f(h.ctx, v, kind, max, device);
     }
 
@@ -846,6 +945,107 @@ pub const Vfs = struct {
         return v.dur_slots[@as(usize, ino) * n ..][0..n];
     }
 
+    fn startedEnd(v: *const Vfs) usize {
+        var n: usize = 0;
+        for (v.started[0..v.started_len]) |x| n += x.pages;
+        return n;
+    }
+
+    /// The pages of `ino`'s `k`th state that began to be written out.
+    fn startedSlots(v: *Vfs, ino: InodeId, k: usize) ?[]u32 {
+        if (k >= v.inodes[ino].started) return null;
+        var at: usize = 0;
+        var left = k;
+        for (v.started[0..v.started_len]) |x| {
+            if (x.ino == ino) {
+                if (left == 0) return v.started_slots[at..][0..x.pages];
+                left -= 1;
+            }
+            at += x.pages;
+        }
+        unreachable;
+    }
+
+    /// The filesystem begins to write the file's data out and nobody waits
+    /// for it: ext4 does so when a file is renamed over another, and when
+    /// one that was emptied is closed. A crash finds the old data, or
+    /// this, also after the file was written again. Seen on ext4
+    /// (`docs/power-cut.md`). Only so many states are kept, the last.
+    fn startWrite(v: *Vfs, ino: InodeId) void {
+        if (!v.persona.renameFlushesLength()) return;
+        const i = &v.inodes[ino];
+        if (i.kind != .file or !v.isDirty(ino)) return;
+        const mine = v.curSlots(ino)[0..pagesFor(i.cur_len_bytes)];
+        // An empty file has no data to write.
+        if (mine.len == 0) return;
+        if (i.started > 0 and std.mem.eql(u32, mine, v.startedSlots(ino, i.started - 1).?)) return;
+        while (v.started_len == started_max or v.startedEnd() + mine.len > v.started_slots.len) v.dropStartedAt(0);
+        for (v.started_slots[v.startedEnd()..][0..mine.len], mine) |*slot, c| {
+            v.pageRef(c);
+            slot.* = c;
+        }
+        v.started[v.started_len] = .{ .ino = ino, .pages = @intCast(mine.len) };
+        v.started_len += 1;
+        i.started += 1;
+    }
+
+    fn dropStartedAt(v: *Vfs, k: usize) void {
+        const x = v.started[k];
+        const end = v.startedEnd();
+        var at: usize = 0;
+        for (v.started[0..k]) |y| at += y.pages;
+        for (v.started_slots[at..][0..x.pages]) |p| v.pageUnref(p);
+        std.mem.copyForwards(u32, v.started_slots[at .. end - x.pages], v.started_slots[at + x.pages .. end]);
+        std.mem.copyForwards(Started, v.started[k .. v.started_len - 1], v.started[k + 1 .. v.started_len]);
+        v.started_len -= 1;
+        v.inodes[x.ino].started -= 1;
+    }
+
+    fn dropStarted(v: *Vfs, ino: InodeId) void {
+        if (v.inodes[ino].started == 0) return;
+        var k: usize = v.started_len;
+        while (k > 0) {
+            k -= 1;
+            if (v.started[k].ino == ino) v.dropStartedAt(k);
+        }
+    }
+
+    /// The first state that began to be written out in which the file held
+    /// other bytes than now, within its length.
+    fn startedDiffers(v: *Vfs, ino: InodeId) ?usize {
+        const i = &v.inodes[ino];
+        var k: usize = 0;
+        while (v.startedSlots(ino, k)) |started| : (k += 1) {
+            for (v.curSlots(ino)[0..pagesFor(i.cur_len_bytes)], 0..) |c, p| {
+                const s = if (p < started.len) started[p] else 0;
+                if (c == s) continue;
+                const len: usize = @intCast(@min(page_bytes, i.cur_len_bytes - @as(u64, p) * page_bytes));
+                if (!std.mem.eql(u8, v.pageData(c)[0..len], v.pageData(s)[0..len])) return k;
+            }
+        }
+        return null;
+    }
+
+    /// Whether a crash can leave the file otherwise than it is, though the
+    /// last sync left it so: it was cut short since, or other data went
+    /// out.
+    fn passedOver(v: *Vfs, ino: InodeId) bool {
+        return v.cutAt(ino) != null or v.startedDiffers(ino) != null;
+    }
+
+    /// The `k`th state that began to be written out, into `buf`; false if
+    /// there are no more.
+    pub fn readStarted(v: *Vfs, ino: InodeId, k: usize, buf: []u8) bool {
+        const started = v.startedSlots(ino, k) orelse return false;
+        @memset(buf, 0);
+        for (started, 0..) |s, p| {
+            const at = p * page_bytes;
+            const n = @min(page_bytes, buf.len - at);
+            @memcpy(buf[at..][0..n], v.pageData(s)[0..n]);
+        }
+        return true;
+    }
+
     fn pagesFor(len_bytes: u64) usize {
         return @intCast((len_bytes + page_bytes - 1) / page_bytes);
     }
@@ -863,6 +1063,11 @@ pub const Vfs = struct {
         const p = slots[idx];
         if (p != 0 and v.page_refs[p] == 1) return p;
         if (limited and v.diskFull(ino, idx, 0)) return error.NoSpaceLeft;
+        if (v.free_pages_len == 0) {
+            // What is only there for a crash makes room.
+            while (v.started_len > 0) v.dropStartedAt(0);
+            if (p != 0 and v.page_refs[p] == 1) return p;
+        }
         const fresh = try v.pageAlloc();
         @memcpy(v.pageData(fresh), v.pageData(p));
         v.pageUnref(p);
@@ -877,6 +1082,7 @@ pub const Vfs = struct {
     fn dataChanged(v: *Vfs, ino: InodeId, from: usize, to: usize) void {
         const i = &v.inodes[ino];
         i.differs = .unknown;
+        i.changes +%= 1;
         if (from >= to) return;
         const none_yet = i.check_from >= i.check_to;
         i.check_from = if (none_yet) @intCast(from) else @min(i.check_from, @as(u32, @intCast(from)));
@@ -886,6 +1092,28 @@ pub const Vfs = struct {
     /// `ino`'s length may have changed, or any of its bytes.
     fn dataReplaced(v: *Vfs, ino: InodeId) void {
         v.dataChanged(ino, 0, std.math.maxInt(u32));
+    }
+
+    /// `ino` gets another length now. The one it has may be what a crash
+    /// leaves: a file emptied and written again is found empty, one that
+    /// `ftruncate` made longer and a write longer still is found as the
+    /// `ftruncate` left it. Seen on ext4 (`docs/power-cut.md`), where a
+    /// change of length by itself is in the journal at once, and a write's
+    /// comes when its data goes out.
+    fn lengthPassed(v: *Vfs, ino: InodeId) void {
+        const i = &v.inodes[ino];
+        const len = i.cur_len_bytes;
+        if (len == i.dur_len_bytes) return;
+        const held = i.passed[0..i.passed_len];
+        if (std.mem.indexOfScalar(u64, held, len) != null) return;
+        if (i.passed_len == i.passed.len) {
+            // The least stays, and the oldest of the others goes.
+            std.mem.copyForwards(u64, i.passed[1 .. i.passed.len - 1], i.passed[2..]);
+            i.passed_len -= 1;
+        }
+        i.passed[i.passed_len] = len;
+        i.passed_len += 1;
+        if (len < i.passed[0]) std.mem.swap(u64, &i.passed[0], &i.passed[i.passed_len - 1]);
     }
 
     /// The current and the durable view of `ino` were made one.
@@ -912,6 +1140,8 @@ pub const Vfs = struct {
         commit_seq: u64,
         txn_start_ns: u64,
         timed_len: u32,
+        bumps: [8]Bump = undefined,
+        bumps_len: u8 = 0,
         devices: [devices_max]Device,
         devices_len: u8,
         resources: ResourceLimits,
@@ -930,6 +1160,9 @@ pub const Vfs = struct {
         inodes: []Inode,
         cur_slots: []u32,
         dur_slots: []u32,
+        started: [started_max]Started,
+        started_len: u8,
+        started_slots: []u32,
         /// Per inode, how many of its page slots are in use (the rest are
         /// zero, as `reset` leaves them): `restore` copies only those.
         slot_counts: []u32,
@@ -946,6 +1179,7 @@ pub const Vfs = struct {
             gpa.free(sn.journal);
             gpa.free(sn.dur_dentries);
             gpa.free(sn.cur_dentries);
+            gpa.free(sn.started_slots);
             gpa.free(sn.dur_slots);
             gpa.free(sn.cur_slots);
             gpa.free(sn.inodes);
@@ -995,6 +1229,8 @@ pub const Vfs = struct {
         errdefer gpa.free(cur_slots);
         const dur_slots = try gpa.dupe(u32, v.dur_slots[0..n_slots]);
         errdefer gpa.free(dur_slots);
+        const started_slots = try gpa.dupe(u32, v.started_slots[0..v.startedEnd()]);
+        errdefer gpa.free(started_slots);
         const cur_dentries = try gpa.dupe(Dentry, v.cur_dentries[0..v.cur_hwm]);
         errdefer gpa.free(cur_dentries);
         const dur_dentries = try gpa.dupe(Dentry, v.dur_dentries[0..v.dur_hwm]);
@@ -1016,6 +1252,8 @@ pub const Vfs = struct {
             .commit_seq = v.commit_seq,
             .txn_start_ns = v.txn_start_ns,
             .timed_len = v.timed_len,
+            .bumps = v.bumps,
+            .bumps_len = v.bumps_len,
             .devices = v.devices,
             .devices_len = v.devices_len,
             .resources = v.resources,
@@ -1032,6 +1270,9 @@ pub const Vfs = struct {
             .inodes = inodes,
             .cur_slots = cur_slots,
             .dur_slots = dur_slots,
+            .started = v.started,
+            .started_len = v.started_len,
+            .started_slots = started_slots,
             .slot_counts = slot_counts,
             .cur_dentries = cur_dentries,
             .dur_dentries = dur_dentries,
@@ -1103,10 +1344,16 @@ pub const Vfs = struct {
         v.commit_seq = sn.commit_seq;
         v.txn_start_ns = sn.txn_start_ns;
         v.timed_len = sn.timed_len;
+        v.started = sn.started;
+        v.started_len = sn.started_len;
+        @memcpy(v.started_slots[0..sn.started_slots.len], sn.started_slots);
+        v.bumps = sn.bumps;
+        v.bumps_len = sn.bumps_len;
         v.devices = sn.devices;
         v.devices_len = sn.devices_len;
         v.resources = sn.resources;
         v.full = sn.full;
+        v.outer_len = 0;
         v.flushed_pages = sn.flushed_pages;
         // A reset filesystem has taken no page, and one compared with the
         // snapshot has taken the same ones: nothing above the snapshot's
@@ -1142,6 +1389,7 @@ pub const Vfs = struct {
         @memset(counts, 0);
         for (v.cur_slots) |p| counts[p] += 1;
         for (v.dur_slots) |p| counts[p] += 1;
+        for (v.started_slots[0..v.startedEnd()]) |p| counts[p] += 1;
         var p: usize = 1;
         while (p < counts.len) : (p += 1) {
             if (counts[p] != v.page_refs[p]) return error.PageRefcountMismatch;
@@ -1200,7 +1448,11 @@ pub const Vfs = struct {
             v.pageUnref(p.*);
             p.* = 0;
         }
+        v.dropStarted(ino);
         v.inodes[ino] = std.mem.zeroes(Inode);
+        // Nobody can reach the file any more; the next with its number is
+        // another.
+        v.outerForget(ino, 0);
     }
 
     fn maybeFree(v: *Vfs, ino: InodeId) void {
@@ -1329,9 +1581,31 @@ pub const Vfs = struct {
     fn findCur(v: *Vfs, parent: InodeId, name: []const u8) ?usize {
         for (v.cur_dentries[0..v.cur_hwm], 0..) |*d, idx| {
             if (!d.used or d.parent != parent) continue;
-            if (v.nameEql(d.nameSlice(), name)) return idx;
+            if (v.nameEql(d.nameSlice(), name)) {
+                v.last_entry = @intCast(idx);
+                return idx;
+            }
         }
-        return v.findShort(parent, name);
+        const short = v.findShort(parent, name) orelse return null;
+        v.last_entry = @intCast(short);
+        return short;
+    }
+
+    /// The name `ino` was reached by, in slot `entry`; if that is not its
+    /// name (any more), the first it has.
+    pub fn nameOf(v: *const Vfs, ino: InodeId, entry: u32) ?struct { parent: InodeId, name: []const u8 } {
+        const all = v.cur_dentries[0..v.cur_hwm];
+        if (entry < all.len and all[entry].used and all[entry].inode == ino) return .{ .parent = all[entry].parent, .name = all[entry].nameSlice() };
+        for (all) |*d| if (d.used and d.inode == ino) return .{ .parent = d.parent, .name = d.nameSlice() };
+        return null;
+    }
+
+    fn told(v: *Vfs, change: NameChange) void {
+        if (v.notify) |n| n.f(n.ctx, v, change);
+    }
+
+    fn toldIfGone(v: *Vfs, ino: InodeId) void {
+        if (v.inodes[ino].cur_links == 0 and v.inodes[ino].open_count == 0) v.told(.{ .what = .gone, .ino = ino });
     }
 
     fn findDur(v: *Vfs, parent: InodeId, name: []const u8) ?usize {
@@ -1557,7 +1831,7 @@ pub const Vfs = struct {
     /// checked. In the journal like a change of names: a power loss may
     /// lose it, `fsync` of the file keeps it and `fdatasync` need not.
     pub fn setAttrs(v: *Vfs, ino: InodeId, attrs: Attrs) void {
-        var op = makeOp(.attrs, ino, ino, "", ino, "", false);
+        var op = v.makeOp(.attrs, ino, ino, "", ino, "", false);
         op.attrs = attrs;
         v.journalAppend(op);
         v.inodes[ino].attrs = attrs;
@@ -1662,12 +1936,13 @@ pub const Vfs = struct {
         return false;
     }
 
-    fn makeOp(kind: OpKind, ino: InodeId, parent: InodeId, name: []const u8, parent2: InodeId, name2: []const u8, replaced: bool) JournalOp {
+    fn makeOp(v: *const Vfs, kind: OpKind, ino: InodeId, parent: InodeId, name: []const u8, parent2: InodeId, name2: []const u8, replaced: bool) JournalOp {
         var op: JournalOp = undefined;
         op.kind = kind;
         op.attrs = .{};
         op.inode = ino;
         op.replaced_existing = replaced;
+        op.changes = v.inodes[ino].changes;
         op.parent = parent;
         op.name_len = @intCast(name.len);
         @memcpy(op.name[0..name.len], name);
@@ -1710,8 +1985,11 @@ pub const Vfs = struct {
             .rename => {
                 const src = v.findDur(op.parent, name) orelse return;
                 const name2 = op.name2[0..op.name2_len];
-                if (op.replaced_existing and v.persona.renameFlushesData()) {
-                    v.syncData(v.dur_dentries[src].inode);
+                // What the file held at the rename. When it was written
+                // to since, none of it: which bytes are the older is not
+                // known here, and losing them loses more.
+                if (op.replaced_existing and v.inodes[op.inode].changes == op.changes) {
+                    if (v.persona.renameFlushesData()) v.syncData(op.inode) else if (v.persona.renameFlushesLength()) v.syncLength(op.inode);
                 }
                 if (v.findDur(op.parent2, name2)) |dst| {
                     if (dst != src) v.durRemove(dst);
@@ -1733,7 +2011,7 @@ pub const Vfs = struct {
     }
 
     /// Applies the first `n` journal ops to the durable namespace.
-    fn commitJournal(v: *Vfs, n: u32) void {
+    pub fn commitJournal(v: *Vfs, n: u32) void {
         assert(n <= v.journal_len);
         // A commit of everything: no inode has a change waiting after it.
         if (n == v.journal_len) {
@@ -1746,6 +2024,8 @@ pub const Vfs = struct {
             v.dropOp(&v.journal[k]);
         }
         v.timed_len -|= n;
+        if (n == v.journal_len) v.bumps_len = 0;
+        for (v.bumps[0..v.bumps_len]) |*b| b.len -|= n;
         const remaining = v.journal_len - n;
         std.mem.copyForwards(JournalOp, v.journal[0..remaining], v.journal[n..v.journal_len]);
         v.journal_len = remaining;
@@ -1779,6 +2059,7 @@ pub const Vfs = struct {
 
     /// `links` counts the dangling symlinks followed to get here.
     fn createFileVia(v: *Vfs, dir: InodeId, path: []const u8, options: CreateOptions, links: u8) Error!InodeId {
+        v.truncated = false;
         const pn = try v.resolveParent(dir, path);
         if (v.findCur(pn.parent, pn.name)) |idx| {
             // NTFS says what is in the way when it is a directory; POSIX
@@ -1804,6 +2085,7 @@ pub const Vfs = struct {
             try v.sharedDir(if (ino == v.cur_dentries[idx].inode) pn.parent else v.last_dir, ino, true);
             try v.need(ino, options.want);
             if (options.truncate) try v.setLength(ino, 0);
+            v.truncated = options.truncate;
             return ino;
         }
         try v.mayCreateIn(pn.parent);
@@ -1830,7 +2112,9 @@ pub const Vfs = struct {
         d.short = v.shortOrdinal(parent, name, slot);
         v.inodes[ino].cur_links += 1;
         v.inodes[parent].mtime_ns = v.now_ns;
-        v.journalAppend(makeOp(.link, ino, parent, name, parent, "", false));
+        v.journalAppend(v.makeOp(.link, ino, parent, name, parent, "", false));
+        v.last_entry = @intCast(slot);
+        v.told(.{ .what = if (v.inodes[ino].cur_links > 1) .linked else .made, .ino = ino, .parent = parent, .name = name });
     }
 
     fn link(v: *Vfs, parent: InodeId, name: []const u8, kind: Kind, mode: u12) Error!InodeId {
@@ -1996,7 +2280,10 @@ pub const Vfs = struct {
             slot.* = want;
         }
         const grew = to.cur_len_bytes < from.cur_len_bytes;
-        if (grew) to.cur_len_bytes = from.cur_len_bytes;
+        if (grew) {
+            v.lengthPassed(dst);
+            to.cur_len_bytes = from.cur_len_bytes;
+        }
         to.mtime_ns = v.now_ns;
         v.touch(dst);
         v.touchData(dst);
@@ -2112,7 +2399,8 @@ pub const Vfs = struct {
         const d = &v.cur_dentries[idx];
         const ino = d.inode;
         const name = d.nameSlice();
-        v.journalAppend(makeOp(.unlink, ino, parent, name, parent, "", false));
+        v.journalAppend(v.makeOp(.unlink, ino, parent, name, parent, "", false));
+        v.told(.{ .what = .removed, .ino = ino, .parent = parent, .name = name, .entry = @intCast(idx) });
         d.used = false;
         v.inodes[ino].cur_links -= 1;
         v.inodes[parent].mtime_ns = v.now_ns;
@@ -2212,8 +2500,10 @@ pub const Vfs = struct {
             if (moves_dir) try v.need(ino, .{ .write = true });
             if (src_busy or (vkind == .dir and v.deviceRoot(victim))) return error.FileBusy;
             if (vkind == .dir and v.hasChildren(victim)) return error.DirNotEmpty;
+            v.told(.{ .what = .moved, .ino = ino, .parent = src.parent, .name = src.name, .new_parent = dst.parent, .new_name = dst.name, .victim = victim, .entry = @intCast(dst_idx) });
             v.cur_dentries[dst_idx].used = false;
             v.inodes[victim].cur_links -= 1;
+            v.toldIfGone(victim);
             // A full journal is committed now and not by the append below,
             // which would take the victim's change for one already out.
             if (v.journal_len == v.journal.len) v.commitJournal(v.journal_len);
@@ -2223,7 +2513,9 @@ pub const Vfs = struct {
             // because the op does not reference it (it is still dur-linked).
             v.maybeFree(victim);
         }
-        v.journalAppend(makeOp(.rename, ino, src.parent, src.name, dst.parent, dst.name, replaced));
+        if (!replaced) v.told(.{ .what = .moved, .ino = ino, .parent = src.parent, .name = src.name, .new_parent = dst.parent, .new_name = dst.name });
+        if (replaced) v.startWrite(ino);
+        v.journalAppend(v.makeOp(.rename, ino, src.parent, src.name, dst.parent, dst.name, replaced));
         const d = &v.cur_dentries[src_idx];
         d.parent = dst.parent;
         d.name_len = @intCast(dst.name.len);
@@ -2279,6 +2571,7 @@ pub const Vfs = struct {
         const i = &v.inodes[ino];
         const grew = offset + done > i.cur_len_bytes;
         const same_tick = if (v.persona.clockTickNs()) |tick| v.now_ns / tick == i.mtime_ns / tick else false;
+        if (grew) v.lengthPassed(ino);
         i.cur_len_bytes = @max(i.cur_len_bytes, offset + done);
         i.mtime_ns = v.now_ns;
         if (grew or !same_tick) v.touch(ino);
@@ -2310,6 +2603,8 @@ pub const Vfs = struct {
             }
         }
         const resized = i.cur_len_bytes != len_bytes;
+        if (resized) v.lengthPassed(ino);
+        if (len_bytes == 0) i.emptied = true;
         i.cur_len_bytes = len_bytes;
         i.mtime_ns = v.now_ns;
         v.touch(ino);
@@ -2331,7 +2626,84 @@ pub const Vfs = struct {
             d.* = c;
         }
         i.dur_len_bytes = i.cur_len_bytes;
+        i.passed_len = 0;
+        v.dropStarted(ino);
         v.dataSame(ino);
+    }
+
+    /// Makes `ino`'s length durable, and none of its data: what is new in
+    /// it is zeros, or what was there.
+    fn syncLength(v: *Vfs, ino: InodeId) void {
+        const i = &v.inodes[ino];
+        if (i.dur_len_bytes == i.cur_len_bytes and i.passed_len == 0) return;
+        // What a truncation since then took is not there any more.
+        v.cutSynced(ino, @min(i.cur_len_bytes, v.cutAt(ino) orelse i.dur_len_bytes));
+        i.dur_len_bytes = i.cur_len_bytes;
+        i.passed_len = 0;
+        v.dataReplaced(ino);
+        // Not a change of the file: a second rename still finds it as it was.
+        i.changes -%= 1;
+    }
+
+    /// The least length a file had since its last sync, if that is less
+    /// than the synced one: what the sync kept past it was given back, and
+    /// a crash that keeps the truncation leaves zeros there or what was
+    /// written since.
+    pub fn cutAt(v: *const Vfs, ino: InodeId) ?u64 {
+        const i = &v.inodes[ino];
+        return if (i.passed_len > 0 and i.passed[0] < i.dur_len_bytes) i.passed[0] else null;
+    }
+
+    /// The durable bytes from `len` on become zeros; not its length.
+    fn cutSynced(v: *Vfs, ino: InodeId, len: u64) void {
+        const i = &v.inodes[ino];
+        if (len >= i.dur_len_bytes) return;
+        const dur = v.durSlots(ino);
+        const in_page: usize = @intCast(len % page_bytes);
+        if (in_page != 0) {
+            const d = &dur[@intCast(len / page_bytes)];
+            if (d.* != 0 and !std.mem.allEqual(u8, v.pageData(d.*)[in_page..], 0)) {
+                const result = if (v.pageAlloc()) |fresh| blk: {
+                    @memcpy(v.pageData(fresh)[0..in_page], v.pageData(d.*)[0..in_page]);
+                    @memset(v.pageData(fresh)[in_page..], 0);
+                    break :blk fresh;
+                } else |_| blk: {
+                    // No page is free: what is there now, all of it.
+                    const c = v.curSlots(ino)[@intCast(len / page_bytes)];
+                    // The same page, as after a crash, and nobody else's: cut
+                    // where it is.
+                    if (c == d.* and v.page_refs[c] == 2) @memset(v.pageData(c)[in_page..], 0);
+                    v.pageRef(c);
+                    break :blk c;
+                };
+                v.pageUnref(d.*);
+                d.* = result;
+            }
+        }
+        for (dur[pagesFor(len)..pagesFor(i.dur_len_bytes)]) |*d| {
+            v.pageUnref(d.*);
+            d.* = 0;
+        }
+    }
+
+    /// Zeros past the durable length in its last page.
+    fn cutTail(v: *Vfs, ino: InodeId) void {
+        const i = &v.inodes[ino];
+        const len = i.dur_len_bytes;
+        i.dur_len_bytes = @as(u64, pagesFor(len)) * page_bytes;
+        v.cutSynced(ino, len);
+        i.dur_len_bytes = len;
+    }
+
+    /// What the last sync left of the file, into `buf`; its length.
+    pub fn readSynced(v: *Vfs, ino: InodeId, buf: []u8) usize {
+        const len: usize = @intCast(@min(v.inodes[ino].dur_len_bytes, buf.len));
+        var at: usize = 0;
+        while (at < len) : (at += page_bytes) {
+            const n = @min(page_bytes, len - at);
+            @memcpy(buf[at..][0..n], v.pageData(v.durSlots(ino)[at / page_bytes])[0..n]);
+        }
+        return len;
     }
 
     /// `fsync`. Commits data, and metadata according to the persona.
@@ -2360,14 +2732,45 @@ pub const Vfs = struct {
         const seq = if (data_only and i.kind == .file) i.data_seq else i.touch_seq;
         const changed = seq == v.commit_seq;
         const own = changed or if (i.kind == .dir) !v.persona.dirSyncNeedsOwnChange() else !v.persona.syncNeedsOwnChange();
+        const allocates = i.kind == .file and v.needsBlocks(ino);
         if (i.kind == .file) v.syncData(ino);
         if (v.persona.fileSyncCommitsJournal()) {
             if (own) {
                 v.commitJournal(v.journal_len);
-            } else if (v.timedNames(ino)) {
+            } else {
                 // Its change went out with the periodic commit, and what
                 // came after did not.
-                v.commitJournal(v.timed_len);
+                var upto = if (v.timedNames(ino)) v.timed_len else 0;
+                // Its change waited when another sync may have committed
+                // it (below): that one did, or this one does.
+                for (v.bumps[0..v.bumps_len]) |b| {
+                    if (seq >= b.seq and seq <= b.last) upto = @max(upto, b.len);
+                }
+                // Nothing to commit is no commit: what waits still waits.
+                if (upto > 0) v.commitJournal(upto);
+            }
+            // Data that needs new blocks or a new length commits after all,
+            // which was seen as well. Whether it did is not known here, so
+            // nothing counts on it, and nothing on what waited before it
+            // to be waiting still.
+            if (!own and allocates) {
+                const seq_now = v.commit_seq;
+                v.commit_seq += 1;
+                // With no new change since the last, the two say the same.
+                if (v.bumps_len > 0 and v.bumps[v.bumps_len - 1].len == v.journal_len) {
+                    v.bumps[v.bumps_len - 1].last = seq_now;
+                    return;
+                }
+                // None is forgotten: a directory's `fsync` would then find
+                // no change of its own and keep nothing. The two oldest
+                // become one, with the more of what they may have kept.
+                if (v.bumps_len == v.bumps.len) {
+                    v.bumps[1].seq = v.bumps[0].seq;
+                    std.mem.copyForwards(Bump, v.bumps[0 .. v.bumps.len - 1], v.bumps[1..]);
+                    v.bumps_len -= 1;
+                }
+                v.bumps[v.bumps_len] = .{ .seq = seq_now, .last = seq_now, .len = v.journal_len };
+                v.bumps_len += 1;
             }
             return;
         }
@@ -2383,6 +2786,16 @@ pub const Vfs = struct {
             if (op.parent == ino or op.parent2 == ino) last = k + 1;
         }
         v.commitJournal(last);
+    }
+
+    /// Whether writing the file out needs a new block or a new length: of
+    /// a write inside what it has on disk it needs neither.
+    fn needsBlocks(v: *Vfs, ino: InodeId) bool {
+        const i = &v.inodes[ino];
+        if (i.cur_len_bytes != i.dur_len_bytes or i.passed_len > 0) return true;
+        const n = pagesFor(i.cur_len_bytes);
+        for (v.curSlots(ino)[0..n], v.durSlots(ino)[0..n]) |c, d| if (c != 0 and d == 0) return true;
+        return false;
     }
 
     /// posix_strict: the changes of the file's own owner and bits go out
@@ -2466,7 +2879,7 @@ pub const Vfs = struct {
 
     pub fn isDirty(v: *Vfs, ino: InodeId) bool {
         const i = &v.inodes[ino];
-        if (i.cur_len_bytes != i.dur_len_bytes) return true;
+        if (i.cur_len_bytes != i.dur_len_bytes or i.passed_len > 0) return true;
         const n = pagesFor(i.cur_len_bytes);
         return !std.mem.eql(u32, v.curSlots(ino)[0..n], v.durSlots(ino)[0..n]);
     }
@@ -2529,6 +2942,7 @@ pub const Vfs = struct {
                 .pos = 0,
                 .readable = readable,
                 .writable = writable,
+                .entry = v.last_entry,
             };
             v.inodes[ino].open_count += 1;
             return v.encodeHandle(@intCast(idx));
@@ -2553,6 +2967,11 @@ pub const Vfs = struct {
         const ino = h.inode;
         h.used = false;
         v.inodes[ino].open_count -= 1;
+        if (h.writable and v.inodes[ino].emptied) {
+            v.inodes[ino].emptied = false;
+            v.startWrite(ino);
+        }
+        v.toldIfGone(ino);
         v.maybeFree(ino);
     }
 
@@ -2570,6 +2989,37 @@ pub const Vfs = struct {
 
     pub fn dentrySlots(v: *const Vfs) usize {
         return v.cur_dentries.len;
+    }
+
+    /// Forgets the outer locks on `ino`, and those that ended by `now_ns`.
+    fn outerForget(v: *Vfs, ino: ?InodeId, now_ns: u64) void {
+        var kept: u8 = 0;
+        for (v.outer[0..v.outer_len]) |l| {
+            if (l.ino == ino or l.until_ns <= now_ns) continue;
+            v.outer[kept] = l;
+            kept += 1;
+        }
+        v.outer_len = kept;
+    }
+
+    /// Another program has a lock on `ino` until then. Null: there is no
+    /// room for one more.
+    pub fn outerAdd(v: *Vfs, lock: OuterLock, now_ns: u64) ?void {
+        v.outerForget(null, now_ns);
+        if (v.outer_len == outer_max) return null;
+        v.outer[v.outer_len] = lock;
+        v.outer_len += 1;
+    }
+
+    /// Until when an outer lock on `ino` is in the way of one of this kind
+    /// (`maxInt`: for ever); null: none is.
+    pub fn outerBlocks(v: *const Vfs, ino: InodeId, exclusive: bool, now_ns: u64) ?u64 {
+        var until: ?u64 = null;
+        for (v.outer[0..v.outer_len]) |*l| {
+            if (l.ino != ino or l.until_ns <= now_ns or !(exclusive or l.exclusive)) continue;
+            until = @max(until orelse 0, l.until_ns);
+        }
+        return until;
     }
 
     /// True if a handle other than `value` holds a lock on the same inode
@@ -2643,18 +3093,44 @@ pub const Vfs = struct {
             const kept = i.cur_links > 0 and !r.data_names_kept;
             if (!lost and !kept) continue;
             const ino: InodeId = @intCast(idx);
-            if (!v.dataDiffers(ino)) continue;
+            if (!v.dataDiffers(ino) and !v.passedOver(ino)) continue;
             if (lost) r.data_names_lost = true;
-            if (kept and !v.flushedByRename(ino)) r.data_names_kept = true;
+            if (kept and !v.flushedByRename(ino) and !(v.lengthFlushedByRename(ino) and !v.bytesDiffer(ino) and v.startedDiffers(ino) == null)) r.data_names_kept = true;
         }
         return r;
     }
 
     /// Whether committing the journal writes this file's data out.
     fn flushedByRename(v: *const Vfs, ino: InodeId) bool {
-        if (!v.persona.renameFlushesData()) return false;
+        return v.persona.renameFlushesData() and v.replacesUnchanged(ino);
+    }
+
+    /// Whether it writes this file's length out.
+    fn lengthFlushedByRename(v: *const Vfs, ino: InodeId) bool {
+        return v.persona.renameFlushesLength() and v.replacesUnchanged(ino);
+    }
+
+    /// Whether the file, with only its length written out, holds other
+    /// bytes than it does now.
+    fn bytesDiffer(v: *Vfs, ino: InodeId) bool {
+        const i = &v.inodes[ino];
+        const cut = @min(i.cur_len_bytes, v.cutAt(ino) orelse i.dur_len_bytes);
+        for (0..pagesFor(i.cur_len_bytes)) |p| {
+            const from = @as(u64, p) * page_bytes;
+            const len: usize = @intCast(@min(page_bytes, i.cur_len_bytes - from));
+            const kept: usize = @intCast(std.math.clamp(cut -| from, 0, len));
+            const c = v.pageData(v.curSlots(ino)[p]);
+            const o = v.pageData(v.durSlots(ino)[p]);
+            if (!std.mem.eql(u8, c[0..kept], o[0..kept]) or !std.mem.allEqual(u8, c[kept..len], 0)) return true;
+        }
+        return false;
+    }
+
+    /// A rename of the file over another waits, and it has not changed
+    /// since.
+    fn replacesUnchanged(v: *const Vfs, ino: InodeId) bool {
         for (v.journal[0..v.journal_len]) |*op| {
-            if (op.kind == .rename and op.replaced_existing and op.inode == ino) return true;
+            if (op.kind == .rename and op.replaced_existing and op.inode == ino and op.changes == v.inodes[ino].changes) return true;
         }
         return false;
     }
@@ -2719,6 +3195,8 @@ pub const Vfs = struct {
                 }
             },
             .power_loss => {
+                // The other programs are gone too.
+                v.outer_len = 0;
                 // 1. Metadata.
                 if (metadata_loss) report.names_at_risk = v.journal_len;
                 if (!metadata_loss) {
@@ -2763,6 +3241,8 @@ pub const Vfs = struct {
         v.commit_seq += 1;
         v.txn_start_ns = no_txn;
         v.timed_len = 0;
+        v.bumps_len = 0;
+        for (v.inodes) |*i| i.emptied = false;
         return report;
     }
 
@@ -2777,6 +3257,29 @@ pub const Vfs = struct {
         return lose;
     }
 
+    /// The `k`th length a crash can leave a file whose newest one is lost:
+    /// the synced one, one it had since, or, where a write made it longer,
+    /// as many whole pages as had gone out. Null: no more.
+    pub fn olderLength(v: *const Vfs, ino: InodeId, k: usize) ?u64 {
+        const i = &v.inodes[ino];
+        if (k == 0) return i.dur_len_bytes;
+        const passed = i.passed[0..i.passed_len];
+        if (k <= passed.len) return passed[k - 1];
+        const least = if (passed.len > 0) @min(passed[0], i.dur_len_bytes) else i.dur_len_bytes;
+        const end = (least / page_bytes + k - passed.len) * page_bytes;
+        return if (end < i.cur_len_bytes) end else null;
+    }
+
+    /// Draws only when there is a choice.
+    fn lengthLeft(v: *const Vfs, ino: InodeId, d: *decide.Decider, keep: Keep) u64 {
+        const i = &v.inodes[ino];
+        var n: usize = i.passed_len + @as(usize, @intCast(i.cur_len_bytes / page_bytes)) + 1;
+        while (v.olderLength(ino, n - 1) == null) n -= 1;
+        if (keep != .drawn) return v.cutAt(ino) orelse i.dur_len_bytes;
+        if (n == 1) return i.dur_len_bytes;
+        return v.olderLength(ino, @intCast(d.uniform(.crash, n))).?;
+    }
+
     /// Decides what survives of an unsynced file. Returns true if the result
     /// mixes old and new contents.
     fn tearInode(v: *Vfs, ino: InodeId, d: *decide.Decider, torn_writes: bool, keep: Keep, report: *CrashReport) bool {
@@ -2784,15 +3287,55 @@ pub const Vfs = struct {
         // The names are settled: the durable ones are what is left.
         const named = i.dur_links > 0;
         if (!torn_writes) {
-            if (!losesData(d, keep, report, named and v.dataDiffers(ino))) v.syncData(ino);
+            if (!losesData(d, keep, report, named and (v.passedOver(ino) or v.dataDiffers(ino)))) {
+                v.syncData(ino);
+            } else if (i.started > 0 and (if (keep == .drawn) d.boolean(.crash) else !v.dataDiffers(ino) and v.cutAt(ino) == null)) {
+                // What had gone out before it was written again.
+                const n = pagesFor(@max(i.cur_len_bytes, i.dur_len_bytes));
+                const started = v.startedSlots(ino, if (keep == .drawn) @intCast(d.uniform(.crash, i.started)) else v.startedDiffers(ino) orelse 0).?;
+                const len = @min(i.cur_len_bytes, started.len * page_bytes);
+                // None past the length: a file made longer later would show it.
+                for (v.durSlots(ino)[0..@max(n, started.len)], 0..) |*p, k| {
+                    const s = if (k < started.len and k < pagesFor(len)) started[k] else 0;
+                    v.pageRef(s);
+                    v.pageUnref(p.*);
+                    p.* = s;
+                }
+                i.dur_len_bytes = len;
+                // First, for the pages that it gives back.
+                v.resetCurToDur(ino);
+                v.cutTail(ino);
+            } else if (v.cutAt(ino)) |len| if (keep != .drawn or d.boolean(.crash)) {
+                // Cut short, and what was written after that lost. Of the
+                // other lengths it is not known which bytes went with them.
+                v.resetCurToDur(ino);
+                v.cutSynced(ino, len);
+                i.dur_len_bytes = len;
+            };
             v.resetCurToDur(ino);
             return false;
         }
-        const new_len = if (!losesData(d, keep, report, named and i.cur_len_bytes != i.dur_len_bytes)) i.cur_len_bytes else i.dur_len_bytes;
+        const new_len = if (!losesData(d, keep, report, named and (v.cutAt(ino) != null or i.cur_len_bytes != i.dur_len_bytes))) i.cur_len_bytes else v.lengthLeft(ino, d, keep);
         const old_len = i.dur_len_bytes;
+        // What the last sync kept past the least length since: there, or
+        // gone with the truncation.
+        const old_end = if (v.cutAt(ino)) |len| (if (keep == .drawn and new_len > len and d.boolean(.crash)) len else old_len) else old_len;
+        // Where data is lost, what is there: the synced state (0), one that
+        // had gone out before the file was written again, or by sectors
+        // any of them.
+        const states: usize = @as(usize, i.started) + 1;
+        const older: usize = if (states == 1)
+            0
+        else if (keep == .drawn)
+            @intCast(d.uniform(.crash, states + 1))
+        else if (v.cutAt(ino) == null and !v.dataDiffers(ino))
+            (if (v.startedDiffers(ino)) |k| k + 1 else 0)
+        else
+            0;
         const cur = v.curSlots(ino);
         const dur = v.durSlots(ino);
-        const n = @max(pagesFor(i.cur_len_bytes), pagesFor(i.dur_len_bytes));
+        var n = @max(pagesFor(i.cur_len_bytes), pagesFor(i.dur_len_bytes));
+        for (0..i.started) |k| n = @max(n, v.startedSlots(ino, k).?.len);
         const keep_pages = pagesFor(new_len);
         var mixed = false;
         var p: usize = 0;
@@ -2811,24 +3354,30 @@ pub const Vfs = struct {
                 while (s < sectors_per_page) : (s += 1) {
                     const off = s * sector_bytes;
                     const abs: u64 = @as(u64, p) * page_bytes + off;
-                    const differs = named and c != o and abs < new_len and blk: {
+                    var old: [sector_bytes]u8 = @splat(0);
+                    const from: usize = if (older < states) older else @intCast(d.uniform(.crash, states));
+                    const same = c == o and from == 0;
+                    if (from == 0) {
+                        const old_n: usize = @intCast(@min(sector_bytes, old_end -| abs));
+                        @memcpy(old[0..old_n], v.pageData(o)[off..][0..old_n]);
+                    } else {
+                        const started = v.startedSlots(ino, from - 1).?;
+                        if (p < started.len) @memcpy(&old, v.pageData(started[p])[off..][0..sector_bytes]);
+                    }
+                    const differs = named and !same and abs < new_len and blk: {
                         const len: usize = @intCast(@min(sector_bytes, new_len - abs));
-                        const new = v.pageData(c)[off..][0..len];
-                        break :blk if (abs < old_len) !std.mem.eql(u8, new, v.pageData(o)[off..][0..len]) else !std.mem.allEqual(u8, new, 0);
+                        break :blk !std.mem.eql(u8, v.pageData(c)[off..][0..len], old[0..len]);
                     };
-                    const take_new = c == o or !losesData(d, keep, report, differs);
+                    const take_new = same or !losesData(d, keep, report, differs);
                     if (take_new) {
                         @memcpy(buf[off..][0..sector_bytes], v.pageData(c)[off..][0..sector_bytes]);
                         any_new = true;
-                    } else if (abs < old_len) {
-                        @memcpy(buf[off..][0..sector_bytes], v.pageData(o)[off..][0..sector_bytes]);
-                        any_old = true;
                     } else {
-                        @memset(buf[off..][0..sector_bytes], 0);
+                        @memcpy(buf[off..][0..sector_bytes], &old);
                         any_old = true;
                     }
                 }
-                if (any_new and any_old and c != o) mixed = true;
+                if (any_new and any_old) mixed = true;
                 // Zero everything at or beyond the surviving length.
                 const page_start: u64 = @as(u64, p) * page_bytes;
                 if (new_len < page_start + page_bytes) {
@@ -2846,7 +3395,16 @@ pub const Vfs = struct {
                     result = fresh;
                     fresh_page = true;
                 } else |_| {
-                    result = o; // pool exhausted: the new data is lost
+                    // No page is free. One that only this file has is about
+                    // to be given back: it is used again. Else the new data
+                    // is lost.
+                    result = o;
+                    for ([_]u32{ c, o }) |own| {
+                        if (own == 0 or v.page_refs[own] != @as(u16, if (c == o) 2 else 1)) continue;
+                        @memcpy(v.pageData(own), buf);
+                        result = own;
+                        break;
+                    }
                 }
             }
             // Install `result` into both views. Take the new references before
@@ -2861,6 +3419,8 @@ pub const Vfs = struct {
         }
         i.cur_len_bytes = new_len;
         i.dur_len_bytes = new_len;
+        i.passed_len = 0;
+        v.dropStarted(ino);
         v.dataSame(ino);
         return mixed;
     }
@@ -2877,6 +3437,8 @@ pub const Vfs = struct {
             c.* = dp;
         }
         i.cur_len_bytes = i.dur_len_bytes;
+        i.passed_len = 0;
+        v.dropStarted(ino);
         v.dataSame(ino);
     }
 
@@ -3248,11 +3810,12 @@ test "unsynced create can vanish on power loss" {
     try testing.expect(vanished and survived);
 }
 
-test "xfs rename over without fsync may lose data; ext4 auto_da_alloc keeps it" {
+test "rename over without fsync: XFS may lose data and length, ext4 the data, ZFS neither" {
     var xfs_lost = false;
+    var ext4_zeros = false;
     var seed: u64 = 0;
     while (seed < 32) : (seed += 1) {
-        inline for (.{ Persona.linux_xfs, Persona.linux_ext4 }) |persona| {
+        inline for (.{ Persona.linux_xfs, Persona.linux_ext4, Persona.freebsd_zfs }) |persona| {
             var v = try testVfs(persona);
             defer v.deinit();
             var d = decide.Decider.init(seed);
@@ -3267,8 +3830,12 @@ test "xfs rename over without fsync may lose data; ext4 auto_da_alloc keeps it" 
             const f = try v.lookup(root_inode, "config");
             var buf: [32]u8 = undefined;
             const got = readAll(&v, f, &buf);
-            if (persona == .linux_ext4) {
+            if (persona == .freebsd_zfs) {
                 try testing.expectEqualStrings("new-config", got);
+            } else if (persona == .linux_ext4) {
+                // Never empty, as it can be on XFS.
+                try testing.expectEqual(@as(usize, 10), got.len);
+                if (std.mem.allEqual(u8, got, 0)) ext4_zeros = true else try testing.expectEqualStrings("new-config", got);
             } else if (!std.mem.eql(u8, got, "new-config")) {
                 xfs_lost = true;
             }
@@ -3614,6 +4181,117 @@ test "fdatasync of a file commits a waiting unlink only for the file's creation 
     }
 }
 
+test "a power loss can leave a length the file had in between: emptied, made longer, or cut at a page" {
+    const Case = enum { emptied, extended, appended };
+    for (std.enums.values(Persona)) |persona| {
+        for (std.enums.values(Case)) |case| {
+            for ([_]bool{ true, false }) |torn| {
+                var lengths: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+                defer lengths.deinit(testing.allocator);
+                for (0..64) |seed| {
+                    var v = try testVfs(persona);
+                    defer v.deinit();
+                    var d = decide.Decider.init(seed);
+                    const f = try v.createFile(root_inode, "f", .{});
+                    _ = try v.write(f, 0, "0123456789");
+                    v.sync(f);
+                    v.sync(root_inode);
+                    switch (case) {
+                        .emptied => {
+                            try v.setLength(f, 0);
+                            _ = try v.write(f, 0, "new");
+                        },
+                        .extended => {
+                            try v.setLength(f, 500);
+                            _ = try v.write(f, 0, &@as([600]u8, @splat('n')));
+                        },
+                        .appended => _ = try v.write(f, 10, &@as([5000]u8, @splat('n'))),
+                    }
+                    try testing.expect(v.isDirty(f));
+                    _ = v.crash(.power_loss, &d, torn, true);
+                    try lengths.put(testing.allocator, v.inode(f).cur_len_bytes, {});
+                    try testing.expect(!v.isDirty(f));
+                    try v.checkPageConservation();
+                }
+                const between: u64 = switch (case) {
+                    .emptied => 0,
+                    .extended => 500,
+                    .appended => page_bytes,
+                };
+                // Without tears, all that is known is that an empty file
+                // holds nothing.
+                const can = torn and !persona.atomicWrites() or case == .emptied;
+                try testing.expectEqual(can, lengths.contains(between));
+                try testing.expect(lengths.contains(10));
+                try testing.expectEqual(@as(usize, if (can) 3 else 2), lengths.count());
+            }
+        }
+    }
+}
+
+test "of many lengths since the last sync, the least and the newest are kept, and a sync forgets them" {
+    var v = try testVfs(.linux_ext4);
+    defer v.deinit();
+    const f = try v.createFile(root_inode, "f", .{});
+    _ = try v.write(f, 0, "0123456789");
+    v.sync(f);
+    for ([_]u64{ 20, 5, 30, 40, 50, 60, 20, 70, 80, 90, 100, 110 }) |len| try v.setLength(f, len);
+    const i = v.inode(f);
+    try testing.expectEqual(@as(u64, 5), i.passed[0]);
+    try testing.expectEqualSlices(u64, &.{ 40, 50, 60, 70, 80, 90, 100 }, i.passed[1..i.passed_len]);
+    v.sync(f);
+    try testing.expectEqual(@as(?u64, 110), v.olderLength(f, 0));
+    try testing.expectEqual(@as(?u64, null), v.olderLength(f, 1));
+}
+
+test "ext4: a rename over a file brings the length it had, not one that came after" {
+    for ([_]bool{ false, true }) |written_after| {
+        var lost = false;
+        for (0..64) |seed| {
+            var v = try testVfs(.linux_ext4);
+            defer v.deinit();
+            var d = decide.Decider.init(seed);
+            const old = try v.createFile(root_inode, "f", .{});
+            v.sync(old);
+            const tmp = try v.createFile(root_inode, "tmp", .{});
+            _ = try v.write(tmp, 0, "new");
+            try v.rename(root_inode, "tmp", root_inode, "f");
+            if (written_after) _ = try v.write(tmp, 3, " and more");
+            v.sync(root_inode);
+            _ = v.crash(.power_loss, &d, true, true);
+            var buf: [16]u8 = undefined;
+            const got = readAll(&v, try v.lookup(root_inode, "f"), &buf);
+            if (!written_after) try testing.expect(std.mem.eql(u8, got, "new") or std.mem.eql(u8, got, "\x00\x00\x00"));
+            if (got.len == 0) lost = true;
+        }
+        try testing.expectEqual(written_after, lost);
+    }
+}
+
+test "ext4: an fsync that may have committed leaves nothing for the next one to commit" {
+    // Seen: b's name, made after the first of them, is lost though c was
+    // synced since, c having had nothing left to write.
+    var lost = false;
+    for (0..32) |seed| {
+        var v = try testVfs(.linux_ext4);
+        defer v.deinit();
+        var d = decide.Decider.init(seed);
+        const c = try v.createFile(root_inode, "a", .{});
+        v.sync(c);
+        _ = try v.write(c, 0, "data");
+        v.sync(root_inode);
+        try v.rename(root_inode, "a", root_inode, "c");
+        v.dataSync(c);
+        _ = try v.createFile(root_inode, "b", .{});
+        v.sync(c);
+        // Its own name is there all the same.
+        _ = v.crash(.power_loss, &d, true, true);
+        try testing.expectEqual(c, try v.lookup(root_inode, "c"));
+        if (std.meta.isError(v.lookup(root_inode, "b"))) lost = true;
+    }
+    try testing.expect(lost);
+}
+
 test "a snapshot given up at once leaves the pages as they were" {
     var v = try testVfs(.linux_ext4);
     defer v.deinit();
@@ -3923,13 +4601,22 @@ fn checkDiffers(v: *Vfs, seen: *[2]u32, risks: *[8]u32) !void {
     for (v.inodes, 0..) |*i, idx| {
         if (i.kind != .file) continue;
         const ino: InodeId = @intCast(idx);
-        const differs = i.cur_len_bytes != i.dur_len_bytes or for (0..Vfs.pagesFor(i.cur_len_bytes)) |p| {
+        const bytes = for (0..Vfs.pagesFor(i.cur_len_bytes)) |p| {
             if (v.pageDiffers(ino, p)) break true;
+        } else false;
+        const cut = v.passedOver(ino);
+        const differs = bytes or cut or i.cur_len_bytes != i.dur_len_bytes;
+        // With the length written out: what was synced, up to the least
+        // length since, then zeros.
+        const zeroed = for (0..@intCast(i.cur_len_bytes)) |at| {
+            const kept = at < i.dur_len_bytes and (i.passed_len == 0 or at < i.passed[0] or i.passed[0] >= i.dur_len_bytes);
+            const was = if (kept) v.pageData(v.durSlots(ino)[at / page_bytes])[at % page_bytes] else 0;
+            if (v.pageData(v.curSlots(ino)[at / page_bytes])[at % page_bytes] != was) break true;
         } else false;
         seen[@intFromBool(differs)] += 1;
         if (!differs) continue;
         if (i.dur_links > 0) want.data_names_lost = true;
-        if (i.cur_links > 0 and !v.flushedByRename(ino)) want.data_names_kept = true;
+        if (i.cur_links > 0 and !v.flushedByRename(ino) and (zeroed or v.startedDiffers(ino) != null or !v.lengthFlushedByRename(ino))) want.data_names_kept = true;
     }
     // First, so that it finds the answers as the operations left them.
     try testing.expectEqual(want, v.atRisk(true));
@@ -4095,7 +4782,7 @@ test "crash: atRisk looks on for data lost with the names after it found data lo
     try testing.expectEqual(Vfs.Risk{ .names = true, .data_names_kept = true, .data_names_lost = true }, v.atRisk(true));
     // The other way round: the file on disk first, its data not at risk
     // with the names kept, since the rename writes it out.
-    var w = try testVfs(.linux_ext4);
+    var w = try testVfs(.freebsd_zfs);
     defer w.deinit();
     const d = try w.createFile(root_inode, "d", .{});
     _ = try w.createFile(root_inode, "e", .{});

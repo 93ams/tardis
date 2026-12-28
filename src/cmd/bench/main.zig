@@ -5,6 +5,7 @@
 //! to compare changes on one machine and to keep the §10 targets honest.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tardis = @import("tardis");
 const Io = std.Io;
 const Env = tardis.Env;
@@ -129,7 +130,7 @@ fn nowNs(io: Io) i96 {
 
 fn campaign(gpa: std.mem.Allocator, io: Io, comptime name: []const u8, comptime body: fn (*Env) anyerror!void, iterations: u32, workers: u32, unit_per_run: u64, comptime unit: []const u8) !void {
     const t0 = nowNs(io);
-    try tardis.check(gpa, body, .{ .iterations = iterations, .determinism_check_every = 0, .workers = workers });
+    try tardis.check(gpa, body, .{ .iterations = iterations, .determinism_check_every = 0, .workers = workers, .full_speed = true });
     const elapsed: u64 = @intCast(nowNs(io) - t0);
     const runs_per_s = @as(u64, iterations) * std.time.ns_per_s / @max(elapsed, 1);
     const per_unit = elapsed / @max(@as(u64, iterations) * unit_per_run, 1);
@@ -145,6 +146,10 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("TARDIS_BENCH_SOLO") != null) {
         return campaign(gpa, io, "file: write+sync+read+power loss", fileBody, 60_000, 1, 1, "run");
     }
+    // TARDIS_BENCH_SCALE=<iterations>: runs a second for each number of
+    // workers, on campaigns that allocate, switch and copy in different
+    // proportions.
+    if (init.environ_map.get("TARDIS_BENCH_SCALE")) |n| return scale(gpa, io, try std.fmt.parseInt(u32, n, 10));
     std.debug.print("TARDIS benchmarks (host wall-clock time; compare on one machine)\n\n", .{});
     try campaign(gpa, io, "empty body", emptyBody, 20_000, 1, 1, "run");
     try campaign(gpa, io, "file: write+sync+read+power loss", fileBody, 5_000, 1, 1, "run");
@@ -169,6 +174,42 @@ pub fn main(init: std.process.Init) !void {
     try guidedLock(gpa, io);
     try exhaustiveVote(gpa, io);
     try warmStarts(gpa, io);
+}
+
+fn scale(gpa: std.mem.Allocator, io: Io, iterations: u32) !void {
+    const cpus: u32 = @intCast(std.Thread.getCpuCount() catch 1);
+    std.debug.print("campaigns on several workers ({d} CPUs):\n", .{cpus});
+    for ([_]u32{ 1, 2, 4, 8, 12, 16, 20, 32, 64 }) |workers| {
+        if (workers > cpus) break;
+        try campaign(gpa, io, "empty body", emptyBody, iterations, workers, 1, "run");
+        try campaign(gpa, io, "file: write+sync+read+power loss", fileBody, iterations, workers, 1, "run");
+        try campaign(gpa, io, "scheduler: 2 tasks x 1000 sleeps", schedulerBody, @max(iterations / 20, 1), workers, 2 * sleeps_per_task, "sleep");
+        try campaign(gpa, io, "net: loopback echo", netBody, iterations, workers, 1, "run");
+        // On processes: `zig build bench -Dlibc`.
+        if (comptime tardis.syscall_mode_supported and builtin.link_libc) {
+            if (tardis.syscallModeAvailable()) try cCampaign(gpa, io, @max(iterations / 4, 1), workers);
+        }
+    }
+}
+
+/// A C program's file, through its library and system calls.
+fn cBody(env: *Env) !void {
+    const c = std.c;
+    const f = c.fopen("f", "w") orelse return error.NoFile;
+    const line = "a line of text\n";
+    for (0..100) |_| if (c.fwrite(line, 1, line.len, f) != line.len) return error.Short;
+    if (c.fclose(f) != 0) return error.NotClosed;
+    const back = c.fopen("f", "r") orelse return error.NoFile;
+    defer _ = c.fclose(back);
+    var buf: [2000]u8 = undefined;
+    try env.always("read back", c.fread(&buf, 1, buf.len, back) == 100 * line.len);
+}
+
+fn cCampaign(gpa: std.mem.Allocator, io: Io, iterations: u32, workers: u32) !void {
+    const t0 = nowNs(io);
+    try tardis.check(gpa, cBody, .{ .iterations = iterations, .determinism_check_every = 0, .workers = workers, .mode = .syscalls, .limits = .{ .fiber_stack_bytes = 1024 * 1024 } });
+    const elapsed: u64 = @intCast(nowNs(io) - t0);
+    std.debug.print("{s: <34} workers={d: <3} {d: >9} runs/s   {d: >7} ns/run\n", .{ "C: stdio, on processes", workers, @as(u64, iterations) * std.time.ns_per_s / @max(elapsed, 1), elapsed / iterations });
 }
 
 /// Three nodes each send a vote to the other two over lossy UDP and wait

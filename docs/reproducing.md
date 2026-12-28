@@ -263,8 +263,8 @@ Limits of this:
   check uploads nothing useful, and a failure in the bug benchmark, the
   API reference or the benchmarks, which run after the upload step,
   uploads nothing.
-- A trace file holds the last 64 events of its run unless the check
-  raised `limits.trace_ring_len`. Tests that print a failure report on
+- A trace file, and the page beside it, hold the last 4,096 events of
+  their run unless the check raised `limits.trace_ring_len`. Tests that print a failure report on
   purpose and pass leave trace files too; they are uploaded with the
   rest when another test fails. Only `test.yml` sets `TARDIS_TRACE_DIR`.
 - The artifact step in `test.yml` and the whole of `campaign.yml` have not

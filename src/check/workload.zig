@@ -62,6 +62,7 @@ pub fn run(env: *Env, comptime Model: type, system: anytype, options: Options) !
     if (options.crashes_max > 0 and !can_crash) @panic("tardis: a workload with crashes needs a model with fn crash and a system with fn restart");
 
     const s = env.sim;
+    s.orderUnknown();
     var w: W = .{
         .env = env,
         .system = system,

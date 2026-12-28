@@ -47,6 +47,8 @@ const block: u8 = 1;
 
 threadlocal var selector: u8 = allow;
 threadlocal var armed = false;
+/// The process that armed. A fork of it is another, and has no trap.
+threadlocal var armed_in: i32 = 0;
 threadlocal var stray_count: u32 = 0;
 threadlocal var stray_first: u64 = 0;
 /// The first stray call's first three arguments, when they are known:
@@ -174,7 +176,10 @@ pub fn startsThreadOrProcess(number: u64) bool {
     };
 }
 
+/// The kernel's own answer. The numbers are those of x86_64: on another
+/// processor nothing is called, and there is no such call (`ENOSYS`).
 pub fn raw6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) u64 {
+    if (comptime builtin.cpu.arch != .x86_64) return @bitCast(@as(i64, -38));
     return asm volatile ("syscall"
         : [ret] "={rax}" (-> u64),
         : [number] "{rax}" (number),
@@ -779,7 +784,7 @@ const pr_set_syscall_user_dispatch = 59;
 
 /// Makes the thread ready to trap. False if the kernel cannot.
 fn arm() bool {
-    if (armed) return true;
+    if (armed and armed_in == processId()) return true;
     if (!handler_installed.load(.acquire)) {
         const act: KernelSigaction = .{
             .handler = handlerAddress(&onSigsys),
@@ -797,7 +802,42 @@ fn arm() bool {
     const code = baseCode();
     if (code != 0) fs_home = readBase(code, read_fs);
     armed = true;
+    armed_in = processId();
     return true;
+}
+
+/// This process is a fork of the one that armed: the kernel does not give
+/// a child the parent's trap.
+pub fn forked() void {
+    if (supported) armed = false;
+}
+
+pub fn processId() i32 {
+    return @intCast(raw6(39, 0, 0, 0, 0, 0, 0));
+}
+
+/// The threads of this process; 0 if that cannot be told.
+pub fn threadCount() u32 {
+    if (!supported) return 0;
+    const path = "/proc/self/status";
+    const fd = raw6(2, @intFromPtr(path), 0, 0, 0, 0, 0);
+    if (@as(i64, @bitCast(fd)) < 0) return 0;
+    defer _ = raw6(3, fd, 0, 0, 0, 0, 0);
+    var buf: [4096]u8 = undefined;
+    const n = raw6(0, fd, @intFromPtr(&buf), buf.len, 0, 0, 0);
+    if (@as(i64, @bitCast(n)) <= 0) return 0;
+    const key = "\nThreads:\t";
+    const at = (std.mem.indexOf(u8, buf[0..n], key) orelse return 0) + key.len;
+    const newline = std.mem.indexOfScalarPos(u8, buf[0..n], at, '\n') orelse return 0;
+    return std.fmt.parseInt(u32, buf[at..newline], 10) catch 0;
+}
+
+/// The kernel kills this process, a fork of `parent`, when that one ends.
+pub fn endWithParent(parent: i32) void {
+    if (!supported) return;
+    _ = raw6(157, 1, 9, 0, 0, 0, 0); // PR_SET_PDEATHSIG, SIGKILL
+    // It ended before that.
+    if (raw6(110, 0, 0, 0, 0, 0, 0) != @as(u64, @intCast(parent))) _ = raw6(231, 1, 0, 0, 0, 0, 0);
 }
 
 /// A run starts: from here on the thread's system calls are trapped.

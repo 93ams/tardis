@@ -1,0 +1,23 @@
+[package]
+name = "tardis_trials"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+tempfile = { version = "=3.27.0", default-features = false }
+# For its seed: `tempfile` names its files with it, and it keeps its state
+# from one run to the next.
+fastrand = "2"
+redis = { version = "=1.7.1", default-features = false }
+hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

@@ -348,7 +348,7 @@ const raw = struct {
             .aarch64 => {
                 var old: Whole = undefined;
                 var failed: u32 = undefined;
-                const want: Whole = @as(std.meta.Int(.unsigned, @bitSizeOf(T)), @bitCast(expected));
+                const want: Whole = @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(expected));
                 switch (@sizeOf(T)) {
                     1 => asm volatile (
                         \\1: ldaxrb %[r:w], [%[p]]

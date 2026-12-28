@@ -135,9 +135,22 @@ A C library's locks work between tasks: a wait for a `pthread` mutex is a
 `futex` call, which blocks the task and not the thread.
 
 They do not work between simulators: the library keeps one set of locks
-and statics for the process. So in system-call mode a program that links
-libc runs its campaign on one thread, whatever `Options.workers` says.
-(`Options.fork` has no effect in that mode.)
+and statics for the process. So in system-call mode the campaign of a
+program that links libc runs on `Options.workers` processes, not threads.
+Each is a fork of the test as the campaign begins:
+
+- The failure reported, its token and the `sometimes` counts are those of
+  one worker.
+- What the body writes to the test's own variables stays in the process
+  that ran it. A test that collects something that way needs one worker.
+- A run that ends its process (the library's own fault, an `abort`) is
+  found by its iteration and run again in the test's process, which ends
+  the same way, with the usual lines saying which run it was. The worker's
+  own message may be printed before that.
+- With the security layer attached, and for directed and branching
+  exploration, there is one worker.
+
+(`Options.fork` has no effect in this mode.)
 
 There are two ways to run the library from more than one place at once.
 

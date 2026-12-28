@@ -44,6 +44,8 @@ any bug.
 | `replica` | replica left behind by a partition | `always` | 20/20 | 20/20 | 20/20 |
 | `workload_kv` | a deletion undone by a restart | `tardis.lin` | 15/20 | 20/20 | 20/20 |
 | `rolling_upgrade` | a new version that misreads an old one | `always` | 18/20 | 20/20 | 20/20 |
+| `http_retry` | a retry of something that was done | `always` | 20/20 | 20/20 | 20/20 |
+| `object_lock` | a retry refused since the first try worked | `always` | 12/20 | 20/20 | 20/20 |
 
 Measured on Windows at revision 87. `syscall_rename` (system-call mode,
 Linux on x86_64) is not in this run; its bug is caught by `always`.
@@ -275,6 +277,8 @@ the network's latency are drawn in every column too.
 | `replica` | a partition | yes | yes | yes | yes | not shrunk |
 | `workload_kv` |  | yes | yes | yes | yes | 496 -> 7 decisions |
 | `rolling_upgrade` |  | yes | yes | yes | yes | 532 -> 1 decisions |
+| `http_retry` |  | yes | yes | yes | yes | 122 -> 2 decisions |
+| `object_lock` |  | yes | yes | yes | yes | 285 -> 2 decisions |
 
 Measured on Windows at revision 89. `syscall_rename` (system-call mode,
 Linux on x86_64) is not in this run.
@@ -371,6 +375,8 @@ correct program.
 | `replica` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
 | `workload_kv` | 15/20 | 20/20 | 15/20 | 20/20 | 15/20 | 20/20 | 15/20 | 20/20 | passes |
 | `rolling_upgrade` | 18/20 | 20/20 | 18/20 | 20/20 | 18/20 | 20/20 | 18/20 | 20/20 | passes |
+| `http_retry` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
+| `object_lock` | 12/20 | 20/20 | 11/20 | 20/20 | 11/20 | 20/20 | 11/20 | 20/20 | passes |
 | `(one long stretch)` | 0/20 | 1/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | |
 | `(many short stretches)` | 20/20 | 20/20 | 0/20 | 0/20 | 0/20 | 0/20 | 0/20 | 0/20 | |
 
@@ -487,7 +493,7 @@ delete, rename or file lock.
 |---|---|---|---|
 | `dir_sync` | 2 | 2 | |
 | `id_reuse` | 6 | 5 | the sync of / |
-| `in_place_rewrite` | 4 | 1 | the sync of /; the sync of /document.new; the rename to /document |
+| `in_place_rewrite` | 4 | 2 | the sync of /; the rename to /document |
 | `index_before_data` | 11 | 5 | call 1 of the sync of /data; call 1 of the sync of /index; call 2 of the sync of /index; call 3 of the sync of /index; call 4 of the sync of /index; the sync of / |
 | `jobs` | 7 | 5 | the sync of /; the sync of /done |
 | `rename_unsynced` | 6 | 2 | the sync of /settings; call 1 of the sync of /; call 2 of the sync of /; the rename to /settings |
@@ -495,12 +501,11 @@ delete, rename or file lock.
 | `workload_kv` | 6 | 2 | the sync of /; call 1 of the sync of /log; call 2 of the sync of /log; call 4 of the sync of /log |
 | `rolling_upgrade` | 5 | 1 | call 1 of the rename to /register; call 2 of the rename to /register; call 3 of the rename to /register; call 4 of the rename to /register |
 
-27 of 53 are noticed. The rest are of three kinds:
+28 of 53 are noticed (27 until revision 228, when a rename on ext4 stopped
+keeping the data). The rest are of three kinds:
 
 - **ext4 does it anyway.** An `fsync` of a new file commits its name with
-  it, and a rename over a file writes the new content out first: hence
-  "the sync of /" and the syncs of `/document.new` and `/settings`. A
-  persona without these rules needs them (`linux_xfs`, `posix_strict`).
+  it: hence "the sync of /". `posix_strict`, without that rule, needs it.
 - **The test does not ask.** `rename_unsynced` and `in_place_rewrite`
   accept the old file or the new one, whole, after the crash, so losing
   the rename altogether passes.
@@ -544,6 +549,8 @@ those told it from the nearest run that passes (`Options.explain`). A
 | `replica` | replica left behind by a partition | not shrunk | |
 | `workload_kv` | a deletion undone by a restart | input, fault_other, input, input, input, input, input | fault_other |
 | `rolling_upgrade` | a new version that misreads an old one | fault_other | fault_other |
+| `http_retry` | a retry of something that was done | class short_io, service | service |
+| `object_lock` | a retry refused since the first try worked | task_order, service | service |
 
 For the bugs of durability it is what the crash left; for the bugs with an
 error or a short transfer, that fault; for the lost messages, the loss;
@@ -553,3 +560,46 @@ input. `deadlock` and `in_place_rewrite` fail on every run and need
 nothing. Two programs are caught by a whole campaign, not by one run
 (`hidden_state`, `never_retried`), and two turn shrinking off
 (`stale_read`, `replica`): there is nothing to explain.
+
+## Several workers
+
+`TARDIS_BENCH_SCALE=400000 zig build bench`, runs a second, revision 226,
+on a 12th-generation Core i7 with 6 fast cores (two threads each) and 8
+small ones, so twenty threads are far from twenty times one.
+
+| Campaign | 1 worker | 4 | 8 | 12 | 20 |
+|---|---|---|---|---|---|
+| empty body | 978,000 | 3,128,000 | 4,359,000 | 4,971,000 | 6,123,000 |
+| a file, synced, and a power loss | 208,000 | 711,000 | 1,110,000 | 1,329,000 | 1,711,000 |
+| two tasks, 1,000 sleeps each | 4,580 | 13,200 | 17,400 | 22,100 | 33,500 |
+| a TCP echo | 251,000 | 877,000 | 1,176,000 | 1,550,000 | 2,114,000 |
+| C's stdio, on processes (Linux, system-call mode, `-Dlibc`) | 31,100 | 120,000 | 181,000 | 233,000 | 224,000 |
+
+Windows, but for the last row, and with `Options.full_speed`. **Without
+it**, started from a script and so in the background, Windows gave the
+same program 92,000 runs a second of the file campaign on one worker,
+367,000 on eight and 401,000 on twenty.
+
+What revision 226 changed, both at full speed, two rounds, twenty workers:
+
+| Campaign | Windows before | after | Linux before | after |
+|---|---|---|---|---|
+| empty body | 4.9M, 5.2M | 6.1M, 5.8M | 4.4M, 4.6M | 4.5M, 4.0M |
+| a file, synced, and a power loss | 1.38M, 1.46M | 1.61M, 1.56M | 1.01M, 0.98M | 1.15M, 0.97M |
+| two tasks, 1,000 sleeps each | 27,500, 27,300 | 32,600, 32,300 | 30,600, 27,700 | 32,100, 28,800 |
+| a TCP echo | 1.85M, 1.70M | 1.97M, 2.07M | 1.53M, 1.37M | 1.75M, 1.62M |
+
+What workers still share, and what it costs:
+
+- The machine: its memory, its last cache, and a clock that falls as more
+  cores are busy. Eight one-worker programs side by side ran 1,119,000
+  file runs a second in all, one program with eight workers 1,110,000.
+- The next iteration to take (once in up to 16 runs) and the lowest
+  failure so far, which is read at every run and written once.
+- A guided campaign's corpus. It plans and merges each epoch on one
+  thread (`Options.epoch_iterations`, 64 by default) while the others
+  wait. With runs of a microsecond, eight workers are no faster than one;
+  it pays for runs of tens of microseconds and more.
+- The allocator given to `check`. The testing allocator has one lock for
+  all; a run allocates little, but a campaign that allocates in its body
+  waits there.

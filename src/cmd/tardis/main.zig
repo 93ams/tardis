@@ -39,7 +39,7 @@ const PersonaRow = struct {
 
 fn describe(p: Persona) []const u8 {
     return switch (p) {
-        .linux_ext4 => "ext4, data=ordered, auto_da_alloc",
+        .linux_ext4 => "ext4, data=ordered, auto_da_alloc: a rename over a file keeps its length, not its data",
         .linux_xfs => "XFS: metadata journaled, data not ordered",
         .windows_ntfs => "NTFS: case-insensitive, Win32 names (trailing dots, ::$DATA, 8.3), mandatory locks",
         .posix_strict => "only what POSIX promises: sync the file and its directory",

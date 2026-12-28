@@ -173,7 +173,7 @@ test "symlink: atomic deploy by renaming a link survives power loss" {
 }
 
 test "symlink: deploy without fsyncing the release is caught even on ext4 (bug found)" {
-    // ext4's auto_da_alloc flushes the renamed inode, which here is the
+    // ext4's auto_da_alloc looks to the renamed inode, which here is the
     // link, not the release it points at.
     try testing.expectError(error.AssertionFailed, tardis.check(gpa, deployUnsynced, .{
         .iterations = 60,

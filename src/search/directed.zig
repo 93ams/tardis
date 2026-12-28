@@ -1168,7 +1168,8 @@ pub const Report = struct {
     }
 
     pub fn write(r: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("tardis: directed: {d} targets reached, {d} open, {d} flipped without being reached, at {d} sites ({d} runs flipped a decision, {d} started fresh)\n", .{ r.reached, r.open, r.not_reached, r.sites, r.flips, r.fresh });
+        // No operation that can fail, and no crash.
+        if (r.reached + r.open + r.not_reached + r.dropped == 0) try w.writeAll("tardis: directed: nothing to aim at: no fault or crash can meet an operation of these runs, which were random\n") else try w.print("tardis: directed: {d} targets reached, {d} open, {d} flipped without being reached, at {d} sites ({d} runs flipped a decision, {d} started fresh)\n", .{ r.reached, r.open, r.not_reached, r.sites, r.flips, r.fresh });
         if (r.dropped > 0) try w.print("tardis: directed: {d} targets left out (too many forced decisions, or more draws than are logged)\n", .{r.dropped});
         var shown: u32 = 0;
         for (r.list()) |*t| {

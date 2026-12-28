@@ -90,14 +90,24 @@ test "bug: rename without fsync of the temp file tears on xfs" {
     }.run, .{ .iterations = 40, .personas = &.{.linux_xfs}, .determinism_check_every = 0, .report = false }));
 }
 
-test "same bug is hidden by ext4 auto_da_alloc" {
+test "same bug on ext4, whose auto_da_alloc keeps the length and not the data" {
+    try expectBugFound(tardis.check(testing.allocator, struct {
+        fn run(env: *tardis.Env) !void {
+            try replaceConfig(env, false);
+            try env.crashAndReboot(.power_loss);
+            try configIsOldOrNew(env);
+        }
+    }.run, .{ .iterations = 40, .personas = &.{.linux_ext4}, .determinism_check_every = 0, .report = false }));
+}
+
+test "same bug is hidden by ZFS" {
     try tardis.check(testing.allocator, struct {
         fn run(env: *tardis.Env) !void {
             try replaceConfig(env, false);
             try env.crashAndReboot(.power_loss);
             try configIsOldOrNew(env);
         }
-    }.run, .{ .iterations = 40, .personas = &.{.linux_ext4} });
+    }.run, .{ .iterations = 40, .personas = &.{.freebsd_zfs} });
 }
 
 test "fixed: fsync the temp file before rename (all personas)" {

@@ -392,8 +392,15 @@ fn onTick(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
         return somethingCame();
     }
     const st = stepOf(s.current) orelse return;
-    if (st.mode != .off) return;
     const gregs = gregsOf(context);
+    if (st.mode != .off) {
+        // The last tick came in the last instructions of a handler of ours,
+        // whose return took the trap flag away again. Only a search is
+        // begun by a tick, and the run does not depend on one: the next
+        // tick begins another.
+        if (st.mode == .probe and gregs[reg_flags] & trap_flag == 0) st.mode = .off;
+        return;
+    }
     // On its way into the thread, on the fiber's own stack still.
     if (systhread.currentTid(s) != null and s.onFiberStack(gregs[reg_rsp])) return;
     ticks_quiet += 1;
@@ -553,4 +560,35 @@ fn isAt(gregs: [*]const u64, st: *const Step) bool {
     if (gregs[reg_rip] != st.rip) return false;
     here.take(gregs);
     return here.hash() == st.hash;
+}
+
+test "threads: a search whose trap flag was lost does not keep a loop from waiting" {
+    const tardis = @import("../root.zig");
+    if (!tardis.syscallModeAvailable()) return error.SkipZigTest;
+    const Flag = std.atomic.Value(u32);
+    const S = struct {
+        /// The simulator's: a simulated thread has a copy of its own.
+        var home: *[256]Step = undefined;
+        var sim: *Sim = undefined;
+        fn spins(flag: *Flag) void {
+            // As a tick in the end of a handler leaves it.
+            home[sim.current].mode = .probe;
+            while (flag.load(.acquire) == 0) std.atomic.spinLoopHint();
+        }
+        fn sets(flag: *Flag) void {
+            const ts: std.os.linux.timespec = .{ .sec = 1, .nsec = 0 };
+            _ = std.os.linux.nanosleep(&ts, null);
+            flag.store(1, .release);
+        }
+        fn run(env: *tardis.Env) !void {
+            home = &steps;
+            sim = env.sim;
+            var flag: Flag = .init(0);
+            const a = try std.Thread.spawn(.{}, spins, .{&flag});
+            const b = try std.Thread.spawn(.{}, sets, .{&flag});
+            a.join();
+            b.join();
+        }
+    };
+    try tardis.check(std.testing.allocator, S.run, .{ .iterations = 5, .mode = .syscalls });
 }

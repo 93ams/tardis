@@ -239,6 +239,7 @@ pub fn Peer(comptime P: type) type {
         /// refuses the preface leaves the peer `gone`, not an error.
         pub fn connect(self: *Self, env: *Env, server_node: NodeId, port: u16, options: Options) !void {
             self.* = .{ .env = env, .io = env.io, .options = options, .server = server_node, .to = env.address(server_node, port) };
+            env.sim.orderUnknown();
             const gpa = env.allocator;
             self.scratch = try gpa.alloc(u8, options.frame_bytes_max);
             errdefer gpa.free(self.scratch);

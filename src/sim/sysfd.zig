@@ -57,6 +57,8 @@
 //!   up to `SO_SNDTIMEO` for each buffer, where Linux's waits once; and
 //!   a task that writes more than 64 KiB before anyone reads
 //!   waits here where on Linux it would wait only past about 208 KiB.
+//! - `inotify_init`, `inotify_init1`, `inotify_add_watch`,
+//!   `inotify_rm_watch` (revision 235): see `sysnotify.zig`.
 //! - `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`,
 //!   `epoll_pwait`, `epoll_pwait2`, over sockets, pipes, pairs, eventfds
 //!   and timerfds,
@@ -164,6 +166,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const sysemu = @import("sysemu.zig");
+const sysnotify = @import("sysnotify.zig");
 const sysuring = @import("sysuring.zig");
 const syssignal = @import("syssignal.zig");
 const sysnet = @import("sysnet.zig");
@@ -187,7 +190,7 @@ const pipe_atomic_bytes = 4096;
 /// (fresh, bound or listening). Connected, it is a `pair`.
 /// `text`: one of the `/proc` files the simulation answers (revision 160),
 /// opened for reading (`openText`).
-const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text, signalfd, uring };
+const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text, signalfd, uring, inotify };
 
 const Slot = struct {
     kind: Kind = .free,
@@ -620,6 +623,7 @@ pub fn changes() @TypeOf(net_changes) {
 /// A run begins: no descriptor is open.
 pub fn reset() void {
     sysuring.reset();
+    sysnotify.reset();
     slots = @splat(.{});
     for (&pipes) |*p| p.* = .{};
     counters = @splat(.{});
@@ -637,6 +641,7 @@ pub fn reset() void {
 /// A node crashed (null: every node): its descriptors are gone.
 pub fn dropNode(node: ?u16) void {
     sysuring.dropNode(node);
+    sysnotify.dropNode(node);
     for (&slots, 0..) |*slot, i| {
         if (slot.kind == .free) continue;
         if (node) |n| if (slot.node != n) continue;
@@ -792,6 +797,7 @@ fn release(index: usize) void {
             if (x.holders == 0) signal_sets_used -= 1;
         },
         .uring => sysuring.closed(slot.object),
+        .inotify => sysnotify.closed(slot.object),
     }
     slot.* = .{};
     forget(fdOf(index));
@@ -976,12 +982,21 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         291 => return epollCreate(s, @truncate(a[0])),
         282 => return signalfd(s, @bitCast(@as(u32, @truncate(a[0]))), a[1], a[2], 0),
         289 => return signalfd(s, @bitCast(@as(u32, @truncate(a[0]))), a[1], a[2], @truncate(a[3])),
+        253 => return inotifyInit(s, 0),
+        294 => return inotifyInit(s, @truncate(a[0])),
         53 => return socketpair(s, @truncate(a[0]), @truncate(a[1]), @truncate(a[2]), a[3]),
         else => {},
     }
     const fd: i32 = @bitCast(@as(u32, @truncate(a[0])));
     // A timer call on another simulated descriptor: not a timer.
     if ((number == 286 or number == 287) and !isFd(fd)) return switch (sysemu.descriptorKind(s, fd)) {
+        .real => null,
+        .closed => fail(.BADF),
+        .file, .pollable => fail(.INVAL),
+    };
+    // As `fdget`, the mask, then what kind of descriptor it is.
+    if (number == 254 and !sysnotify.maskValid(@truncate(a[2]))) return fail(.INVAL);
+    if ((number == 254 or number == 255) and !isFd(fd)) return switch (sysemu.descriptorKind(s, fd)) {
         .real => null,
         .closed => fail(.BADF),
         .file, .pollable => fail(.INVAL),
@@ -1003,6 +1018,8 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             }
             break :blk syssignal.under(s, a[4], a[5]) orelse epollWait(s, slot, a[1], a[2], deadline);
         },
+        254 => inotifyAdd(s, slot, a[1], @truncate(a[2])),
+        255 => if (slot.kind == .inotify and sysnotify.remove(s, slot.object, @bitCast(@as(u32, @truncate(a[1]))))) 0 else fail(.INVAL),
         286 => timerfdSettime(s, slot, @truncate(a[1]), a[2], a[3]),
         287 => timerfdGettime(s, slot, a[1]),
         0 => read(s, slot, userBytes(a[1], a[2]) orelse return fail(.FAULT), false),
@@ -1026,7 +1043,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         8 => switch (slot.kind) {
             .text => textSeek(slot, @bitCast(a[1]), @truncate(a[2])),
             // Linux's `noop_llseek`: it stays at 0.
-            .eventfd, .timerfd, .epoll, .signalfd, .uring => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
+            .eventfd, .timerfd, .epoll, .signalfd, .uring, .inotify => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
             else => fail(.SPIPE),
         },
         17 => if (slot.kind == .text) blk: {
@@ -1086,7 +1103,7 @@ fn flock(s: *Sim, slot: *Slot, op: u32) u64 {
     const kind = op & ~@as(u32, lock_nb);
     const inode: ?u32 = switch (slot.kind) {
         .pipe_read, .pipe_write => pipes[slot.object].serial,
-        .eventfd, .timerfd, .epoll, .signalfd, .uring => 0,
+        .eventfd, .timerfd, .epoll, .signalfd, .uring, .inotify => 0,
         // A socket: no other open file shares its inode. A `/proc` file:
         // procfs's inode is shared by every open, not modelled.
         .pair, .unix, .text => null,
@@ -2329,6 +2346,53 @@ fn timerRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
     return 8;
 }
 
+fn inotifyInit(s: *Sim, flags: u32) ?u64 {
+    if (flags & ~@as(u32, o_nonblock | o_cloexec) != 0) return fail(.INVAL);
+    const i = take(s, .inotify) orelse return fail(.MFILE);
+    const index = sysnotify.create(s) orelse {
+        slots[i] = .{};
+        return fail(.MFILE);
+    };
+    slots[i].object = index;
+    slots[i].nonblock = flags & o_nonblock != 0;
+    return @intCast(fdOf(i));
+}
+
+fn inotifyAdd(s: *Sim, slot: *Slot, path_ptr: u64, mask: u32) ?u64 {
+    if (sysnotify.contradicts(mask)) return fail(.INVAL);
+    if (slot.kind != .inotify) return fail(.INVAL);
+    const ino = switch (sysemu.inodeAt(s, path_ptr, sysnotify.follows(mask), sysnotify.onlyDir(mask))) {
+        .inode => |ino| ino,
+        .err => |e| return fail(e),
+        .foreign => return null,
+    };
+    const wd = sysnotify.add(s, slot.object, ino, mask) catch |err| return fail(switch (err) {
+        error.Exists => .EXIST,
+        error.NoRoom => .NOSPC,
+    });
+    return @intCast(wd);
+}
+
+/// A read: whole events, as many as fit; it waits for the first.
+fn inotifyRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
+    const gen = slot.gen;
+    while (true) {
+        const n = sysnotify.take(slot.object, buf) orelse return fail(.INVAL);
+        if (n > 0) return n;
+        if (noWait(s, slot)) return fail(.AGAIN);
+        if (!wait(s, null)) return fail(.INTR);
+        if (slot.gen != gen) return fail(.BADF);
+    }
+}
+
+/// An instance has another event: an edge for whoever watches it.
+pub fn notifyChanged(index: u8) void {
+    if (epoll_count == 0) return;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .inotify and slot.object == index) touched(fdOf(i));
+    }
+}
+
 const signalfd_bytes = 128;
 
 /// `signalfd4`: a new descriptor, or (`fd` not -1) other signals for one.
@@ -2432,6 +2496,7 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
         .eventfd => eventRead(s, slot, buf),
         .timerfd => timerRead(s, slot, buf),
         .signalfd => signalRead(s, slot, buf),
+        .inotify => inotifyRead(s, slot, buf),
         .unix => fail(.INVAL), // not connected
         .pipe_write => fail(.BADF),
         .epoll, .uring => fail(.INVAL),
@@ -2445,7 +2510,7 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
         .pipe_write => fifoWrite(s, slot, &.{.{ .base = @intFromPtr(buf.ptr), .len = buf.len }}),
         .pair => pairWrite(s, slot, buf, dontwait),
         .eventfd => eventWrite(s, slot, buf),
-        .pipe_read, .text => fail(.BADF),
+        .pipe_read, .text, .inotify => fail(.BADF),
         .epoll, .timerfd, .signalfd, .uring => fail(.INVAL),
         .unix => fail(.NOTCONN),
         .free => unreachable,
@@ -2465,6 +2530,7 @@ fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: e
     // are looked at.
     if (slot.kind == .epoll or slot.kind == .uring or ((slot.kind == .timerfd or slot.kind == .signalfd) and direction == .write)) return fail(.INVAL);
     if (slot.kind == if (direction == .read) Kind.pipe_write else .pipe_read) return fail(.BADF);
+    if (slot.kind == .inotify and direction == .write) return fail(.BADF);
     if (count > 1024) return fail(.INVAL);
     if (count > 0 and iov_ptr == 0) return fail(.FAULT);
     const iov: []align(1) const Iovec = if (count == 0) &.{} else @as([*]align(1) const Iovec, @ptrFromInt(iov_ptr))[0..count];
@@ -2594,6 +2660,7 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
         .text => texts[from.object].holders += 1,
         .signalfd => signal_sets[from.object].holders += 1,
         .uring => sysuring.duplicated(from.object),
+        .inotify => sysnotify.duplicated(from.object),
     }
     return @intCast(fdOf(i));
 }
@@ -2613,7 +2680,7 @@ fn fcntl(s: *Sim, slot: *Slot, cmd: u32, arg: u64) ?u64 {
         2 => 0, // F_SETFD
         3 => blk: { // F_GETFL
             const access: u64 = switch (slot.kind) {
-                .pipe_read, .text => 0,
+                .pipe_read, .text, .inotify => 0,
                 .pipe_write => 1,
                 else => 2,
             };
@@ -2672,6 +2739,11 @@ fn ioctl(s: *Sim, slot: *Slot, request: u32, arg: u64) ?u64 {
                 if (unixes[slot.object].listening) return fail(.INVAL);
                 if (arg == 0) return fail(.FAULT);
                 @as(*align(1) i32, @ptrFromInt(arg)).* = 0;
+                return 0;
+            }
+            if (slot.kind == .inotify) {
+                if (arg == 0) return fail(.FAULT);
+                @as(*align(1) i32, @ptrFromInt(arg)).* = @intCast(sysnotify.pending(slot.object));
                 return 0;
             }
             if (slot.kind != .pipe_read and slot.kind != .pipe_write and slot.kind != .pair) return fail(.NOTTY);
@@ -2753,6 +2825,9 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
             m |= poll_in;
         },
         .uring => m |= sysuring.pollMask(slot.object),
+        .inotify => if (sysnotify.readable(slot.object)) {
+            m |= poll_in | rdnorm;
+        },
     }
     return m;
 }
@@ -2811,6 +2886,7 @@ pub fn activityOf(fd: i32) u64 {
         .pipe_write => pipes[slot.object].consumed,
         .eventfd => counters[slot.object].value,
         .timerfd => timers[slot.object].expiries,
+        .inotify => sysnotify.activity(slot.object),
         else => 0,
     };
 }

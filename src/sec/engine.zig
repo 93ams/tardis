@@ -1200,6 +1200,7 @@ pub fn spectreLoad(addr: usize, value: u64) void {
 /// race, whichever the run has.
 /// `site`: where in the code, for the report.
 pub fn shadowAccess(addr: usize, len: usize, write: bool, site: usize) void {
+    if (tardis.Sim.watching) |s| s.programAccess(addr, len, write);
     const e = checking orelse return;
     // A copy or a fill of no bytes touches nothing.
     if (len == 0) return;
@@ -1210,6 +1211,7 @@ pub fn shadowAccess(addr: usize, len: usize, write: bool, site: usize) void {
 /// Instrumented code is about to perform an atomic operation on `len`
 /// bytes at `addr`. Checked against the heap's shadow; never a data race.
 pub fn atomicAccess(addr: usize, len: usize, write: bool, site: usize) void {
+    if (tardis.Sim.watching) |s| s.programAccess(addr, len, write);
     const e = checking orelse return;
     heapAccess(e, addr, len, write, site);
 }

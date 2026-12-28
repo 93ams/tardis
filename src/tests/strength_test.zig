@@ -42,11 +42,12 @@ fn replace(comptime crash: bool) fn (*Env) anyerror!void {
 const quiet: tardis.StrengthOptions = .{ .report = false, .kinds = .initMany(&.{ .sync, .write, .set_length, .delete, .rename, .file_lock }) };
 
 test "a test with a crash notices each sync that matters; one without none of them" {
-    // ext4 writes a file out before it renames it over another: there the
-    // sync of the new file is not needed, and its loss not noticed.
-    var ext4 = try tardis.strength(testing.allocator, replace(true), .{ .iterations = 100 }, quiet);
-    defer ext4.deinit();
-    try testing.expect(!ext4.find(.sync, "/config.new").?.noticed());
+    // ZFS writes in order: a rename that is there has what was written
+    // before it. There the sync of the new file is not needed, and its loss
+    // not noticed.
+    var zfs = try tardis.strength(testing.allocator, replace(true), .{ .iterations = 100, .personas = &.{.freebsd_zfs} }, quiet);
+    defer zfs.deinit();
+    try testing.expect(!zfs.find(.sync, "/config.new").?.noticed());
 
     const o: tardis.Options = .{ .iterations = 100, .personas = &.{.linux_xfs} };
     var with = try tardis.strength(testing.allocator, replace(true), o, quiet);

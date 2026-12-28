@@ -1,5 +1,40 @@
 # Reading a run as a timeline
 
+## A page for each failure
+
+```
+TARDIS_TRACE_DIR=traces zig build test
+```
+
+A failing check then leaves `<test>-<persona>-<seed>.html` in `traces`
+(`Options.trace_dir` does the same from code): one file that needs no
+script and loads nothing, so it opens from a mail or a build's files
+without a network. It shows
+
+- the error, the test, the persona, the seed, and the line that runs it
+  again;
+- what the failure needs: the few decisions the shrunk run keeps, each a
+  link to where it was made, and the one that told it from the nearest run
+  that passes;
+- the run: a row for each event, with a column for each task under its
+  node, faults and crashes marked, and the failing step in red (a link at
+  the top goes there). When the run does not say where it went wrong, as
+  when the body returns an error of its own, that is the last step before,
+  and the row says so. Who ran when, and every single decision, are hidden
+  until their box is ticked;
+- the run beside the nearest one that passes, from where they part.
+
+There is one page for a failure. It is written when the failure is found,
+and again when it has been shrunk, for the shrunk run. It holds the last
+4,096 events of the run, or `limits.trace_ring_len` if that is more. The
+VS Code extension ([editor.md](editor.md)) opens it beside the code. The
+labels are the program's own (paths, names of properties), so a page says
+as much about the program as the printed report does. With a trace directory
+every run's events are kept for the page, also of runs that pass: a campaign
+of very short runs (20 µs each) took almost twice as long with one.
+
+## As a Chrome trace
+
 A failure report ends with the last 16 events of the run, as text.
 `tardis.traceJson` writes a run's events as a Chrome trace instead, which
 Perfetto shows as one track per task, in virtual time.
@@ -22,14 +57,15 @@ It runs `body` once and writes the trace to `w`. The run is the token in
 the run fails, the trace is written first and the run's error is returned
 after, so a failing run is traced like any other.
 
-A failing check writes the same file by itself when it has a directory
-for it: `Options.trace_dir`, or `TARDIS_TRACE_DIR=<dir>` in tests.
+A failing check writes the same file by itself, beside the page, when it
+has a directory for it: `Options.trace_dir`, or `TARDIS_TRACE_DIR=<dir>` in tests.
 
 ```
 TARDIS_TRACE_DIR=traces zig build test
 ```
 
-The report names the files. There are two for a failure that was shrunk:
+The report names the files. There are two traces for a failure that was
+shrunk:
 `<test>-<persona>-<seed>.trace.json` for the run as it was found and
 `<test>-<persona>-<seed>.shrunk.trace.json` for the shrunk one. A replay
 (`TARDIS_SEED`, `TARDIS_REPLAY`) that fails writes its run as well.
@@ -39,9 +75,9 @@ Seeds follow from the campaign seed and the iteration, so two checks in
 one test can fail on the same one: when a name is taken the file gets a
 number before the extension (`...-<seed>-1.trace.json`), and the shrunk
 run takes the number of the run it came from. Each file holds the last
-`limits.trace_ring_len` events of its run (64 by default), so a long run
-is cut at its start; raise the limit in the check's options for all of
-it. With the variable, only a failure that is reported leaves files: a
+4,096 events of its run (more if `limits.trace_ring_len` says so), so a
+long run is cut at its start; raise the limit in the check's options for
+all of it. With the variable, only a failure that is reported leaves files: a
 test that expects a failure and sets `report = false` leaves none. With
 the option, every failure of that check does.
 
@@ -145,7 +181,8 @@ release ([stability.md](stability.md)).
 ## Limits
 
 - **It holds the end of the run, not all of it.** Events go into a ring of
-  `options.limits.trace_ring_len` entries, 64 by default, and the file is
+  `options.limits.trace_ring_len` entries (64 by default, and at least
+  4,096 with `trace_dir`), and the file is
   what is in the ring when the run ends. Raise the limit, as above, to see
   a whole run. The memory is taken when the simulator is created.
 - **Instants only.** There are no spans, so a track does not show for how

@@ -216,6 +216,8 @@ pub fn History(comptime M: type) type {
             const content = if (h.hash_input) |f| decide.mix(f(input), @as(u64, client) << 32 | node) else 0;
             const ns = h.stamp(.invoke, id, content);
             h.ops.appendAssumeCapacity(.{ .client = client, .node = node, .call_ns = ns, .input = input, .output = null, .call = h.clock, .ret = std.math.maxInt(u64), .status = .pending });
+            Sim.orderOwn(h, true);
+            Sim.orderOwn(&h.ops.items[id], true);
             return id;
         }
 
@@ -224,6 +226,8 @@ pub fn History(comptime M: type) type {
             const own = Sim.ownWork();
             defer own.end();
             const op = &h.ops.items[id];
+            Sim.orderOwn(h, true);
+            Sim.orderOwn(op, true);
             assert(op.status == .pending);
             h.clock += 1;
             op.ret_ns = h.stamp(.ok, id, if (h.hash_output) |f| f(output) else 0);
@@ -242,6 +246,8 @@ pub fn History(comptime M: type) type {
             const own = Sim.ownWork();
             defer own.end();
             const op = &h.ops.items[id];
+            Sim.orderOwn(h, true);
+            Sim.orderOwn(op, true);
             assert(op.status == .pending);
             op.ret_ns = h.stamp(.failed, id, 0);
             op.status = .failed;
@@ -259,6 +265,8 @@ pub fn History(comptime M: type) type {
             const own = Sim.ownWork();
             defer own.end();
             const op = &h.ops.items[id];
+            Sim.orderOwn(h, true);
+            Sim.orderOwn(op, true);
             assert(op.status == .pending);
             h.clock += 1;
             op.ret_ns = h.stamp(.indefinite, id, 0);
@@ -278,6 +286,8 @@ pub fn History(comptime M: type) type {
             const own = Sim.ownWork();
             defer own.end();
             try h.crashes.ensureUnusedCapacity(h.gpa, 1);
+            Sim.orderOwn(h, true);
+            for (h.ops.items) |*op| Sim.orderOwn(op, true);
             h.clock += 1;
             const ns = h.stamp(.crash, h.crashes.items.len, node);
             for (h.ops.items) |*op| {

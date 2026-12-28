@@ -78,6 +78,32 @@ pub const KeyContext = struct {
 
 pub const Forced = struct { key: u64, value: u64 };
 
+/// A forced key that is no decision (revision 224): from the run's draw
+/// `draws` on (the first is 0), every draw that is not forced takes its
+/// value from the seed `value` instead of the run's own. The low half is
+/// the number, so sorted keys are in the order the run comes to them. A
+/// decision's key looks like one once in 2^32. Null past 2^32 draws.
+pub fn branchKey(draws: u64) ?u64 {
+    if (draws > std.math.maxInt(u32)) return null;
+    return branch_mark | draws;
+}
+
+const branch_mark: u64 = 0x6272_616E << 32;
+
+pub fn isBranch(key: u64) bool {
+    return key & 0xFFFF_FFFF_0000_0000 == branch_mark;
+}
+
+/// The branches among a run's forced keys.
+pub fn branchesOf(forced: []const Forced) []const Forced {
+    const first = for (forced, 0..) |f, i| {
+        if (isBranch(f.key)) break i;
+    } else return &.{};
+    var end = first;
+    while (end < forced.len and isBranch(forced[end].key)) end += 1;
+    return forced[first..end];
+}
+
 /// What a run's keyed draws return instead of their natural value.
 ///
 /// * `keep` (shrinking): when set, only these decisions keep their natural
@@ -273,6 +299,8 @@ pub const DrawClass = enum(u8) {
     stale_load,
     store_before,
     spurious_exchange,
+    /// A ready-made service (`services.zig`) fails.
+    service,
 
     fn of(kind: DomainKind, stream: Stream) DrawClass {
         return switch (kind) {
@@ -430,6 +458,23 @@ pub const Decider = struct {
     detail: u8 = 0,
     /// Key of the last keyed draw.
     last_key: u64 = 0,
+    /// The branches to come (`branchKey`), and the draw of the first.
+    branches: []const Forced = &.{},
+    branch_at: u64 = std.math.maxInt(u64),
+
+    /// Takes the branches from the overlay: at the start of a run.
+    pub fn armBranches(d: *Decider) void {
+        const o = d.overlay orelse return;
+        d.branches = branchesOf(o.forced);
+        if (d.branches.len > 0) d.branch_at = @as(u32, @truncate(d.branches[0].key));
+    }
+
+    fn takeBranch(d: *Decider) void {
+        @branchHint(.cold);
+        d.reseed(d.branches[0].value);
+        d.branches = d.branches[1..];
+        d.branch_at = if (d.branches.len > 0) @as(u32, @truncate(d.branches[0].key)) else std.math.maxInt(u64);
+    }
 
     pub fn init(seed: u64) Decider {
         var d: Decider = .{ .state = undefined };
@@ -483,6 +528,7 @@ pub const Decider = struct {
 
     /// A keyed draw's value: forced, kept or natural, as the overlay says.
     fn keyedValue(d: *Decider, stream: Stream, key: u64) u64 {
+        while (d.keyed_draws >= d.branch_at) d.takeBranch();
         const s = &d.state[@backingInt(stream)];
         d.keyed_draws += 1;
         d.last_key = key;
@@ -795,4 +841,25 @@ test "steer: only a forced key acts, and it moves no other draw" {
         d.overlay = null;
         try std.testing.expectEqual(plain.next(.crash), d.next(.crash));
     }
+}
+
+test "a branch keeps the draws before it and changes those after" {
+    var keys: KeyContext = .root;
+    var values: [3][8]u64 = undefined;
+    const forced = [_]Forced{ .{ .key = 5, .value = 1 }, .{ .key = branchKey(3).?, .value = 77 }, .{ .key = branchKey(6).?, .value = 78 } };
+    for (&values, 0..) |*v, i| {
+        keys = .root;
+        var d: Decider = .init(1);
+        d.ctx = &keys;
+        const o: Overlay = .{ .forced = forced[0 .. 1 + i] };
+        d.overlay = &o;
+        d.armBranches();
+        for (v) |*x| x.* = d.next(.fault);
+    }
+    try std.testing.expectEqualSlices(u64, values[0][0..3], values[1][0..3]);
+    for (values[0][3..], values[1][3..]) |a, b| try std.testing.expect(a != b);
+    try std.testing.expectEqualSlices(u64, values[1][0..6], values[2][0..6]);
+    for (values[1][6..], values[2][6..]) |a, b| try std.testing.expect(a != b);
+    try std.testing.expect(!isBranch(decisionKey(.fault, 0, 0)));
+    try std.testing.expectEqual(null, branchKey(1 << 32));
 }

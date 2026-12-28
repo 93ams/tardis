@@ -217,7 +217,7 @@ pub fn build(b: *std.Build) void {
     // `zig build test-examples`: each example plants one class of bug and
     // shows its fix (examples/, plan3.md C2). Part of `test`.
     const examples_step = b.step("test-examples", "Run the examples: each finds its planted bug and passes its fix");
-    for ([_][]const u8{ "examples/wal_kv.zig", "examples/counter.zig", "examples/jobs.zig", "examples/replica.zig", "examples/dir_sync.zig", "examples/deadlock.zig", "examples/livelock.zig", "examples/hidden_state.zig", "examples/never_retried.zig", "examples/short_write.zig", "examples/error_leak.zig", "examples/check_then_act.zig", "examples/rename_unsynced.zig", "examples/oom_partial.zig", "examples/lease.zig", "examples/in_place_rewrite.zig", "examples/index_before_data.zig", "examples/id_reuse.zig", "examples/short_read.zig", "examples/udp_retry.zig", "examples/udp_order.zig", "examples/udp_no_timeout.zig", "examples/stale_read.zig", "examples/syscall_rename.zig", "examples/lin_register.zig", "examples/write_skew.zig", "examples/h2_server.zig", "examples/workload_kv.zig", "examples/rolling_upgrade.zig" }) |path| {
+    for ([_][]const u8{ "examples/wal_kv.zig", "examples/counter.zig", "examples/jobs.zig", "examples/replica.zig", "examples/dir_sync.zig", "examples/deadlock.zig", "examples/livelock.zig", "examples/hidden_state.zig", "examples/never_retried.zig", "examples/short_write.zig", "examples/error_leak.zig", "examples/check_then_act.zig", "examples/rename_unsynced.zig", "examples/oom_partial.zig", "examples/lease.zig", "examples/in_place_rewrite.zig", "examples/index_before_data.zig", "examples/id_reuse.zig", "examples/short_read.zig", "examples/udp_retry.zig", "examples/udp_order.zig", "examples/udp_no_timeout.zig", "examples/stale_read.zig", "examples/syscall_rename.zig", "examples/lin_register.zig", "examples/write_skew.zig", "examples/h2_server.zig", "examples/workload_kv.zig", "examples/rolling_upgrade.zig", "examples/http_retry.zig", "examples/object_lock.zig" }) |path| {
         const t = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),
@@ -243,7 +243,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "tardis", .module = mod }},
     });
-    for ([_][]const u8{ "wal_kv", "counter", "jobs", "replica", "dir_sync", "deadlock", "livelock", "hidden_state", "never_retried", "short_write", "error_leak", "check_then_act", "rename_unsynced", "oom_partial", "lease", "in_place_rewrite", "index_before_data", "id_reuse", "short_read", "udp_retry", "udp_order", "udp_no_timeout", "stale_read", "syscall_rename", "lin_register", "write_skew", "workload_kv", "rolling_upgrade" }) |name| {
+    for ([_][]const u8{ "wal_kv", "counter", "jobs", "replica", "dir_sync", "deadlock", "livelock", "hidden_state", "never_retried", "short_write", "error_leak", "check_then_act", "rename_unsynced", "oom_partial", "lease", "in_place_rewrite", "index_before_data", "id_reuse", "short_read", "udp_retry", "udp_order", "udp_no_timeout", "stale_read", "syscall_rename", "lin_register", "write_skew", "workload_kv", "rolling_upgrade", "http_retry", "object_lock" }) |name| {
         bugbench_mod.addImport(name, b.createModule(.{
             .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
             .target = target,
@@ -473,6 +473,28 @@ pub fn build(b: *std.Build) void {
         // The Rust standard library's backtraces call the unwinder.
         rust_mod.linkSystemLibrary("unwind", .{});
         rust_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rust_mod, .filters = test_filters })).step);
+    }
+
+    // `zig build test-trials -Dtrials=<libtardis_trials.a>`: public crates as
+    // published, each held to what its documentation says (`test/trials.zig`,
+    // docs/trials.md). As `test-rust`.
+    const trials_lib = b.option([]const u8, "trials", "With `test-trials`: the static library cargo built from `test/trials` (Linux x86_64, musl)");
+    const trials_step = b.step("test-trials", "Run three public crates under system-call mode (needs -Dtrials=<library>; Linux x86_64)");
+    if (trials_lib == null) {
+        trials_step.dependOn(&b.addFail("test-trials needs -Dtrials=<path>: the library `cargo build --target x86_64-unknown-linux-musl` makes in test/trials").step);
+    } else if (target.result.os.tag != .linux or target.result.cpu.arch != .x86_64) {
+        trials_step.dependOn(&b.addFail("test-trials needs Linux on x86_64: system-call mode exists nowhere else").step);
+    } else {
+        const trials_mod = b.createModule(.{
+            .root_source_file = b.path("test/trials.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tardis", .module = mod }},
+            .link_libc = true,
+        });
+        trials_mod.addObjectFile(.{ .cwd_relative = trials_lib.? });
+        trials_mod.linkSystemLibrary("unwind", .{});
+        trials_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = trials_mod, .filters = test_filters })).step);
     }
 
     // The `tardis` program and the termancy suite need termancy. Only when

@@ -130,6 +130,7 @@ const Sim = @import("Sim.zig");
 const vfs_mod = @import("../model/vfs.zig");
 const pipe_mod = @import("../model/pipe.zig");
 const sysnet = @import("sysnet.zig");
+const sysnotify = @import("sysnotify.zig");
 const sysfd = @import("sysfd.zig");
 const syscalls = @import("syscalls.zig");
 const systhread = @import("systhread.zig");
@@ -829,7 +830,7 @@ fn descriptorArgs(number: u64) u8 {
     return switch (number) {
         0, 1, 3, 5, 8, 16, 17, 18, 19, 20, 32, 72, 73, 74, 75, 77, 91, 93, 217, 295, 296 => 0b1,
         42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288, 299, 307 => 0b1,
-        232, 281, 441, 286, 287, 282, 289 => 0b1,
+        232, 281, 441, 286, 287, 282, 289, 254, 255 => 0b1,
         233 => 0b101, // epoll_ctl
         426, 427 => 0b1, // io_uring_enter, io_uring_register
         257, 262, 263, 258, 267, 269, 439, 332, 260, 268, 452 => 0b1, // relative to a directory
@@ -875,7 +876,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
                 // operation first, and a directory is looked at only for
                 // a relative path. A scheduling point all the same, as
                 // the call on an open one is.
-                if (i == 0 and number != 73 and !relative(number)) {
+                if (i == 0 and number != 73 and number != 254 and !relative(number)) {
                     s.yieldPoint();
                     return fail(.BADF);
                 }
@@ -917,7 +918,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     // connection queued, an `open` creates nothing). A duplicate's source
     // is looked at before its number, as Linux's `dup` does.
     const makes: u2 = switch (number) {
-        2, 85, 257, 41, 43, 288, 284, 290, 283, 213, 291, 425 => 1,
+        2, 85, 257, 41, 43, 288, 284, 290, 283, 213, 291, 425, 253, 294 => 1,
         282, 289 => if (fdOf(a[0]) == -1) 1 else 0,
         32 => if (first_look == .internal) 1 else 0,
         72 => if (dupfd and first_look == .internal) 1 else 0,
@@ -954,7 +955,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         2, 41, 53, 283, 290, 293 => a[1],
         257 => a[2],
         288, 289 => a[3],
-        291 => a[0],
+        291, 294 => a[0],
         425 => o_cloexec, // always
         72 => if (cmd == 1030) o_cloexec else 0,
         else => 0,
@@ -962,7 +963,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     const cloexec = asked & o_cloexec != 0;
     return switch (number) {
         282, 289 => if (fdOf(a[0]) == -1) give(s, @bitCast(@as(u32, @truncate(rc))), 0, cloexec) else a[0],
-        2, 85, 257, 41, 43, 288, 32, 284, 290, 283, 213, 291, 425 => give(s, @bitCast(@as(u32, @truncate(rc))), 0, cloexec),
+        2, 85, 257, 41, 43, 288, 32, 284, 290, 283, 213, 291, 425, 253, 294 => give(s, @bitCast(@as(u32, @truncate(rc))), 0, cloexec),
         72 => if (dupfd)
             give(s, @bitCast(@as(u32, @truncate(rc))), @intCast(a[2]), cloexec)
         else if (first_look == .internal and (cmd == 1 or cmd == 2)) blk: { // F_GETFD, F_SETFD
@@ -1331,7 +1332,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     if (syssignal.handles(number)) return syssignal.emulate(s, number, a);
     // Pipes, eventfds, timerfds, signalfds and epoll sets (`sysfd.zig`).
     switch (number) {
-        282, 289, 22, 293, 284, 290, 213, 291, 232, 233, 281, 441, 283, 286, 287 => return sysfd.emulate(s, number, a),
+        282, 289, 22, 293, 284, 290, 213, 291, 232, 233, 281, 441, 283, 286, 287, 253, 254, 255, 294 => return sysfd.emulate(s, number, a),
         else => {},
     }
     // Only a call whose first argument is a descriptor: in another, it is
@@ -1763,7 +1764,7 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32, mode: u32) ?u64 {
             const e = &s.strays.entries[which & ~stray_file_bit];
             e.hits +|= 1;
             // a: which of the run's stray answers; b: its bytes.
-            s.trace.record(s.now_ns, s.current, .note, which & ~stray_file_bit, e.text_len, 0, "stray file opened");
+            s.traceOnly(.note, which & ~stray_file_bit, e.text_len, 0, "stray file opened");
         }
         return opened;
     }
@@ -1784,6 +1785,7 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32, mode: u32) ?u64 {
         return if (flags & o_path != 0) null else fail(.LOOP);
     }
     var handle: Io.File.Handle = undefined;
+    var truncated = false;
     if (flags & o_creat != 0) {
         if (flags & o_directory != 0) return fail(.INVAL);
         // What it wants of a file that is there: `O_TRUNC` writes to it,
@@ -1795,6 +1797,7 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32, mode: u32) ?u64 {
             .truncate = flags & o_trunc != 0,
             .exclusive = flags & o_excl != 0,
         }) catch |err| return fail(errnoOf(err));
+        truncated = s.vfs.truncated;
         handle = f.handle;
         if (acc == 0) if (s.vfs.handle(@bitCast(@as(i32, handle)))) |h| {
             h.writable = false;
@@ -1831,6 +1834,9 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32, mode: u32) ?u64 {
                     return fail(errnoOf(err));
                 };
             } else |_| {};
+            if (s.vfs.handle(@bitCast(@as(i32, f.handle)))) |h| {
+                h.opening = true;
+            } else |_| {}
             const held = holdTemp(s, f);
             // Part of the open, not an operation of its own (revision 177).
             const quiet = s.rulesQuiet();
@@ -1853,7 +1859,15 @@ fn open(s: *Sim, dirfd: i32, path_ptr: u64, flags_in: u32, mode: u32) ?u64 {
             h.readable = false;
             h.writable = false;
         }
+        h.opening = false;
     } else |_| {}
+    if (flags & o_path == 0) {
+        const value: u32 = @bitCast(@as(i32, handle));
+        s.noteOpened(value);
+        // After the open, as in Linux 6.18 (before it, in older ones); a
+        // file the open made is not cut short.
+        if (flags & o_trunc != 0 and (flags & o_creat == 0 or truncated)) s.notifyHandle(value, sysnotify.in_modify, false);
+    }
     if (flags & o_trunc != 0) resizeNode(s);
     return fdFromHandle(handle);
 }
@@ -1876,6 +1890,24 @@ fn kindAt(s: *Sim, dirfd: i32, path: []const u8, follow: bool) ?vfs_mod.Kind {
         (handleOf(s, dirfd) orelse return null).inode;
     const ino = s.vfs.lookupEx(base, path, follow) catch return null;
     return s.vfs.inodes[ino].kind;
+}
+
+/// What `path` names from the working directory, for a call that watches
+/// it: found as `kindAt` finds it.
+pub fn inodeAt(s: *Sim, path_ptr: u64, follow: bool, only_dir: bool) PathFile {
+    const path = cstr(path_ptr) orelse return .{ .err = .FAULT };
+    const dir = switch (dirOf(s, at_fdcwd, path)) {
+        .dir => |d| d,
+        .closed => return .{ .err = .BADF },
+        .foreign => return .foreign,
+    };
+    const value: u32 = @bitCast(@as(i32, dir.handle));
+    if (path.len == 0) return .{ .err = .NOENT };
+    const base = if (value == vfs_mod.root_handle_value) vfs_mod.root_inode else (s.vfs.handle(value) catch return .{ .err = .NOENT }).inode;
+    const ino = s.vfs.lookupEx(base, path, follow) catch |err| return .{ .err = errnoOf(err) };
+    if (only_dir and s.vfs.inodes[ino].kind != .dir) return .{ .err = .NOTDIR };
+    s.vfs.need(ino, .{ .read = true }) catch |err| return .{ .err = errnoOf(err) };
+    return .{ .inode = ino };
 }
 
 /// The errno of an `open` that failed: Linux says that a directory cannot
@@ -2115,8 +2147,10 @@ fn writeFromUnsynced(s: *Sim, fd: i32, bufs: []const []const u8, offset: ?u64) u
 /// `readv`, `writev`, `preadv`, `pwritev`: the first `iovecs_max` vectors
 /// (a short transfer is always allowed).
 fn vectors(s: *Sim, fd: i32, iov_ptr: u64, count: u64, offset: ?u64, comptime direction: Direction) u64 {
-    if (refused(s, fd, direction)) |e| return fail(e);
-    if (count == 0) return 0;
+    if (offset) |at| if (@as(i64, @bitCast(at)) < 0) return fail(.INVAL);
+    // Of nothing, Linux reads a directory too.
+    if (refused(s, fd, direction)) |e| if (e != .ISDIR) return fail(e);
+    if (count == 0) return readNothing(s, fd, direction);
     if (iov_ptr == 0) return fail(.FAULT);
     if (count > 1024) return fail(.INVAL);
     const Vec = extern struct { base: u64, len: u64 };
@@ -2128,11 +2162,22 @@ fn vectors(s: *Sim, fd: i32, iov_ptr: u64, count: u64, offset: ?u64, comptime di
         bufs[n] = userBytes(v.base, v.len) orelse return fail(.FAULT);
         n += 1;
     }
-    if (n == 0) return 0;
-    return switch (direction) {
-        .read => readInto(s, fd, bufs[0..n], offset),
-        .write => writeFrom(s, fd, @ptrCast(bufs[0..n]), offset),
-    };
+    if (n == 0) return readNothing(s, fd, direction);
+    if (refused(s, fd, direction)) |e| return fail(e);
+    switch (direction) {
+        .read => {
+            const got = readInto(s, fd, bufs[0..n], offset);
+            return if (got == 0) readNothing(s, fd, .read) else got;
+        },
+        .write => return writeFrom(s, fd, @ptrCast(bufs[0..n]), offset),
+    }
+}
+
+/// `readv` tells who watches the file also when it read nothing, which
+/// `read` does not.
+fn readNothing(s: *Sim, fd: i32, direction: Direction) u64 {
+    if (direction == .read) s.notifyHandle(valueOf(resolve(s, fd)), sysnotify.in_access, true);
+    return 0;
 }
 
 fn lseek(s: *Sim, fd: i32, offset: i64, whence: u32) u64 {
@@ -2673,6 +2718,26 @@ fn conflict(node: u16, value: u32, inode: vfs_mod.InodeId, start: u64, end: u64,
     return null;
 }
 
+/// Whether a lock of this kind on `inode` has to wait: for how long at the
+/// most, where only a program outside the test is in the way
+/// (`Env.lockedByAnother`: it has the file by `flock` and by `fcntl`).
+const Way = struct { until_ns: ?u64 = null };
+
+fn inTheWay(s: *Sim, node: u16, value: u32, inode: vfs_mod.InodeId, start: u64, end: u64, exclusive: bool, whole_file: bool) ?Way {
+    if (s.outerLockUntil(inode, exclusive)) |until| return .{ .until_ns = if (until == std.math.maxInt(u64)) null else until };
+    return if (conflict(node, value, inode, start, end, exclusive, whole_file) != null) .{} else null;
+}
+
+/// Whether a task of the test has a lock on `inode` that one of this kind
+/// would have to wait for.
+pub fn anyLock(node: u16, inode: vfs_mod.InodeId, exclusive: bool) bool {
+    for (&ranges) |*r| if (r.live() and r.node == node and r.inode == inode and (exclusive or r.write)) return true;
+    return false;
+}
+
+/// What `F_GETLK` says of a lock outside the test: no process of it.
+const outer_pid: i32 = 0x0F_FFFF;
+
 /// The owner of a process's POSIX record locks in `ranges`: 0 for the
 /// node's own process, and from `posix_owner_base` for the others
 /// (`Sim.spawnProcess`). No handle's value is 0, or reaches `fd_bit`.
@@ -2737,6 +2802,10 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
     }
     if (cmd == 36) { // F_OFD_GETLK: what would be in the way, if anything
         const r = conflict(node, value, inode, lo, end, fl.type == f_wrlck, false) orelse {
+            if (s.outerLockUntil(inode, fl.type == f_wrlck) != null) {
+                fl.* = .{ .type = if (s.outerLockUntil(inode, false) != null) f_wrlck else f_rdlck, .whence = 0, .start = 0, .len = 0, .pid = outer_pid };
+                return 0;
+            }
             fl.type = f_unlck;
             return 0;
         };
@@ -2753,7 +2822,7 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
     if (fl.type == f_rdlck and !h.readable) return fail(.BADF);
     if (exclusive and !h.writable) return fail(.BADF);
     if (fl.type != f_unlck and s.omits(.file_lock, h)) return 0;
-    if (fl.type != f_unlck and conflict(node, value, inode, lo, end, exclusive, false) != null) {
+    if (fl.type != f_unlck and inTheWay(s, node, value, inode, lo, end, exclusive, false) != null) {
         if (cmd == 37) return fail(.AGAIN);
         const w = for (&waiters) |*w| {
             if (!w.used) break w;
@@ -2763,8 +2832,8 @@ fn ofdLock(s: *Sim, fd: i32, raw_number: i32, cmd: u32, arg: u64, posix: bool) u
         };
         w.* = .{ .used = true, .node = node, .proc = s.currentProc(), .value = valueOf(fd), .number = raw_number };
         defer w.* = .{};
-        while (conflict(node, value, inode, lo, end, exclusive, false) != null) {
-            s.waitNetwork(null) catch return fail(.INTR);
+        while (inTheWay(s, node, value, inode, lo, end, exclusive, false)) |way| {
+            s.waitNetwork(way.until_ns) catch return fail(.INTR);
             // Its file was closed by another task meanwhile: Linux's call
             // holds the file it began with, takes the lock on it, and the
             // lock goes with that file at once. Nothing is held.
@@ -2889,7 +2958,7 @@ fn flock(s: *Sim, fd: i32, operation: u64) u64 {
             break;
         }
         if (kind == lock_un) return 0;
-        if (conflict(node, value, inode, 0, to_end, exclusive, true) == null) break;
+        const way = inTheWay(s, node, value, inode, 0, to_end, exclusive, true) orelse break;
         if (op & lock_nb != 0) return fail(.AGAIN);
         const w = waiter orelse for (&waiters) |*w| {
             if (w.used) continue;
@@ -2904,12 +2973,12 @@ fn flock(s: *Sim, fd: i32, operation: u64) u64 {
         // it began with, waits on, takes the lock once it is free, and
         // the lock goes with the file as the call ends. Nothing is held.
         if (w.closed) {
-            while (conflict(node, value, inode, 0, to_end, exclusive, true) != null) {
-                s.waitNetwork(null) catch return fail(.INTR);
+            while (inTheWay(s, node, value, inode, 0, to_end, exclusive, true)) |still| {
+                s.waitNetwork(still.until_ns) catch return fail(.INTR);
             }
             return 0;
         }
-        s.waitNetwork(null) catch return fail(.INTR);
+        s.waitNetwork(way.until_ns) catch return fail(.INTR);
     }
     for (&ranges) |*r| if (!r.live()) {
         r.* = .{ .used = true, .node = node, .value = value, .inode = inode, .start = 0, .end = to_end, .write = exclusive, .flock = true };
@@ -3098,7 +3167,13 @@ fn changePath(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32, change: Change) ?u
     if (!s.modelsPermissions()) {
         // Only `chmod` was answered before permissions were modelled; the
         // others are as they were, not the simulation's.
-        return if (change == .mode and flags == 0 and dirfd == at_fdcwd) access(s, dirfd, path_ptr, 0) else null;
+        if (change != .mode or flags != 0 or dirfd != at_fdcwd) return null;
+        const rc = access(s, dirfd, path_ptr, 0);
+        if (rc == 0 and s.vfs.notify != null) switch (inodeAt(s, path_ptr, true, false)) {
+            .inode => |ino| s.notifyAttributes(ino, s.vfs.last_entry),
+            else => {},
+        };
+        return rc;
     }
     if (flags & ~@as(u32, at_symlink_nofollow) != 0) return null;
     const path = cstr(path_ptr) orelse return fail(.FAULT);
@@ -3119,7 +3194,15 @@ fn changePath(s: *Sim, dirfd: i32, path_ptr: u64, flags: u32, change: Change) ?u
 
 /// `fchmod` and `fchown`.
 fn changeOpen(s: *Sim, fd: i32, change: Change) u64 {
-    if (!s.modelsPermissions()) return if (fd == root_fd or handleOf(s, fd) != null) 0 else fail(.BADF);
+    if (!s.modelsPermissions()) {
+        if (fd == root_fd) {
+            s.notifyAttributes(vfs_mod.root_inode, vfs_mod.no_entry);
+            return 0;
+        }
+        if (handleOf(s, fd) == null) return fail(.BADF);
+        s.notifyHandle(valueOf(fd), sysnotify.in_attrib, false);
+        return 0;
+    }
     const io = s.io();
     if (fd == root_fd) {
         const d = Sim.rootDir();
@@ -3510,6 +3593,7 @@ fn getdents(s: *Sim, fd: i32, buf_ptr: u64, len: u64) u64 {
         h.list[0] += 1;
     }
     h.pos = h.list[0];
+    s.notifyHandle(valueOf(fd), sysnotify.in_access, true);
     return used;
 }
 

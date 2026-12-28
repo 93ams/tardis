@@ -5,7 +5,8 @@ const std = @import("std");
 const tardis = @import("tardis");
 
 /// Replaces `config` "atomically" via a temp file and rename, but forgets to
-/// fsync the temp file first. Correct on ext4 (auto_da_alloc), broken on xfs.
+/// fsync the temp file first. Correct on ZFS, whose changes reach the disk in
+/// order; broken on XFS, and on ext4, where the file can be found as zeros.
 fn buggyReplace(env: *tardis.Env) !void {
     const io = env.io;
     try env.dir.writeFile(io, .{ .sub_path = "config", .data = "old-config" });

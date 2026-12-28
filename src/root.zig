@@ -48,6 +48,7 @@ pub const TargetOutcome = directed.Outcome;
 /// Experimental (docs/stability.md).
 pub const CrashSurvival = directed.Survival;
 const edges_mod = @import("search/edges.zig");
+const Branching = @import("search/branch.zig").Branching;
 const places_mod = @import("search/places.zig");
 /// Two targets in one run (`TargetsReport.pairs`).
 pub const TargetPairs = directed.Pairs;
@@ -77,6 +78,20 @@ pub const workload = @import("check/workload.zig");
 /// What told a failure from the nearest run that passes
 /// (`ShrinkReport.explanation`). Experimental (docs/stability.md).
 pub const explain = @import("check/explain.zig");
+/// An HTTP service and an object store that fail as real ones do.
+/// Experimental (docs/stability.md).
+pub const services = @import("check/services.zig");
+/// Runs held to a TLA+ specification by TLC. Experimental
+/// (docs/stability.md).
+pub const tla = @import("check/tla.zig");
+const answers_mod = @import("check/answers.zig");
+/// What a command gives (`Env.answerProgram`). Experimental
+/// (docs/stability.md).
+pub const Answer = answers_mod.Answer;
+/// The answers of a program and the commands that had them
+/// (`Env.answerProgram`). Experimental (docs/stability.md).
+pub const Answered = answers_mod.Answered;
+const page = @import("check/page.zig");
 /// The services of several nodes, and rolling upgrades. Experimental
 /// (docs/stability.md).
 pub const cluster = @import("check/cluster.zig");
@@ -89,6 +104,7 @@ pub const ledger = @import("check/ledger.zig");
 pub const peer = @import("check/peer.zig");
 const oracle = @import("check/oracle.zig");
 const forkserver = @import("sim/forkserver.zig");
+const hostspeed = @import("sim/hostspeed.zig");
 const syscalls = @import("sim/syscalls.zig");
 const sysstep = @import("sim/sysstep.zig");
 const syssignal = @import("sim/syssignal.zig");
@@ -700,9 +716,10 @@ pub const Options = struct {
     /// the trace files of `trace_dir`. Tests use `std.testing.io` when
     /// this is null; elsewhere nothing is kept or written without it.
     corpus_io: ?std.Io = null,
-    /// A directory where a failure leaves its trace: the last
-    /// `limits.trace_ring_len` events of the failing run, in the format
-    /// of `traceJson` (`docs/trace.md`), in
+    /// A directory where a failure leaves a page to read,
+    /// `<test>-<persona>-<seed>.html`, and its trace: the last 4,096
+    /// events of the failing run (`limits.trace_ring_len` if that is
+    /// more), in the format of `traceJson` (`docs/trace.md`), in
     /// `<test>-<persona>-<seed>.trace.json`, and of the shrunk run in
     /// `...shrunk.trace.json` (a name that is taken gets a number). A continuous-integration job uploads the
     /// directory (`docs/reproducing.md`). In tests `TARDIS_TRACE_DIR`
@@ -743,11 +760,22 @@ pub const Options = struct {
     /// epochs (`epoch_iterations`) and gives the same results for any
     /// number of workers above one.
     ///
-    /// In system-call mode a program that links libc runs on one thread,
-    /// whatever this says: the C library is the process's, not a
-    /// simulator's (`campaignThreads`). `fork` is no way round it: it is
-    /// off in that mode.
+    /// In system-call mode a program that links libc has processes instead
+    /// of threads (revision 225): the C library is the process's, not a
+    /// simulator's. Each is a fork of this one as the campaign begins, so
+    /// what the body writes to memory of its own stays there, and a fault
+    /// that only comes after many runs in one process may come with one
+    /// worker and not with several. (This process alone, with the security
+    /// layer attached, with `resume_campaign`, or when it has threads of
+    /// its own.) `fork` is off in that mode.
     workers: u32 = 1,
+    /// Asks Windows for full speed, for this process and until it ends
+    /// (revision 226). Windows runs a program in the background, as one
+    /// started by an editor or a script is, at a lower clock and on the
+    /// smaller cores: campaigns took two to four times as long on the
+    /// machine measured. It costs the power that Windows meant to save.
+    /// `TARDIS_FULL_SPEED=1` asks for a whole test run. Nothing elsewhere.
+    full_speed: bool = false,
     /// Guided exploration on several workers: each epoch's iterations are
     /// planned from one corpus snapshot. Smaller epochs feed new coverage
     /// back sooner; larger ones keep more threads busy.
@@ -991,7 +1019,9 @@ pub const FailureLog = struct {
     /// Failing runs beyond `entries_max`: counted, not shrunk or logged.
     dropped: u32 = 0,
 
-    /// The logged failures, in iteration order.
+    /// The logged failures, in the order of the campaign. (That is by
+    /// iteration, but under `.directed` and `.branching`, where a run has
+    /// the iteration of the one it was made from.)
     pub fn slice(l: *const FailureLog) []const Entry {
         return l.entries[0..l.len];
     }
@@ -1141,10 +1171,22 @@ fn writeRecordedCalls(gpa: Allocator, s: *Sim, r: *const rules.Recorder, path: [
 /// run as found.
 threadlocal var trace_number_last: u32 = 0;
 
+/// What the page of a failure says beside its events.
+const FailedRun = struct {
+    err: anyerror,
+    /// Empty: the seed says it all, or `token_too_long`.
+    token: []const u8 = "",
+    token_too_long: bool = false,
+    shrunk: ?page.Page.Shrunk = null,
+    why: ?*const Explained = null,
+};
+
 /// Writes the trace ring, which holds the run that has just failed, to
-/// `Options.trace_dir`. `print`: the failure is being reported. One that
-/// is not leaves a file only when the options named the directory.
-fn writeFailureTrace(s: *Sim, persona: Persona, seed: u64, shrunk: bool, print: bool) void {
+/// `Options.trace_dir`, as a trace and as a page. `print`: the failure is
+/// being reported. One that is not leaves files only when the options named
+/// the directory.
+fn writeFailureTrace(s: *Sim, persona: Persona, seed: u64, f: FailedRun, print: bool) void {
+    const shrunk = f.shrunk != null;
     if (!print and !s.config.trace_always) return;
     const dir = s.config.trace_dir orelse return;
     const io = s.config.trace_io orelse return;
@@ -1168,9 +1210,10 @@ fn writeFailureTrace(s: *Sim, persona: Persona, seed: u64, shrunk: bool, print: 
     // checks share: a name that is taken gets a number. The shrunk run
     // takes the number of the run it was shrunk from.
     var number: u32 = if (shrunk) trace_number_last else 0;
+    var suffix_buf: [16]u8 = undefined;
+    var suffix: []const u8 = "";
     const path = while (true) : (number += 1) {
-        var suffix_buf: [16]u8 = undefined;
-        const suffix = if (number == 0) "" else std.fmt.bufPrint(&suffix_buf, "-{d}", .{number}) catch unreachable;
+        suffix = if (number == 0) "" else std.fmt.bufPrint(&suffix_buf, "-{d}", .{number}) catch unreachable;
         const p = std.fmt.allocPrint(s.gpa, "{s}{c}{s}-{s}-{x:0>16}{s}{s}.trace.json", .{ dir, std.fs.path.sep, safe[0..n], @tagName(persona), seed, suffix, if (shrunk) ".shrunk" else "" }) catch return;
         if (shrunk or number == 999) break p;
         cwd.access(io, p, .{}) catch break p;
@@ -1182,24 +1225,63 @@ fn writeFailureTrace(s: *Sim, persona: Persona, seed: u64, shrunk: bool, print: 
         if (print) std.debug.print("tardis: cannot write trace {s} ({s})\n", .{ path, @errorName(err) });
         return;
     };
-    if (print) std.debug.print("tardis: trace of the {s} run (its last {d} events at most) written to {s}\n", .{ if (shrunk) "shrunk" else "failing", s.config.limits.trace_ring_len, path });
+    // One page for a failure: the shrunk run's takes the place of the
+    // page of the run as it was found.
+    out.clearRetainingCapacity();
+    const p: page.Page = .{
+        .name = full,
+        .err = f.err,
+        .persona = @tagName(persona),
+        .seed = seed,
+        .token = f.token,
+        .token_too_long = f.token_too_long,
+        .command = replayCommand(),
+        .shrunk = f.shrunk,
+        .events = &s.trace,
+        .why = if (f.why) |w| .{ .what = &w.what, .failing = &w.failing, .passing = if (w.what.told_apart != null) &w.passing else null } else null,
+    };
+    if (writePage(&p, s.gpa, &out, io, dir, safe[0..n], suffix)) |page_path| {
+        defer s.gpa.free(page_path);
+        if (print) std.debug.print("tardis: the {s} run as a page: {s}\n", .{ if (shrunk) "shrunk" else "failing", page_path });
+    } else |err| if (print) std.debug.print("tardis: cannot write the {s} run as a page ({s})\n", .{ if (shrunk) "shrunk" else "failing", @errorName(err) });
+    if (print) std.debug.print("tardis: its trace (the last {d} events at most): {s}\n", .{ s.trace.ring.len, path });
 }
 
-var trap_env: std.atomic.Value(u8) = .init(0); // 0 unknown, 1 off, 2 on
+/// The page's path, for the caller to free.
+fn writePage(p: *const page.Page, gpa: std.mem.Allocator, out: *std.Io.Writer.Allocating, io: std.Io, dir: []const u8, who: []const u8, suffix: []const u8) ![]const u8 {
+    try page.write(p, gpa, &out.writer);
+    const path = try std.fmt.allocPrint(gpa, "{s}{c}{s}-{s}-{x:0>16}{s}.html", .{ dir, std.fs.path.sep, who, p.persona, p.seed, suffix });
+    errdefer gpa.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+    return path;
+}
+
+var trap_env: std.atomic.Value(u8) = .init(0);
 
 fn trapSyscallsFromEnv() bool {
-    if (!builtin.is_test or !syscalls.supported) return false;
-    switch (trap_env.load(.monotonic)) {
+    return syscalls.supported and flagFromEnv(&trap_env, "TARDIS_TRAP_SYSCALLS");
+}
+
+var full_speed_env: std.atomic.Value(u8) = .init(0);
+
+fn fullSpeedFromEnv() bool {
+    return hostspeed.supported and flagFromEnv(&full_speed_env, "TARDIS_FULL_SPEED");
+}
+
+/// `name` is `1`: read once, in test builds. `known`: 0 not read, 1 no, 2 yes.
+fn flagFromEnv(known: *std.atomic.Value(u8), name: []const u8) bool {
+    if (!builtin.is_test) return false;
+    switch (known.load(.monotonic)) {
         1 => return false,
         2 => return true,
         else => {},
     }
     const a = std.heap.page_allocator;
-    const on = if (std.testing.environ.getAlloc(a, "TARDIS_TRAP_SYSCALLS")) |text| blk: {
+    const on = if (std.testing.environ.getAlloc(a, name)) |text| blk: {
         defer a.free(text);
         break :blk std.mem.eql(u8, text, "1");
     } else |_| false;
-    trap_env.store(if (on) 2 else 1, .monotonic);
+    known.store(if (on) 2 else 1, .monotonic);
     return on;
 }
 
@@ -1276,6 +1358,8 @@ pub const Error = error{
     /// An expectation registered with `env.calls().expect` was broken
     /// (revision 182).
     ExpectationFailed,
+    /// A program was run in a way no answer of `Env.answerProgram` fits.
+    UnexpectedCommand,
 };
 
 /// A simulated process: what a program registered with
@@ -1313,6 +1397,8 @@ pub const Process = struct {
     /// go of them. At most 16 together (`error.SystemResources`).
     inherited_files: []const std.Io.File = &.{},
     inherited_dirs: []const std.Io.Dir = &.{},
+    /// `Env.answerProgram`'s: which answer it is.
+    answer: ?*anyopaque = null,
 
     /// From now on `signal` is noted instead of ending the program:
     /// `waitSignal` or `takeSignal` give it. Revision 218. Experimental
@@ -1380,6 +1466,7 @@ pub const Env = struct {
     /// Generates a value of type `T` (structure-aware; see `fuzz.zig`).
     /// Slices are freed automatically at the end of the iteration.
     pub fn fuzz(env: *Env, comptime T: type) !T {
+        env.sim.orderAll();
         var g = env.sim.generator();
         return g.value(T);
     }
@@ -1388,6 +1475,7 @@ pub const Env = struct {
     /// open handles are invalidated, `env.allocator` is wiped, and the
     /// filesystem keeps only what `mode` lets survive.
     pub fn crashAndReboot(env: *Env, mode: CrashMode) !void {
+        env.sim.orderAll();
         env.sim.crashAndReboot(mode);
     }
 
@@ -1416,6 +1504,7 @@ pub const Env = struct {
     /// (`sim/rules.zig`; plan4.md R1, revision 177). Experimental
     /// (docs/stability.md).
     pub fn calls(env: *Env) Calls {
+        env.sim.orderAll();
         return .{ .sim = env.sim };
     }
 
@@ -1425,6 +1514,7 @@ pub const Env = struct {
     /// become any user: this is the test's doing, not a `setuid`.
     /// Revision 212. Experimental (docs/stability.md).
     pub fn setUser(env: *Env, user: User) void {
+        env.sim.orderAll();
         env.sim.setUser(user);
     }
 
@@ -1433,6 +1523,7 @@ pub const Env = struct {
     /// asked by the test, so nobody is refused. Revision 212. Experimental
     /// (docs/stability.md).
     pub fn fileAttrs(env: *Env, path: []const u8) !FileAttrs {
+        env.sim.orderAll();
         return env.sim.fileAttrs(path);
     }
 
@@ -1443,6 +1534,7 @@ pub const Env = struct {
     /// file its program may not read or write. Revision 212. Experimental
     /// (docs/stability.md).
     pub fn setFileAttrs(env: *Env, path: []const u8, attrs: FileAttrs) !void {
+        env.sim.orderAll();
         try env.sim.setFileAttrs(path, attrs);
     }
 
@@ -1467,6 +1559,7 @@ pub const Env = struct {
     /// survive a power loss), so call it before the code under test
     /// starts. At most three devices can be mounted in a run.
     pub fn mountDevice(env: *Env, sub_path: []const u8, options: DeviceOptions) !void {
+        env.sim.orderAll();
         _ = try env.sim.mountDevice(sub_path, options);
     }
 
@@ -1512,6 +1605,7 @@ pub const Env = struct {
     /// env.setResourceLimits(.{ .disk_pages = 16, .open_files = 8 });
     /// ```
     pub fn setResourceLimits(env: *Env, limits: ResourceLimits) void {
+        env.sim.orderAll();
         env.sim.setResourceLimits(limits);
     }
 
@@ -1544,17 +1638,42 @@ pub const Env = struct {
     /// try env.seedFile("etc/app.conf", "port=8080\n");
     /// ```
     pub fn seedFile(env: *Env, sub_path: []const u8, contents: []const u8) !void {
+        env.sim.orderAll();
         _ = try env.sim.seedFile(sub_path, contents);
+    }
+
+    /// Another program, which is not in the test, has a lock on the file at
+    /// `sub_path` for `ns` from now (revision 233): `tryLock`, `flock` with
+    /// `LOCK_NB` and the like are refused, `lock` waits until it lets go,
+    /// and on `windows_ntfs`, whose locks are mandatory, reads and writes
+    /// fail while the lock is exclusive. The file is made if it is not
+    /// there, as `seedFile` makes one, which also makes the names durable
+    /// that wait for a sync: where that matters, make it before. `std.math.maxInt(u64)`: for the rest
+    /// of the run. A power loss of the node ends it; a crash of the process
+    /// under test alone does not. With system calls it counts for `flock`
+    /// and for `fcntl` both. It is the file that is locked, whatever it is
+    /// called by then. `error.LockedInTest`: a task of the test has a lock
+    /// that this one would have to wait for. At most 8 on a node at a
+    /// time. Experimental (docs/stability.md).
+    ///
+    /// ```zig
+    /// try env.lockedByAnother("app.lock", .exclusive, 2 * std.time.ns_per_s);
+    /// ```
+    pub fn lockedByAnother(env: *Env, sub_path: []const u8, lock: enum { shared, exclusive }, ns: u64) !void {
+        env.sim.orderAll();
+        try env.sim.lockedByAnother(sub_path, lock == .exclusive, ns);
     }
 
     /// The next `successes` operations of kind `op` succeed; the one after
     /// fails with `err` (converted into that operation's error set).
     pub fn injectIoErrorAfter(env: *Env, op: OpKind, successes: u32, err: anyerror) void {
+        env.sim.orderAll();
         env.sim.plan.addTargeted(.{ .op = op, .remaining_successes = successes, .err = err });
     }
 
     /// Sleeps the caller for `delta_ns` of virtual time (other tasks run).
     pub fn advanceTimeNs(env: *Env, delta_ns: u64) !void {
+        env.sim.orderAll();
         env.sim.advanceTime(delta_ns);
     }
 
@@ -1605,6 +1724,7 @@ pub const Env = struct {
     /// in it, among the dropped tasks', which stay allocated and are not
     /// leak-checked for the rest of the run.
     pub fn crashAt(env: *Env, at: CrashAt) void {
+        env.sim.orderAll();
         if (at.process) |p| {
             if (p.number == 0) @panic("tardis: crashAt of a node's own process (0): crash the node instead");
             env.sim.armCrash(p.node, p.number, at.after_file_ops, at.within, null);
@@ -1613,6 +1733,7 @@ pub const Env = struct {
 
     /// Whether a crash armed by `crashAt` has yet to come.
     pub fn crashArmed(env: *const Env) bool {
+        env.sim.orderAll();
         return env.sim.crashArmed() and !env.sim.chaosArmed();
     }
 
@@ -1635,6 +1756,7 @@ pub const Env = struct {
     /// from it in an order no seed decides: it makes runs repeat only on
     /// one worker. docs/guide.md §12.
     pub fn reseedThreaded(env: *Env, threaded: *std.Io.Threaded) void {
+        env.sim.orderAll();
         var seed: [std.Io.Threaded.Csprng.seed_len]u8 = undefined;
         env.io.random(&seed);
         // Its own lock, as its `random` takes it to read the generator.
@@ -1645,19 +1767,21 @@ pub const Env = struct {
 
     /// Crashes so far in this run (`crashAndReboot`, `crashAt` and injected ones).
     pub fn crashCount(env: *const Env) u32 {
+        env.sim.orderAll();
         return env.sim.crash_count;
     }
 
     /// Fails if any handle (other than `env.dir`), task (other than the
     /// caller), or `env.allocator` allocation is still live.
     pub fn expectNoLeaks(env: *Env) !void {
+        env.sim.orderAll();
         return expectNoLeaksExcluding(env.sim, 0);
     }
 
     /// Records that `cond` held at least once across the campaign is required.
     pub fn sometimes(env: *Env, comptime name: []const u8, cond: bool) void {
         env.sim.catalog.sometimes(name, cond);
-        if (cond) env.sim.cover(explore.labelHash(name));
+        if (cond) env.sim.coverNamed(explore.labelHash(name));
     }
 
     // --- chaos, liveness, cost ledger (M4) ----------------------------------
@@ -1668,6 +1792,7 @@ pub const Env = struct {
     /// clocks, or heals everything. Its choices are ordinary decisions, so
     /// failures under chaos replay and shrink. Stop it with `heal`.
     pub fn startChaos(env: *Env, nemesis: Nemesis) !void {
+        env.sim.orderAll();
         const s = env.sim;
         s.chaos_active = true;
         s.chaos_generation +%= 1;
@@ -1683,19 +1808,21 @@ pub const Env = struct {
     /// probabilistic fault class, so the system can be checked for recovery
     /// with `eventually`.
     pub fn heal(env: *Env) void {
+        env.sim.orderAll();
         const s = env.sim;
         s.chaos_active = false;
         env.healAll();
         env.healNodes();
         s.disarmChaos();
         s.plan.enabled = @splat(false);
-        s.trace.record(s.now_ns, s.current, .note, 0, 0, 0, "heal");
+        s.traceOnly(.note, 0, 0, 0, "heal");
     }
 
     /// Returns once chaos has healed: immediately if no chaos is active, at
     /// the drawn heal time under `Options.chaos`, or (after a manual
     /// `startChaos`) when the test calls `heal` from another task.
     pub fn awaitHeal(env: *Env) !void {
+        env.sim.orderAll();
         const s = env.sim;
         while (s.chaos_active) {
             // `crashAndReboot` took the task that heals with the rest.
@@ -1743,6 +1870,7 @@ pub const Env = struct {
     /// leave a C library's lock held, like one ended by a deadlock
     /// (`droppedInCallSeed`).
     pub fn expectProgress(env: *Env, comptime name: []const u8, bound: ProgressBound) void {
+        env.sim.orderAll();
         if (bound.within_ns == 0 and bound.within_steps == 0) @panic("tardis: expectProgress needs a bound (within_ns or within_steps)");
         env.sim.watchArm(explore.labelHash(name), name, bound.within_ns, bound.within_steps);
     }
@@ -1753,11 +1881,13 @@ pub const Env = struct {
     /// for `name` this does nothing, so the code under test can call it
     /// unconditionally.
     pub fn progress(env: *Env, comptime name: []const u8) void {
+        env.sim.orderAll();
         _ = env.sim.watchFeed(explore.labelHash(name));
     }
 
     /// Ends the watch on `name` (the work it watched is done).
     pub fn progressDone(env: *Env, comptime name: []const u8) void {
+        env.sim.orderAll();
         env.sim.watchDisarm(explore.labelHash(name));
     }
 
@@ -1775,6 +1905,7 @@ pub const Env = struct {
     /// `check`, as `expectProgress`; `sim`'s loop form keeps promises but
     /// never checks them.
     pub fn promise(env: *Env, comptime name: []const u8, key: u64, bound: ProgressBound) void {
+        env.sim.orderAll();
         if (bound.within_ns == 0 and bound.within_steps == 0) @panic("tardis: promise needs a bound (within_ns or within_steps)");
         env.sim.promiseArm(explore.labelHash(name), name, key, bound.within_ns, bound.within_steps);
     }
@@ -1784,11 +1915,13 @@ pub const Env = struct {
     /// the code under test can call it unconditionally: an answer sent
     /// twice is not a failure here.
     pub fn fulfil(env: *Env, comptime name: []const u8, key: u64) void {
+        env.sim.orderAll();
         _ = env.sim.promiseFulfil(explore.labelHash(name), key);
     }
 
     /// Promises of `name` made and not yet fulfilled.
     pub fn promisesOutstanding(env: *const Env, comptime name: []const u8) u32 {
+        env.sim.orderAll();
         return env.sim.promisesOutstanding(explore.labelHash(name));
     }
 
@@ -1798,11 +1931,13 @@ pub const Env = struct {
     /// error; setting timestamps does nothing and succeeds) and never
     /// reaches the real system; a failure report lists them.
     pub fn refusedCalls(env: *const Env) []const []const u8 {
+        env.sim.orderAll();
         return env.sim.refusedCalls();
     }
 
     /// Cost counters for this run so far.
     pub fn stats(env: *const Env) Sim.Stats {
+        env.sim.orderAll();
         return env.sim.stats;
     }
 
@@ -1810,6 +1945,7 @@ pub const Env = struct {
     /// flushes and crashes), on every node. Compare with
     /// `stats().disk_write_bytes` for write amplification.
     pub fn flushedBytes(env: *const Env) u64 {
+        env.sim.orderAll();
         var pages: u64 = 0;
         for (env.sim.nodes) |*n| pages += n.vfs.flushed_pages;
         return pages * vfs.page_bytes;
@@ -1817,17 +1953,18 @@ pub const Env = struct {
 
     /// A coverage point for guided exploration (`Options.explore = .guided`):
     /// each distinct `(name, value)` reached counts as new behaviour, so a
-    /// run reaching it is kept and mutated further. Use small, meaningful
+    /// run reaching it is kept and mutated further. Under `.branching` it is
+    /// a place that later runs go on from. Use small, meaningful
     /// values (a protocol state, a depth, a phase), not raw data. No effect
     /// under random exploration.
     pub fn cover(env: *Env, comptime name: []const u8, value: u64) void {
-        env.sim.cover(decide.mix(explore.labelHash(name), value));
+        env.sim.coverNamed(decide.mix(explore.labelHash(name), value));
     }
 
     /// Fails the iteration with `error.AssertionFailed` if `cond` is false.
     pub fn always(env: *Env, comptime name: []const u8, cond: bool) !void {
         if (env.sim.catalog.always(name, cond)) return;
-        env.sim.trace.record(env.sim.now_ns, env.sim.current, .assertion, 0, 0, 0, name);
+        env.sim.traceOnly(.assertion, 0, 0, 0, name);
         if (env.sim.config.report) std.debug.print("tardis: always(\"{s}\") failed\n", .{name});
         return error.AssertionFailed;
     }
@@ -1843,6 +1980,7 @@ pub const Env = struct {
 
     /// Bytes now allocated on `node`'s heap.
     pub fn heapLiveBytes(env: *const Env, node: NodeId) u64 {
+        env.sim.orderAll();
         return env.sim.nodes[node].heap.live_bytes;
     }
 
@@ -1858,6 +1996,7 @@ pub const Env = struct {
 
         /// The most bytes the node's heap has held since the watch began.
         pub fn peak(w: HeapWatch, env: *const Env) u64 {
+            env.sim.orderAll();
             return env.sim.nodes[w.node].heap.watchPeak(w.slot);
         }
 
@@ -1868,6 +2007,7 @@ pub const Env = struct {
 
         /// Ends the watch, freeing its slot.
         pub fn stop(w: HeapWatch, env: *Env) void {
+            env.sim.orderAll();
             env.sim.nodes[w.node].heap.watchStop(w.slot);
         }
     };
@@ -1875,6 +2015,7 @@ pub const Env = struct {
     /// Starts a `HeapWatch` on `node`; `error.TooManyHeapWatches` past
     /// eight at once on one node.
     pub fn heapWatch(env: *Env, node: NodeId) error{TooManyHeapWatches}!HeapWatch {
+        env.sim.orderAll();
         const h = &env.sim.nodes[node].heap;
         const slot = h.watchStart() orelse return error.TooManyHeapWatches;
         return .{ .node = node, .slot = slot, .start = h.live_bytes };
@@ -1904,6 +2045,7 @@ pub const Env = struct {
     /// the end of the iteration. A daemon that returns an error (other than
     /// `error.Canceled`) fails the iteration under `check`.
     pub fn spawnOn(env: *Env, node: NodeId, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !void {
+        env.sim.orderAll();
         _ = try env.spawnTaskOn(node, function, args);
     }
 
@@ -1942,6 +2084,7 @@ pub const Env = struct {
     /// run (`error.TooManyProcesses`); ids are not reused.
     /// Experimental (docs/stability.md).
     pub fn spawnProcess(env: *Env, node: NodeId, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !ProcessId {
+        env.sim.orderAll();
         const Args = @TypeOf(args);
         const Wrapper = struct {
             fn start(context: *const anyopaque) void {
@@ -1982,6 +2125,7 @@ pub const Env = struct {
     /// already gone is left alone.
     /// Experimental (docs/stability.md).
     pub fn killProcess(env: *Env, process: ProcessId) void {
+        env.sim.orderAll();
         env.sim.killProcess(process.node, process.number);
     }
 
@@ -1996,6 +2140,7 @@ pub const Env = struct {
     /// `.process_crash`); to the body's own it is a panic. False if there
     /// is no such process any more. Experimental (docs/stability.md).
     pub fn signalProcess(env: *Env, process: ProcessId, signal: Signal) bool {
+        env.sim.orderAll();
         return signal_mod.send(env.sim, process.node, process.number, signal);
     }
 
@@ -2003,6 +2148,7 @@ pub const Env = struct {
     /// null once it was waited for, or its node crashed. Experimental
     /// (docs/stability.md).
     pub fn processOf(env: *Env, child: *const std.process.Child) ?ProcessId {
+        env.sim.orderAll();
         const p = env.sim.processOf(child) orelse return null;
         return .{ .node = p.node, .number = p.proc };
     }
@@ -2011,30 +2157,35 @@ pub const Env = struct {
     /// `spawnProcess` started, or a node's own, which all that `spawnOn`
     /// runs there share. Experimental (docs/stability.md).
     pub fn catchSignal(env: *Env, signal: Signal) void {
+        env.sim.orderAll();
         signal_mod.catches(env.sim, signal);
     }
 
     /// As `Process.ignoreSignal`, for the process of the calling task.
     /// Experimental (docs/stability.md).
     pub fn ignoreSignal(env: *Env, signal: Signal) void {
+        env.sim.orderAll();
         signal_mod.ignores(env.sim, signal);
     }
 
     /// As `Process.waitSignal`, for the process of the calling task.
     /// Experimental (docs/stability.md).
     pub fn waitSignal(env: *Env) std.Io.Cancelable!Signal {
+        env.sim.orderAll();
         return signal_mod.wait(env.sim);
     }
 
     /// As `Process.takeSignal`, for the process of the calling task.
     /// Experimental (docs/stability.md).
     pub fn takeSignal(env: *Env) ?Signal {
+        env.sim.orderAll();
         return signal_mod.take(env.sim);
     }
 
     /// Whether `process` is alive: a task or thread of it still running, or
     /// its exit still to close what it had open.
     pub fn processAlive(env: *const Env, process: ProcessId) bool {
+        env.sim.orderAll();
         return env.sim.processAlive(process.node, process.number);
     }
 
@@ -2057,6 +2208,38 @@ pub const Env = struct {
     /// that succeed. Registrations end with the run; registering in
     /// `Options.setup` turns warm starts off.
     pub fn registerProgram(env: *Env, name: []const u8, comptime function: fn (*Process) anyerror!u8) !void {
+        env.sim.orderAll();
+        try env.sim.registerProgram(.{ .name = name, .start = programStart(function) });
+    }
+
+    /// Answers the commands of a program without a function for it
+    /// (revision 232): a spawn of `name` (as in `registerProgram`) gets the
+    /// first of `answers` whose arguments fit and which is not used up. One
+    /// that no answer fits fails the run with `error.UnexpectedCommand`,
+    /// and the report names it. What was spawned is in the result's
+    /// `commands`; it lives as long as the run. Experimental
+    /// (docs/stability.md).
+    ///
+    /// ```zig
+    /// const git = try env.answerProgram("git", &.{
+    ///     .{ .args = &.{ "rev-parse", "HEAD" }, .stdout = "1f2e3d\n" },
+    ///     .{ .args = &.{ "push", "**" }, .stderr = "rejected\n", .exit_code = 1, .times = 1 },
+    ///     .{ .args = &.{ "push", "**" } },
+    /// });
+    /// ```
+    pub fn answerProgram(env: *Env, name: []const u8, answers: []const Answer) !*const Answered {
+        env.sim.orderAll();
+        const answered: *Answered = try .init(env.sim, name, answers);
+        const S = struct {
+            fn run(p: *Process) anyerror!u8 {
+                return answers_mod.run(p, @ptrCast(@alignCast(p.answer.?)));
+            }
+        };
+        try env.sim.registerProgram(.{ .name = name, .start = programStart(S.run), .answering = .{ .ctx = answered, .pick = Answered.pick, .back = Answered.back } });
+        return answered;
+    }
+
+    fn programStart(comptime function: fn (*Process) anyerror!u8) *const fn (*const anyopaque, *anyopaque) void {
         const Wrapper = struct {
             fn start(context: *const anyopaque, result: *anyopaque) void {
                 const slot: *const u8 = @ptrCast(context);
@@ -2071,6 +2254,7 @@ pub const Env = struct {
                     .stdin = view.stdin,
                     .stdout = view.stdout,
                     .stderr = view.stderr,
+                    .answer = view.answer,
                 };
                 var files: [Sim.proc_given_max]std.Io.File = undefined;
                 var dirs: [Sim.proc_given_max]std.Io.Dir = undefined;
@@ -2088,27 +2272,31 @@ pub const Env = struct {
                 @as(*u8, @ptrCast(result)).* = code;
             }
         };
-        try env.sim.registerProgram(.{ .name = name, .start = Wrapper.start });
+        return Wrapper.start;
     }
 
     /// Crashes and reboots one node (see `Sim.crashNode`). Other nodes keep
     /// running; their connections to `node` reset or time out.
     pub fn crashNode(env: *Env, node: NodeId, mode: CrashMode) void {
+        env.sim.orderAll();
         env.sim.crashNode(node, mode);
     }
 
     /// Times `node` has crashed in this run.
     pub fn nodeCrashCount(env: *const Env, node: NodeId) u32 {
+        env.sim.orderAll();
         return env.sim.nodes[node].crash_count;
     }
 
     /// Cuts the directed link `from -> to` (an asymmetric partition).
     pub fn cutLink(env: *Env, from: NodeId, to: NodeId) void {
+        env.sim.orderAll();
         env.sim.setLink(from, to, false);
     }
 
     /// Restores the directed link `from -> to`.
     pub fn healLink(env: *Env, from: NodeId, to: NodeId) void {
+        env.sim.orderAll();
         env.sim.setLink(from, to, true);
     }
 
@@ -2116,24 +2304,28 @@ pub const Env = struct {
     /// flow: a route or a firewall nobody looked after. Until `healIp6` or
     /// `healAll`. Experimental (docs/stability.md).
     pub fn cutIp6(env: *Env, a: NodeId, b: NodeId) void {
+        env.sim.orderAll();
         env.sim.setLink6(a, b, false);
         env.sim.setLink6(b, a, false);
     }
 
     /// Ends `cutIp6`.
     pub fn healIp6(env: *Env, a: NodeId, b: NodeId) void {
+        env.sim.orderAll();
         env.sim.setLink6(a, b, true);
         env.sim.setLink6(b, a, true);
     }
 
     /// Cuts both directions between `a` and `b`.
     pub fn partition(env: *Env, a: NodeId, b: NodeId) void {
+        env.sim.orderAll();
         env.sim.setLink(a, b, false);
         env.sim.setLink(b, a, false);
     }
 
     /// Cuts `node` off from every other node, both directions.
     pub fn isolate(env: *Env, node: NodeId) void {
+        env.sim.orderAll();
         for (0..env.sim.nodes.len) |i| {
             const other: NodeId = @intCast(i);
             if (other == node) continue;
@@ -2145,6 +2337,7 @@ pub const Env = struct {
     /// `extra_ns` on top of its latency; 0 ends it. The disk is slow, not
     /// wrong: nothing fails. Experimental (docs/stability.md).
     pub fn slowDisk(env: *Env, node: NodeId, extra_ns: u64) void {
+        env.sim.orderAll();
         env.sim.slowDisk(node, extra_ns);
     }
 
@@ -2155,12 +2348,14 @@ pub const Env = struct {
     /// (`setResourceLimits` gives a disk of a size.) Experimental
     /// (docs/stability.md).
     pub fn fillDisk(env: *Env, node: NodeId, full: bool) void {
+        env.sim.orderAll();
         env.sim.fillDisk(node, full);
     }
 
     /// Ends what `slowDisk` and `fillDisk` did, on every node.
     /// Experimental (docs/stability.md).
     pub fn healDisks(env: *Env) void {
+        env.sim.orderAll();
         for (env.sim.nodes, 0..) |*n, i| {
             if (n.disk_extra_ns != 0) env.sim.slowDisk(@intCast(i), 0);
             if (n.vfs.full) env.sim.fillDisk(@intCast(i), false);
@@ -2172,12 +2367,14 @@ pub const Env = struct {
     /// machine that is overloaded, or that swaps. What it computes in
     /// between still takes no time. Experimental (docs/stability.md).
     pub fn slowNode(env: *Env, node: NodeId, extra_ns: u64) void {
+        env.sim.orderAll();
         env.sim.slowNode(node, extra_ns);
     }
 
     /// Ends what `slowNode`, `slowDisk` and `fillDisk` did, on every node.
     /// Experimental (docs/stability.md).
     pub fn healNodes(env: *Env) void {
+        env.sim.orderAll();
         env.healDisks();
         for (env.sim.nodes, 0..) |*n, i| {
             if (n.op_extra_ns != 0) env.sim.slowNode(@intCast(i), 0);
@@ -2190,6 +2387,7 @@ pub const Env = struct {
     /// every run. What is on its way arrives as it would have; `.{}` makes
     /// the link as `NetOptions` has it. Experimental (docs/stability.md).
     pub fn shapeLink(env: *Env, from: ?NodeId, to: ?NodeId, shape: LinkShape) void {
+        env.sim.orderAll();
         env.sim.shapeLink(from, to, shape);
     }
 
@@ -2197,11 +2395,13 @@ pub const Env = struct {
     /// every node) arrives `extra_ns` later than its latency has it; 0, or
     /// `healAll`, ends it. Experimental (docs/stability.md).
     pub fn slowLink(env: *Env, from: ?NodeId, to: ?NodeId, extra_ns: u64) void {
+        env.sim.orderAll();
         env.sim.slowLink(from, to, extra_ns);
     }
 
     /// Heals every link: none is cut, and none slowed by `slowLink`.
     pub fn healAll(env: *Env) void {
+        env.sim.orderAll();
         if (env.sim.net.anySlow()) env.sim.slowLink(null, null, 0);
         if (env.sim.net.anyCut6()) for (0..env.sim.nodes.len) |a| {
             for (0..env.sim.nodes.len) |b| env.sim.setLink6(@intCast(a), @intCast(b), true);
@@ -2214,17 +2414,20 @@ pub const Env = struct {
     /// Steps `node`'s real-time clock (an NTP step; monotonic clocks are
     /// unaffected).
     pub fn stepClock(env: *Env, node: NodeId, delta_ns: i64) void {
+        env.sim.orderAll();
         env.sim.stepClock(node, delta_ns);
     }
 
     /// Registers `name` in virtual DNS. `node<N>` and `localhost` always resolve.
     pub fn addHost(env: *Env, name: []const u8, node: NodeId) void {
+        env.sim.orderAll();
         env.sim.addHost(name, node);
     }
 
     /// First error returned by a daemon this iteration, if any. `check`
     /// fails the iteration with it; `sim` users should check it themselves.
     pub fn daemonError(env: *const Env) ?anyerror {
+        env.sim.orderAll();
         env.sim.touchGlobal(); // any task's failure sets it
         return env.sim.daemon_error;
     }
@@ -2653,7 +2856,7 @@ fn campaignFromEnv(gpa: Allocator, o: *Options) void {
         defer gpa.free(text);
         if (std.meta.stringToEnum(Explore, std.mem.trim(u8, text, " \t\r\n"))) |e| {
             o.explore = e;
-        } else std.debug.print("tardis: ignoring TARDIS_EXPLORE=\"{s}\" (random, guided or directed)\n", .{text});
+        } else std.debug.print("tardis: ignoring TARDIS_EXPLORE=\"{s}\" (random, guided, directed or branching)\n", .{text});
     } else |_| {}
 }
 
@@ -2732,6 +2935,10 @@ fn BodyThunk(comptime body: fn (*Env) anyerror!void) type {
             const env: *Env = @ptrCast(@alignCast(ctx));
             try runSetup(env);
             try startAutoChaos(env);
+            // What TARDIS draws after the body is nothing to go on from.
+            defer if (env.sim.reached) |r| {
+                r.drawn = env.sim.decider.keyed_draws;
+            };
             return body(env);
         }
     };
@@ -2883,7 +3090,10 @@ fn reportFailure(s: *Sim, err: anyerror, iteration: u32, iterations: u32, seed: 
         s.reported[s.reported_len] = r;
         s.reported_len += 1;
     }
-    if (!s.config.report) return writeFailureTrace(s, persona, seed, false, false);
+    var token_buf: [ShrinkReport.token_bytes_max]u8 = undefined;
+    var failed: FailedRun = .{ .err = err, .token = if (forced.len == 0) "" else shrink.formatToken(&token_buf, @tagName(persona), seed, null, forced) orelse "" };
+    failed.token_too_long = forced.len > 0 and failed.token.len == 0;
+    if (!s.config.report) return writeFailureTrace(s, persona, seed, failed, false);
     std.debug.print(
         \\
         \\tardis: FAILED  iteration {d}/{d}  persona={s}  seed=0x{x:0>16}
@@ -2891,7 +3101,7 @@ fn reportFailure(s: *Sim, err: anyerror, iteration: u32, iterations: u32, seed: 
         \\
     , .{ iteration + 1, iterations, @tagName(persona), seed, @errorName(err) });
     s.trace.dump(16);
-    writeFailureTrace(s, persona, seed, false, true);
+    writeFailureTrace(s, persona, seed, failed, true);
     s.printLimitsHit();
     s.printRefused();
     if (syscalls.droppedInCallSeed()) |earlier| if (earlier != seed) std.debug.print(
@@ -2902,9 +3112,10 @@ fn reportFailure(s: *Sim, err: anyerror, iteration: u32, iterations: u32, seed: 
         std.debug.print("tardis: replay with:  TARDIS_SEED=0x{x:0>16} TARDIS_PERSONA={s} {s}\n\n", .{ seed, @tagName(persona), replayCommand() });
         return;
     }
-    var buf: [ShrinkReport.token_bytes_max]u8 = undefined;
-    if (shrink.formatToken(&buf, @tagName(persona), seed, null, forced)) |t| {
-        std.debug.print("tardis: replay with:  TARDIS_REPLAY={s} {s}\n\n", .{ t, replayCommand() });
+    if (failed.token.len > 0) {
+        std.debug.print("tardis: replay with:  TARDIS_REPLAY={s} {s}\n\n", .{ failed.token, replayCommand() });
+    } else {
+        std.debug.print("tardis: the replay token is too long to print, and the seed alone may not bring the failure back\n\n", .{});
     }
 }
 
@@ -2960,17 +3171,18 @@ fn runCandidate(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, pers
 
 /// Fills `report` from a finished shrinker and prints it (the shrunk run
 /// must have just been re-run, so the trace ring shows it).
-fn reportShrunk(s: *Sim, sh: *shrink.Shrinker, persona: Persona, seed: u64, report: *ShrinkReport, print: bool, why: ?*const Explained) void {
+fn reportShrunk(s: *Sim, sh: *shrink.Shrinker, persona: Persona, seed: u64, target: anyerror, report: *ShrinkReport, print: bool, why: ?*const Explained) void {
     report.before = sh.before;
     report.after = sh.keep().len;
     report.values = sh.lowered;
     report.runs = sh.runs;
     report.shrunk = true;
     if (shrink.formatToken(&report.token_buf, @tagName(persona), seed, sh.keep(), sh.forcedResult())) |t| report.token_len = t.len;
-    if (!print) return writeFailureTrace(s, persona, seed, true, false);
+    const failed: FailedRun = .{ .err = target, .token = report.token(), .token_too_long = report.token_len == 0, .shrunk = .{ .before = report.before, .after = report.after, .runs = report.runs }, .why = why };
+    if (!print) return writeFailureTrace(s, persona, seed, failed, false);
     std.debug.print("tardis: shrunk {d} -> {d} decisions and lowered {d} values in {d} runs (every other decision is benign: no fault, no preemption, nothing lost in a crash, minimal input)\n", .{ report.before, report.after, report.values, report.runs });
     s.trace.dump(16);
-    writeFailureTrace(s, persona, seed, true, true);
+    writeFailureTrace(s, persona, seed, failed, true);
     if (why) |w| explain.print(&w.what, &w.failing, if (w.what.told_apart != null) &w.passing else null, w.err);
     if (report.token_len > 0) {
         std.debug.print("tardis: replay the shrunk run with:  TARDIS_REPLAY={s} {s}\n\n", .{ report.token(), replayCommand() });
@@ -3038,7 +3250,7 @@ fn shrinkAndReport(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!vo
 
     rec = decide.Recorder.init(rec_buf);
     var why: Explained = undefined;
-    const explained = (options.explain orelse print) and !budget.cut and
+    const explained = (options.explain orelse (print or s.config.trace_always)) and !budget.cut and
         why.find(gpa, s, body, seed, persona, &sh, target, finding, options.leak_check, &rec, budget.deadline);
     defer if (explained) why.deinit(gpa);
     if (explained) report.explanation = why.what;
@@ -3048,7 +3260,7 @@ fn shrinkAndReport(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!vo
     s.shrunk_shown = print;
     _ = runCandidate(s, body, seed, persona, .{ .keep = sh.keep(), .forced = sh.forcedResult(), .recorder = &rec }, target, finding, options.leak_check);
     s.shrunk_shown = false;
-    reportShrunk(s, &sh, persona, seed, &report, print, if (explained) &why else null);
+    reportShrunk(s, &sh, persona, seed, target, &report, print, if (explained) &why else null);
     report.timed_out = budget.cut;
     // Shrinking is over: an interrupt in the leak report's run is not one
     // of it.
@@ -3221,7 +3433,8 @@ const ShrinkBudget = struct {
 };
 
 /// What warm starts did on the calling thread's simulator
-/// (`Options.warm_report`).
+/// (`Options.warm_report`): nothing, with several `workers`, each of which
+/// has its own.
 pub const WarmReport = struct {
     /// Iterations started from the snapshot instead of running setup.
     restores: u64 = 0,
@@ -3395,7 +3608,7 @@ fn runToken(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, tex
             std.debug.print("\ntardis: FAILED  replay token  persona={s}  seed=0x{x:0>16}\ntardis: error.{s}\n", .{ tok.persona, tok.seed, @errorName(err) });
             s.trace.dump(32);
         }
-        writeFailureTrace(s, persona, tok.seed, false, s.config.report);
+        writeFailureTrace(s, persona, tok.seed, .{ .err = err, .token = text }, s.config.report);
         return err;
     };
     if (delta != 0) try fuzzyReplay(gpa, s, body, &tok, persona, &anchors, options, delta, report);
@@ -3847,6 +4060,20 @@ pub const Explore = enum {
     /// the test's own rules can draw is reached this way: a rate of 0
     /// draws nothing. Experimental (docs/stability.md).
     directed,
+    /// When a run is the first to reach something, later runs go on from
+    /// there: they make the same draws up to that moment and fresh ones
+    /// after it, so that what is rare to reach is reached once (revision
+    /// 224; `search/branch.zig`). Places are the points the test names
+    /// (`Env.cover`, and a `sometimes` that holds) and, for an eighth of
+    /// the runs, any new pair of events. An eighth starts from fresh
+    /// seeds; half do when the test names none. At most 16 branches lead
+    /// to a place. `env.iteration` and `env.seed` are those of the run it
+    /// branched from, and a failure is reported under that iteration. A
+    /// place nothing is drawn after, or in `setup`, is none. One worker, no
+    /// fork, hardly ever a warm start; nothing but failures is kept in a
+    /// corpus directory, so `resume_campaign` begins anew. Experimental
+    /// (docs/stability.md).
+    branching,
 };
 
 /// What else `explore = .directed` goes for (`Options.directed`, revision
@@ -3864,12 +4091,18 @@ pub const DirectedOptions = struct {
     lines: bool = false,
 };
 
-/// Filled by `check` when `explore == .guided` (for tests and tooling).
+/// Filled by `check` when `explore` is `.guided` or `.branching` (for tests
+/// and tooling).
 pub const ExploreReport = struct {
     corpus: usize = 0,
     /// Coverage bits set by the whole campaign.
     features: u32 = 0,
     mutated_runs: u32 = 0,
+    /// `.branching`: the places known, those of them the test named, and the
+    /// runs that went on from one.
+    places: u32 = 0,
+    places_named: u32 = 0,
+    branched_runs: u32 = 0,
     /// Comparison constants the security layer reported (§7.1 of plan2.md).
     tokens: u32 = 0,
     /// Iteration (0-based) at which the campaign failed, if it did.
@@ -4177,6 +4410,7 @@ pub fn check(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Op
     if (skippedByOnly(gpa)) return error.SkipZigTest;
     var o = options;
     campaignFromEnv(gpa, &o);
+    if (o.full_speed or fullSpeedFromEnv()) _ = hostspeed.ask();
     // Found here, on the thread that named them, for every worker.
     var task_local_ranges: [tasktls.ranges_max]tasktls.Range = undefined;
     const tl_ranges = try tasktls.ranges(o.task_locals, &task_local_ranges);
@@ -4265,6 +4499,7 @@ pub const Strength = struct {
     /// Calls that had no place in the table (it holds 256), or no path.
     dropped: u64,
 
+    /// One thing left out, and what came of it.
     pub const Entry = struct {
         site: OmitSite,
         /// Which call of it in a run was left out, from 0; null: all.
@@ -4272,6 +4507,7 @@ pub const Strength = struct {
         /// How the check failed without it; null: it passed.
         err: ?anyerror,
 
+        /// Whether some run failed without it.
         pub fn noticed(e: *const Entry) bool {
             return e.err != null;
         }
@@ -4300,6 +4536,7 @@ pub const Strength = struct {
         }
     };
 
+    /// Frees the entries.
     pub fn deinit(r: *Strength) void {
         r.gpa.free(r.entries);
         r.* = undefined;
@@ -4791,7 +5028,13 @@ fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opt
     var progress: ?*Keeping = null;
     const fork_server = options.fork and forkserver.supported and options.setup != null;
     const threads = campaignThreads(options);
-    if (threads > 1 and options.explore == .random and !fork_server) {
+    if (options.explore == .random and processWorkers(s, options) and canFork(options)) {
+        if (try runProcesses(gpa, s, body, options)) |failed_at| {
+            try campaignRange(gpa, s, body, options, null, failed_at, failed_at + 1, null);
+            return error.NonDeterministic; // it passed here: not reproducible
+        }
+        if (options.keep_going) |log| if (log.len > 0) return log.entries[0].err;
+    } else if (threads > 1 and options.explore == .random and !fork_server) {
         if (try runParallel(gpa, s, body, options)) |failed_at| {
             // Re-run the lowest failing iteration on this thread to report
             // and shrink it exactly as a one-thread campaign would.
@@ -4819,7 +5062,24 @@ fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opt
         // On one worker, in this process, and not under the security layer
         // (whose evidence counts the runs of this process as the whole
         // campaign's): a campaign kept may go on where it stopped.
-        const one = threads <= 1 and !fork_server and s.sec == null and options.explore != .directed;
+        const one = threads <= 1 and !fork_server and s.sec == null and options.explore != .directed and options.explore != .branching;
+        var branching: ?Branching = if (options.explore == .branching) try .init(gpa, options.campaign_seed) else null;
+        s.branching = if (branching) |*b| b else null;
+        if (branching != null) if (options.explore_report) |r| {
+            r.failed_at = null;
+        };
+        defer if (branching) |*b| {
+            s.branching = null;
+            if (options.explore_report) |r| {
+                r.* = .{
+                    .places = @intCast(b.places.count()),
+                    .places_named = b.named,
+                    .branched_runs = b.branched,
+                    .failed_at = r.failed_at,
+                };
+            }
+            b.deinit();
+        };
         const first: u32 = if (keep) |k| (if (one) k.start(options) else 0) else 0;
         resumed = first > 0;
         if (keep) |k| k.at = first;
@@ -4859,7 +5119,7 @@ fn reportNeverInterleaved(s: *const Sim) void {
 
 /// Runs iterations `[first, end)` on `s`, reporting and shrinking the first failure.
 fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, guided: ?*Guided, first: u32, end: u32, progress: ?*Keeping) anyerror!void {
-    if (options.fork and forkserver.supported and guided == null and s.setup_fn != null) {
+    if (options.fork and forkserver.supported and guided == null and s.branching == null and s.setup_fn != null) {
         var in_process = options;
         in_process.fork = false;
         var runs: FoundRuns = .{};
@@ -4933,11 +5193,20 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                 s.coverage = .{ .words = g.run };
                 s.recorder = &rec;
             }
+            if (s.branching) |b| {
+                if (b.next(@intCast(pi))) |plan| {
+                    seed = plan.seed;
+                    forced = plan.forced;
+                    run_iteration = plan.iteration;
+                }
+                s.reached = b.reached;
+            }
             const overlay: decide.Overlay = .{ .forced = forced };
             s.overlay = if (forced.len > 0) &overlay else null;
             const out = runOnce(s, body, seed, persona, run_iteration, options.leak_check);
             s.coverage = null;
             s.recorder = null;
+            s.reached = null;
             if (aim) |a| {
                 s.domain_log = null;
                 s.op_log = null;
@@ -4960,8 +5229,12 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                 reportFailure(s, err, run_iteration, @max(options.iterations, run_iteration +| 1), seed, persona, forced);
                 shrinkAndReport(gpa, s, body, seed, persona, forced, err, options);
                 if (guided) |g| g.report(options, iteration);
+                if (s.branching != null) if (options.explore_report) |r| {
+                    r.failed_at = iteration;
+                };
                 return err;
             };
+            if (s.branching) |b| try b.observe(@intCast(pi), seed, run_iteration, forced);
             if (guided) |g| {
                 const seen: explore.Map = .{ .words = g.seen };
                 if (seen.merge(.{ .words = g.run }) > 0) g.corpus.add(@intCast(pi), seed, forced, rec.keys[0..rec.len]);
@@ -5222,6 +5495,24 @@ const ParallelShared = struct {
     /// Lowest failing iteration so far (maxInt: none).
     best: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
     setup_failed: std.atomic.Value(bool) = .init(false),
+    /// The next iteration nobody has taken. On a line of its own: every
+    /// worker writes it, and `best` is read before every run.
+    next: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+
+    /// Takes the next few iterations, or null when there are none left.
+    /// Workers are not equally fast (a processor's cores are not, a run's
+    /// length is not): with a fixed share each, all waited for the slowest.
+    /// They are handed out in order, so that every iteration below a
+    /// failing one is some worker's.
+    fn take(p: *ParallelShared, options: Options) ?struct { u32, u32 } {
+        const few = std.math.clamp(options.iterations / (options.workers * 16), 1, 16);
+        var at = p.next.load(.monotonic);
+        while (at < options.iterations) {
+            const end = at + @min(few, options.iterations - at);
+            at = p.next.cmpxchgWeak(at, end, .monotonic, .monotonic) orelse return .{ at, end };
+        }
+        return null;
+    }
 
     fn offer(p: *ParallelShared, iteration: u32) void {
         var cur = p.best.load(.acquire);
@@ -5233,11 +5524,11 @@ const ParallelShared = struct {
 
 fn ParallelWorker(comptime body: fn (*Env) anyerror!void) type {
     return struct {
-        /// Worker `w` runs iterations w, w + workers, ... on its own `Sim`,
-        /// stopping once it passes the lowest failure any worker has seen.
+        /// A worker takes iterations (`ParallelShared.take`) and runs them on
+        /// its own `Sim`, stopping once it passes the lowest failure any worker has seen.
         /// Every iteration below that failure is still run by someone, so
         /// the lowest failing iteration is the same whatever the timing.
-        fn run(gpa: Allocator, options: Options, w: u32, shared: *ParallelShared, out: []oracle.Entry, out_len: *usize, found: *FoundRuns, runs: *[3]u32) void {
+        fn run(gpa: Allocator, options: Options, shared: *ParallelShared, out: []oracle.Entry, out_len: *usize, found: *FoundRuns, runs: *[3]u32) void {
             var config = simConfig(options);
             config.report = false;
             const ws = Sim.create(gpa, config) catch {
@@ -5246,9 +5537,19 @@ fn ParallelWorker(comptime body: fn (*Env) anyerror!void) type {
             };
             defer ws.destroy();
             applySetup(ws, options);
-            var it: u32 = w;
-            outer: while (it < options.iterations) : (it += options.workers) {
-                if (it > shared.best.load(.acquire)) break;
+            range(ws, options, shared, found, null);
+            const n = ws.catalog.len;
+            @memcpy(out[0..n], ws.catalog.entries[0..n]);
+            out_len.* = n;
+            runs.* = .{ ws.runs_several, ws.runs_interleaved, ws.limits_reached };
+        }
+
+        /// `at`: the iteration being run, for one that ends this process.
+        fn range(ws: *Sim, options: Options, shared: *ParallelShared, found: *FoundRuns, at: ?*std.atomic.Value(u32)) void {
+            outer: while (shared.take(options)) |few| for (few[0]..few[1]) |i| {
+                const it: u32 = @intCast(i);
+                if (it > shared.best.load(.acquire)) break :outer;
+                if (at) |a| a.store(it, .release);
                 for (options.personas, 0..) |persona, pi| {
                     const seed = runSeed(options.campaign_seed, it, pi);
                     const first = runOnce(ws, body, seed, persona, it, options.leak_check);
@@ -5268,11 +5569,7 @@ fn ParallelWorker(comptime body: fn (*Env) anyerror!void) type {
                         break :outer;
                     }
                 }
-            }
-            const n = ws.catalog.len;
-            @memcpy(out[0..n], ws.catalog.entries[0..n]);
-            out_len.* = n;
-            runs.* = .{ ws.runs_several, ws.runs_interleaved, ws.limits_reached };
+            };
         }
     };
 }
@@ -5321,7 +5618,7 @@ fn runParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, 
     defer for (threads[0..spawned]) |t| t.join();
     for (0..workers) |w| {
         const out = catalogs[w * options.limits.assertions_max ..][0..options.limits.assertions_max];
-        threads[w] = try std.Thread.spawn(.{}, ParallelWorker(body).run, .{ gpa, options, @as(u32, @intCast(w)), &shared, out, &lens[w], &founds[w], &runs[w] });
+        threads[w] = try std.Thread.spawn(.{}, ParallelWorker(body).run, .{ gpa, options, &shared, out, &lens[w], &founds[w], &runs[w] });
         spawned += 1;
     }
     for (threads[0..spawned]) |t| t.join();
@@ -5342,6 +5639,168 @@ fn runParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, 
         logFound(gpa, s, body, log, &all, options);
     }
     return null;
+}
+
+/// `Options.workers` is several processes (revision 225): in system-call
+/// mode, for a program whose C library there is one of in each process
+/// (`campaignThreads`). The security layer keeps its tallies in this one.
+fn processWorkers(s: *const Sim, options: Options) bool {
+    if (comptime !forkserver.supported or !syscalls.supported) return false;
+    return options.workers > 1 and campaignThreads(options) == 1 and s.sec == null and !options.resume_campaign;
+}
+
+/// False, said once a campaign, if this process has threads besides this
+/// one. A fork has none of them, but it has the locks they held, the
+/// allocator's or the C library's, for ever: a worker would wait for one
+/// that nobody gives back.
+fn canFork(options: Options) bool {
+    if (comptime !forkserver.supported or !syscalls.supported) return false;
+    const threads = syscalls.threadCount();
+    if (threads == 1) return true;
+    if (options.report) std.debug.print("tardis: Options.workers is {d}, and the campaign runs on one: the process has {d} threads, and a worker process forked now could wait for ever for a lock that another of them holds\n", .{ options.workers, threads });
+    return false;
+}
+
+/// Everything a worker process needs of this one before it is forked.
+fn beforeWorkers() void {
+    // Once here, instead of in each.
+    syscalls.warmUnwinder();
+    // Or each would print it again.
+    forkserver.flushStdout();
+}
+
+const no_run = std.math.maxInt(u32);
+
+/// In a process just forked to run a part of the campaign.
+fn becomeWorker(s: *Sim, parent: i32) void {
+    // One that outlived the campaign would wait, or run, for nobody.
+    syscalls.endWithParent(parent);
+    syscalls.forked();
+    s.config.report = false;
+    s.catalog.resetCounts();
+    s.runs_several = 0;
+    s.runs_interleaved = 0;
+}
+
+const WorkMessage = extern struct { catalog_len: u32, runs: [3]u32 };
+
+/// What a worker process counted, sent as it ends (`receiveWork`).
+fn sendWork(s: *Sim, fd: forkserver.Fd) noreturn {
+    const msg: WorkMessage = .{ .catalog_len = @intCast(s.catalog.len), .runs = .{ s.runs_several, s.runs_interleaved, s.limits_reached } };
+    forkserver.writeAll(fd, std.mem.asBytes(&msg));
+    for (s.catalog.entries[0..s.catalog.len]) |e| {
+        const wire: WireEntry = .{ .name_ptr = @intFromPtr(e.name.ptr), .name_len = e.name.len, .kind = @backingInt(e.kind), .reached = e.reached_count, .true_count = e.true_count };
+        forkserver.writeAll(fd, std.mem.asBytes(&wire));
+    }
+    forkserver.flushStdout();
+    forkserver.exitNow(0);
+}
+
+fn workBytes(options: Options) usize {
+    return @sizeOf(WorkMessage) + @as(usize, options.limits.assertions_max) * @sizeOf(WireEntry);
+}
+
+/// Waits for a worker's end and adds what it counted to `s`. Null, or how
+/// it ended (`forkserver.wait`) if it did not come to its own end.
+fn receiveWork(s: *Sim, pid: i32, fd: forkserver.Fd, buf: []u8) ?u32 {
+    const n = forkserver.readAll(fd, buf);
+    forkserver.close(fd);
+    const status = forkserver.wait(pid);
+    if (n < @sizeOf(WorkMessage)) return status;
+    const msg = std.mem.bytesToValue(WorkMessage, buf[0..@sizeOf(WorkMessage)]);
+    var off: usize = @sizeOf(WorkMessage);
+    if (n != off + @as(usize, msg.catalog_len) * @sizeOf(WireEntry)) return status;
+    s.runs_several += msg.runs[0];
+    s.runs_interleaved += msg.runs[1];
+    s.noteLimits(msg.runs[2]);
+    for (0..msg.catalog_len) |_| {
+        const wire = std.mem.bytesToValue(WireEntry, buf[off..][0..@sizeOf(WireEntry)]);
+        off += @sizeOf(WireEntry);
+        // A string literal: at the same address in both.
+        const name: [*]const u8 = @ptrFromInt(wire.name_ptr);
+        s.catalog.merge(.{ .name = name[0..wire.name_len], .kind = @fromBackingInt(@intCast(wire.kind)), .reached_count = wire.reached, .true_count = wire.true_count });
+    }
+    return null;
+}
+
+/// Says that a worker process ended in the middle of `iteration`.
+fn sayLost(options: Options, status: u32, iteration: ?u32) void {
+    if (!options.report) return;
+    const signal = status & 0x7f;
+    const what: []const u8 = if (signal != 0) "was ended by signal" else "exited with code";
+    const which = if (signal != 0) signal else (status >> 8) & 0xff;
+    if (iteration) |it| {
+        std.debug.print("tardis: a worker process {s} {d} in iteration {d}, which now runs in this one. If it passes here (NonDeterministic), the run did not do it: something else ended the worker (the system, out of memory), or what earlier runs left in it did\n", .{ what, which, it });
+    } else std.debug.print("tardis: a worker process {s} {d} between its runs, and what it had counted is lost\n", .{ what, which });
+}
+
+/// `runParallel` on processes. They share memory: the lowest failing
+/// iteration, and where each worker is and what it found, so that one the
+/// code under test takes down (a C library's own fault, which no error
+/// tells of) is known by its iteration. That one is then run here, as a
+/// failure is, and ends this process as it would with one worker.
+fn runProcesses(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options) !?u32 {
+    if (comptime !forkserver.supported or !syscalls.supported) return null;
+    const workers = options.workers;
+    const Place = struct { at: std.atomic.Value(u32), found: FoundRuns };
+    const bytes = try forkserver.sharedMemory(@sizeOf(ParallelShared) + @alignOf(Place) + @as(usize, workers) * @sizeOf(Place));
+    defer forkserver.unshare(bytes);
+    var fixed: std.heap.FixedBufferAllocator = .init(bytes);
+    const shared = try fixed.allocator().create(ParallelShared);
+    shared.* = .{};
+    const places = try fixed.allocator().alloc(Place, workers);
+    for (places) |*p| p.* = .{ .at = .init(no_run), .found = .{} };
+
+    const pids = try gpa.alloc(i32, workers);
+    defer gpa.free(pids);
+    const fds = try gpa.alloc(forkserver.Fd, workers);
+    defer gpa.free(fds);
+    const buf = try gpa.alloc(u8, workBytes(options));
+    defer gpa.free(buf);
+    beforeWorkers();
+    const here = syscalls.processId();
+    var started: usize = 0;
+    // Whatever happens, no worker is left behind.
+    errdefer for (pids[0..started], fds[0..started]) |pid, fd| {
+        shared.offer(0);
+        forkserver.close(fd);
+        _ = forkserver.wait(pid);
+    };
+    while (started < workers) : (started += 1) switch (try forkserver.fork()) {
+        .child => |fd| {
+            for (fds[0..started]) |other| forkserver.close(other);
+            becomeWorker(s, here);
+            const mine = &places[started];
+            ParallelWorker(body).range(s, options, shared, &mine.found, &mine.at);
+            sendWork(s, fd);
+        },
+        .parent => |p| {
+            pids[started] = p.pid;
+            fds[started] = p.fd;
+        },
+    };
+    var lost: u32 = no_run;
+    // As they end: the others stop when one is lost.
+    for (0..workers) |_| {
+        const w = forkserver.firstReady(fds);
+        const fd = fds[w];
+        fds[w] = -1;
+        const status = receiveWork(s, pids[w], fd, buf) orelse continue;
+        // The code under test ended it, in its first run at the earliest.
+        const at = places[w].at.load(.acquire);
+        const it = if (at == no_run) 0 else at;
+        sayLost(options, status, it);
+        lost = @min(lost, it);
+        shared.offer(lost);
+    }
+    if (options.keep_going) |log| {
+        var all: FoundRuns = .{};
+        for (places) |*p| all.merge(&p.found);
+        logFound(gpa, s, body, log, &all, options);
+        return if (lost == no_run) null else lost;
+    }
+    const best = shared.best.load(.acquire);
+    return if (best == no_run) null else best;
 }
 
 // ===========================================================================
@@ -5393,6 +5852,8 @@ const EpochCtx = struct {
     generation: std.atomic.Value(u32) = .init(0),
     done: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
+    /// Helper processes: the job each is on (`no_run`: none).
+    at: []std.atomic.Value(u32) = &.{},
 };
 
 fn waitYield() void {
@@ -5418,10 +5879,12 @@ fn GuidedWorker(comptime body: fn (*Env) anyerror!void) type {
         /// job does not matter: results go into the job's own slot.
         fn runJobs(ctx: *EpochCtx, w: u32) void {
             const options = ctx.options;
-            const ws = ctx.sims[w];
+            // A process has its copy of the one.
+            const ws = ctx.sims[if (ctx.at.len > 0) 0 else w];
             const rec_buf = ctx.rec_bufs[w * guided_rec_len ..][0..guided_rec_len];
             while (true) {
                 const j = ctx.next.fetchAdd(1, .acq_rel);
+                if (ctx.at.len > 0) ctx.at[w].store(if (j < ctx.len) j else no_run, .release);
                 if (j >= ctx.len) return;
                 // Jobs after the lowest failure are never merged.
                 if (j > ctx.shared.best.load(.acquire)) continue;
@@ -5461,10 +5924,78 @@ fn GuidedWorker(comptime body: fn (*Env) anyerror!void) type {
     };
 }
 
+fn sharedIf(yes: bool, len: usize) ![]align(std.heap.page_size_min) u8 {
+    if (comptime !forkserver.supported) return &.{};
+    return if (yes) forkserver.sharedMemory(len) else &.{};
+}
+
+/// The helpers of a parallel guided campaign, when they are processes.
+const Helpers = struct {
+    pids: []i32,
+    fds: []forkserver.Fd = &.{},
+    len: usize = 0,
+
+    fn start(h: *Helpers, ws: *Sim, comptime body: fn (*Env) anyerror!void, ctx: *EpochCtx) !void {
+        if (comptime !forkserver.supported or !syscalls.supported) return;
+        beforeWorkers();
+        const here = syscalls.processId();
+        while (h.len < h.pids.len) : (h.len += 1) switch (try forkserver.fork()) {
+            .child => |fd| {
+                for (h.fds[0..h.len]) |other| forkserver.close(other);
+                becomeWorker(ws, here);
+                GuidedWorker(body).helper(ctx, @intCast(h.len));
+                sendWork(ws, fd);
+            },
+            .parent => |p| {
+                h.pids[h.len] = p.pid;
+                h.fds[h.len] = p.fd;
+            },
+        };
+    }
+
+    /// One that the code under test ended does not come back: its job
+    /// failed, and the epoch goes on without it. (The campaign ends with
+    /// the epoch.)
+    fn lookForLost(h: *Helpers, ctx: *EpochCtx) void {
+        if (comptime !forkserver.supported or !syscalls.supported) return;
+        for (h.pids[0..h.len], 0..) |*pid, w| {
+            if (pid.* == 0) continue;
+            const status = forkserver.ended(pid.*) orelse continue;
+            pid.* = 0;
+            const at = ctx.at[w].load(.acquire);
+            const j = if (at == no_run) 0 else at;
+            sayLost(ctx.options, status, ctx.jobs[j].iteration);
+            ctx.shared.offer(j);
+            _ = ctx.done.fetchAdd(1, .acq_rel);
+        }
+    }
+
+    /// After `EpochCtx.stop`: what they counted goes to `s`. False if what
+    /// one counted is lost.
+    fn end(h: *Helpers, s: ?*Sim, options: Options, buf: []u8) bool {
+        var whole = true;
+        if (comptime !forkserver.supported or !syscalls.supported) return whole;
+        for (h.pids[0..h.len], h.fds[0..h.len]) |pid, fd| {
+            if (pid != 0 and s != null) {
+                if (receiveWork(s.?, pid, fd, buf)) |status| {
+                    sayLost(options, status, null);
+                    whole = false;
+                }
+                continue;
+            }
+            forkserver.close(fd);
+            if (pid != 0) _ = forkserver.wait(pid);
+        }
+        h.len = 0;
+        return whole;
+    }
+};
+
 fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) !void {
     // One is an epoch's worth at a time all the same: the results are those
     // of any number of workers above one.
-    const workers = campaignThreads(options);
+    const processes = processWorkers(s, options) and canFork(options);
+    const workers = if (processes) options.workers else campaignThreads(options);
     // Before the helpers are spawned, given back after they are joined
     // (defers run last to first).
     const vdso_held = holdVdso(options);
@@ -5473,14 +6004,25 @@ fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!
     var g = try Guided.init(gpa, options, keep);
     defer g.deinit(gpa, options, keep);
     const jobs_max = @as(usize, epoch) * options.personas.len;
-    const jobs = try gpa.alloc(GuidedJob, jobs_max);
-    defer gpa.free(jobs);
-    const maps = try gpa.alloc(u64, jobs_max * explore.map_words);
-    defer gpa.free(maps);
+    // What the workers write for this thread to read.
+    const shared_bytes = try sharedIf(processes, @sizeOf(EpochCtx) + jobs_max * (@sizeOf(GuidedJob) + explore.map_words * @sizeOf(u64)) + @as(usize, workers) * @sizeOf(u32) + 256);
+    defer if (processes) forkserver.unshare(shared_bytes);
+    var fixed: std.heap.FixedBufferAllocator = .init(shared_bytes);
+    const common = if (processes) fixed.allocator() else gpa;
+    const jobs = try common.alloc(GuidedJob, jobs_max);
+    defer common.free(jobs);
+    const maps = try common.alloc(u64, jobs_max * explore.map_words);
+    defer common.free(maps);
+    const ctx = try common.create(EpochCtx);
+    defer common.destroy(ctx);
+    const at = try common.alloc(std.atomic.Value(u32), if (processes) workers else 0);
+    defer common.free(at);
+    for (at) |*a| a.* = .init(no_run);
     const rec_bufs = try gpa.alloc(u64, @as(usize, workers) * guided_rec_len);
     defer gpa.free(rec_bufs);
 
-    const sims = try gpa.alloc(*Sim, workers);
+    // Processes have a copy each of the one.
+    const sims = try gpa.alloc(*Sim, if (processes) 1 else workers);
     defer gpa.free(sims);
     var created: usize = 0;
     defer for (sims[0..created]) |ws| ws.destroy();
@@ -5492,19 +6034,29 @@ fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!
         applySetup(ws.*, options);
     }
 
-    var ctx: EpochCtx = .{ .options = options, .sims = sims, .jobs = jobs, .maps = maps, .rec_bufs = rec_bufs };
+    ctx.* = .{ .options = options, .sims = sims, .jobs = jobs, .maps = maps, .rec_bufs = rec_bufs, .at = at };
     const Worker = GuidedWorker(body);
-    // This thread is worker 0; helpers are 1..workers-1.
-    const threads = try gpa.alloc(std.Thread, workers - 1);
+    // This thread is worker 0, and the helpers 1..workers-1. Processes are
+    // all helpers: a run that takes its process down may not be the lowest
+    // that does, and this one is to end with the lowest.
+    const threads = try gpa.alloc(std.Thread, if (processes) 0 else workers - 1);
     defer gpa.free(threads);
+    var helpers: Helpers = .{ .pids = try gpa.alloc(i32, if (processes) workers else 0) };
+    defer gpa.free(helpers.pids);
+    helpers.fds = try gpa.alloc(forkserver.Fd, helpers.pids.len);
+    defer gpa.free(helpers.fds);
+    const buf = try gpa.alloc(u8, if (processes) workBytes(options) else 0);
+    defer gpa.free(buf);
     var spawned: usize = 0;
     defer {
         ctx.stop.store(true, .release);
         _ = ctx.generation.fetchAdd(1, .acq_rel);
         for (threads[0..spawned]) |t| t.join();
+        _ = helpers.end(null, options, buf);
     }
+    if (processes) try helpers.start(sims[0], body, ctx);
     for (threads, 1..) |*t, w| {
-        t.* = try std.Thread.spawn(.{}, Worker.helper, .{ &ctx, @as(u32, @intCast(w)) });
+        t.* = try std.Thread.spawn(.{}, Worker.helper, .{ ctx, @as(u32, @intCast(w)) });
         spawned += 1;
     }
 
@@ -5534,8 +6086,13 @@ fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!
         ctx.shared = .{};
         ctx.done.store(0, .release);
         _ = ctx.generation.fetchAdd(1, .acq_rel);
-        Worker.runJobs(&ctx, 0);
-        while (ctx.done.load(.acquire) < spawned) waitYield();
+        if (!processes) Worker.runJobs(ctx, 0);
+        while (ctx.done.load(.acquire) < spawned + helpers.len) {
+            if (processes) {
+                forkserver.nap();
+                helpers.lookForLost(ctx);
+            } else waitYield();
+        }
         // Merge, in job order.
         const best = ctx.shared.best.load(.acquire);
         const seen: explore.Map = .{ .words = g.seen };
@@ -5564,6 +6121,10 @@ fn runGuidedParallel(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!
         }
         first = end;
     }
+    ctx.stop.store(true, .release);
+    _ = ctx.generation.fetchAdd(1, .acq_rel);
+    // A `sometimes` could have been true in what is lost.
+    if (!helpers.end(s, options, buf)) return error.NonDeterministic;
     for (sims) |ws| {
         for (ws.catalog.entries[0..ws.catalog.len]) |e| s.catalog.merge(e);
         s.runs_several += ws.runs_several;
@@ -6063,7 +6624,8 @@ pub const ExhaustiveResult = struct {
     /// With `reduce`: alternatives not run because an execution that
     /// orders two commuting steps the other way covers them.
     pruned: u32 = 0,
-    /// With `merge`: executions not extended past a state already reached.
+    /// With `merge`, or `VerifyOptions.skip`: executions not extended past
+    /// a state already reached.
     merged: u32 = 0,
     /// True when every combination of outcomes of the first `depth_max`
     /// branchable decisions was run and passed, no draw in that window was
@@ -6208,7 +6770,7 @@ test "a state is merged only into one reached with as much of every bound left" 
 pub fn exhaustive(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: ExhaustiveOptions) !ExhaustiveResult {
     const s = try exhaustiveSim(gpa, options);
     defer s.destroy();
-    return exhaustiveOn(gpa, s, body, options, x, null);
+    return exhaustiveOn(gpa, s, body, options, x, if (x.merge) .nodes else null, null);
 }
 
 fn exhaustiveSim(gpa: Allocator, options: Options) !*Sim {
@@ -6224,8 +6786,12 @@ fn exhaustiveSim(gpa: Allocator, options: Options) !*Sim {
     return s;
 }
 
-/// `failing`: given the failing execution's forced decisions, sorted.
-fn exhaustiveOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, x: ExhaustiveOptions, failing: ?*std.ArrayList(decide.Forced)) !ExhaustiveResult {
+/// The places in memory two tasks may share that `Skip.equivalent` keeps.
+const order_places = 1 << 16;
+
+/// `merge`: which states are one, null for none (`x.merge` is not looked
+/// at). `failing`: given the failing execution's forced decisions, sorted.
+fn exhaustiveOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, options: Options, x: ExhaustiveOptions, merge: ?Sim.History.How, failing: ?*std.ArrayList(decide.Forced)) !ExhaustiveResult {
     if (x.reduce and (x.preemptions_max != null or x.faults_max != null)) return error.ReduceWithBound;
     var result: ExhaustiveResult = .{};
     // `Options.prime`'s run, before any log is installed: its draws are not
@@ -6236,10 +6802,12 @@ fn exhaustiveOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void,
     defer gpa.free(log_buf);
     const step_buf = try gpa.alloc(Sim.Step, if (x.reduce) x.draws_max else 0);
     defer gpa.free(step_buf);
-    const point_buf = try gpa.alloc(Sim.History.Point, if (x.merge) x.draws_max else 0);
+    const point_buf = try gpa.alloc(Sim.History.Point, if (merge != null) x.draws_max else 0);
     defer gpa.free(point_buf);
-    const node_hashes = try gpa.alloc(u64, if (x.merge) options.nodes else 0);
+    const node_hashes = try gpa.alloc(u64, if (merge != null) options.nodes else 0);
     defer gpa.free(node_hashes);
+    var orders: ?Sim.Orders = if (merge == .tasks) try .init(gpa, s.tasks.len, order_places) else null;
+    defer if (orders) |*o| o.deinit(gpa);
     // A state's hash, and what was used of the bounds on a way to it.
     var states: std.AutoHashMapUnmanaged(u64, Window) = .empty;
     defer states.deinit(gpa);
@@ -6272,13 +6840,24 @@ fn exhaustiveOn(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void,
         s.domain_log = &log;
         var history = Sim.History.init(node_hashes, point_buf);
         s.step_log = if (x.reduce) &steps else null;
-        s.history = if (x.merge) &history else null;
+        if (merge) |how| {
+            history.how = how;
+            if (orders) |*o| {
+                o.reset();
+                history.orders = o;
+                Sim.watching = s;
+            }
+            s.history = &history;
+        }
         // Every execution is iteration 0, as a replay of its token is: a
         // body may read `env.iteration` (revision 196).
         const out = runOnce(s, body, x.seed, x.persona, 0, options.leak_check);
         s.domain_log = null;
         s.step_log = null;
         s.history = null;
+        Sim.watching = null;
+        // The program tells nothing of its memory, though it was built to.
+        if (orders) |*o| if (o.accesses == 0) return error.NotInstrumented;
         const draws = log.slice();
         // A stray call ended the run where the simulator could not answer:
         // inconclusive, and nothing after it is the model's to enumerate.
@@ -6439,9 +7018,13 @@ pub const version = "0.0.0";
 
 /// Bounds for `verify`. There is no `reduce` or `merge` here: both assume
 /// that tasks on different nodes share no memory except through the
-/// simulator, which a verdict cannot check. Experimental
-/// (docs/stability.md).
+/// simulator, which a verdict cannot check (`skip` assumes no such thing).
+/// Experimental (docs/stability.md).
 pub const VerifyOptions = struct {
+    /// Which executions are not gone on with, because another has been in
+    /// the same state (revision 223). The verdict is the one `.nothing`
+    /// gives, but where that gives none for want of `executions_max`.
+    skip: Skip = .repeats,
     /// As `ExhaustiveOptions.depth_max`.
     depth_max: u16 = 16,
     /// As `ExhaustiveOptions.outcomes_max`.
@@ -6461,6 +7044,34 @@ pub const VerifyOptions = struct {
     witnesses: []const []const u8 = &.{},
 };
 
+/// `VerifyOptions.skip`. Experimental (docs/stability.md).
+pub const Skip = enum {
+    /// None: every execution is run.
+    nothing,
+    /// One that has gone the same way as another, step for step: a task
+    /// was stopped, and was the one to go on. Nothing is assumed.
+    repeats,
+    /// Also one in which the same steps ran in another order, if no two
+    /// that changed places use one thing that either changes: the same
+    /// memory, lock, future, file or socket. Which memory they use, the
+    /// program tells: it has to be a test built with `addRaceTest`, whose
+    /// root exports `tardis_sec.exportSanitizer()`
+    /// (`error.NotInstrumented`). `Assumptions` says what such a program
+    /// does not tell. Files and sockets of one node are one thing here, and
+    /// what may matter to all nodes (a stream, a crash, a link) orders
+    /// everything, so it is tasks that share memory, locks and queues that
+    /// gain by it. Not in system-call mode, where nothing is skipped, nor
+    /// with a security layer, a rule, a targeted fault or
+    /// `Env.expectProgress`, or once a store weaker than `.seq_cst` was made
+    /// through `tardis.atomic`.
+    equivalent,
+};
+
+/// Whether this program is a test built with `addRaceTest`, which tells
+/// what memory it uses (`Skip.equivalent`). Experimental
+/// (docs/stability.md).
+pub const instrumented = @hasDecl(@import("root"), "tardis_std_instrumented");
+
 /// What `verify` found, and what it rests on. Experimental
 /// (docs/stability.md).
 pub const Verdict = struct {
@@ -6479,8 +7090,10 @@ pub const Verdict = struct {
     witnesses_missing: u32 = 0,
     assumptions: Assumptions,
 
+    /// The most missing witnesses that are named.
     pub const missing_max = 32;
 
+    /// What the search came to.
     pub const Kind = enum {
         /// Every execution within the bounds was run whole and passed. It
         /// speaks of the simulated model under `assumptions`, not of the
@@ -6494,6 +7107,7 @@ pub const Verdict = struct {
         not_refuted,
     };
 
+    /// Why nothing is proved.
     pub const Reason = enum {
         /// `executions_max` was reached.
         executions_max,
@@ -6518,6 +7132,7 @@ pub const Verdict = struct {
         carried_c_state,
     };
 
+    /// An execution that failed, and how to run it again.
     pub const Counterexample = struct {
         err: anyerror,
         /// The draws it needs that are not benign, by what they decide.
@@ -6552,6 +7167,7 @@ pub const Verdict = struct {
         faults_max: ?u16,
         persona: Persona,
         seed: u64,
+        skip: Skip,
         nodes: u8,
         processors: u8,
         /// `Options.chaos` and `Options.setup` were given.
@@ -6585,6 +7201,7 @@ pub const Verdict = struct {
         };
     };
 
+    /// The missing witnesses that are named.
     pub fn witnessesMissing(v: *const Verdict) []const []const u8 {
         return v.missing_buf[0..@min(v.witnesses_missing, missing_max)];
     }
@@ -6634,6 +7251,7 @@ pub const Verdict = struct {
         }
         if (a.latency_classes) try w.writeAll("  assuming: a latency is the least, the greatest, or just before, at or just after something due\n");
         if (!a.syscalls_trapped) try w.writeAll("  assuming: the code makes no real system call (trap_syscalls was off)\n");
+        if (a.skip == .equivalent) try w.writeAll("  assuming: all memory two tasks share is used by code built to say so: not by assembly, not by a module or a library built without (sanitize_thread = false), and not by @atomicRmw with .Max or .Min, or on a float, alone\n");
         for (a.always) |text| try w.print("  assuming: {s}\n", .{text});
     }
 
@@ -6671,6 +7289,7 @@ pub const Verdict = struct {
             .inconclusive = r.inconclusive,
             .preemption_bounded = r.preemption_bounded,
             .fault_bounded = r.fault_bounded,
+            .merged = r.merged,
         });
         try j.objectField("unenumerated_classes");
         try writeSet(&j, r.unenumerated_classes);
@@ -6704,6 +7323,7 @@ pub const Verdict = struct {
 /// Experimental (docs/stability.md).
 pub fn verify(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, x: VerifyOptions) !Verdict {
     if (options.schedule != .random) return error.UnsupportedSchedule;
+    if (x.skip == .equivalent and !instrumented) return error.NotInstrumented;
     const s = try exhaustiveSim(gpa, options);
     defer s.destroy();
     var failing: std.ArrayList(decide.Forced) = .empty;
@@ -6717,6 +7337,10 @@ pub fn verify(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: O
         .draws_max = x.draws_max,
         .persona = x.persona,
         .seed = x.seed,
+    }, switch (x.skip) {
+        .nothing => null,
+        .repeats => .whole,
+        .equivalent => .tasks,
     }, &failing);
     var v: Verdict = .{
         .verdict = .not_refuted,
@@ -6728,6 +7352,7 @@ pub fn verify(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: O
             .faults_max = x.faults_max,
             .persona = x.persona,
             .seed = x.seed,
+            .skip = x.skip,
             .nodes = options.nodes,
             .processors = options.processors,
             .chaos = options.chaos != null,
@@ -6919,7 +7544,7 @@ pub const Simulation = struct {
     pub fn fail(self: *Simulation, err: anyerror) void {
         if (!self.in_progress or self.failure != null) return;
         self.failure = err;
-        self.s.trace.record(self.s.now_ns, self.s.current, .note, 0, 0, 0, @errorName(err));
+        self.s.traceOnly(.note, 0, 0, 0, @errorName(err));
     }
 
     fn persona(self: *const Simulation) Persona {
@@ -6972,7 +7597,7 @@ pub const Simulation = struct {
                 if (self.shrink_deadline) |d| if (ShrinkBudget.now() >= d) self.shrinker.?.stop();
             },
             .final => {
-                reportShrunk(self.s, &self.shrinker.?, self.persona(), self.failed_seed, &self.report, self.print, null);
+                reportShrunk(self.s, &self.shrinker.?, self.persona(), self.failed_seed, self.target.?, &self.report, self.print, null);
                 if (self.options.shrink_report) |r| r.* = self.report;
                 self.stop();
             },
@@ -7132,6 +7757,7 @@ test {
     _ = @import("sim/decide.zig");
     _ = @import("sim/trace.zig");
     _ = @import("sim/fault.zig");
+    _ = @import("sim/orders.zig");
     _ = @import("check/oracle.zig");
     _ = @import("sim/alloc.zig");
     _ = @import("sim/tasktls.zig");
@@ -7145,7 +7771,27 @@ test {
     _ = @import("search/persist.zig");
     _ = @import("check/lin.zig");
     _ = @import("check/elle.zig");
+    _ = @import("check/causal.zig");
+    _ = @import("tests/levels_test.zig");
+    _ = @import("tests/levels_more_test.zig");
+    _ = @import("tests/levels_odd_test.zig");
+    _ = @import("tests/powercut_test.zig");
+    _ = @import("tests/page_test.zig");
+    _ = @import("tests/page_more_test.zig");
+    _ = @import("tests/services_test.zig");
+    _ = @import("tests/services_more_test.zig");
+    _ = @import("tests/answers_test.zig");
+    _ = @import("tests/answers_more_test.zig");
+    _ = @import("tests/outer_lock_test.zig");
+    _ = @import("tests/outer_lock_more_test.zig");
+    _ = @import("tests/inotify_test.zig");
+    _ = @import("tests/inotify_more_test.zig");
+    _ = @import("check/answers.zig");
     _ = @import("check/explain.zig");
+    _ = @import("check/page.zig");
+    _ = @import("check/tla.zig");
+    _ = @import("tests/tla_test.zig");
+    _ = @import("tests/tla_more_test.zig");
     _ = @import("check/ledger.zig");
     _ = @import("check/peer.zig");
     _ = @import("sim/forkserver.zig");
@@ -7193,6 +7839,7 @@ test {
     _ = @import("tests/directed_test.zig");
     _ = @import("search/directed.zig");
     _ = @import("search/places.zig");
+    _ = @import("search/branch.zig");
     _ = @import("tests/directed_more_test.zig");
     _ = @import("search/edges.zig");
     _ = @import("tests/resource_test.zig");
@@ -7207,6 +7854,7 @@ test {
     _ = @import("tests/atomic_test.zig");
     _ = @import("tests/shrink_test.zig");
     _ = @import("tests/explore_test.zig");
+    _ = @import("tests/branch_test.zig");
     _ = @import("tests/lin_test.zig");
     _ = @import("tests/elle_test.zig");
     _ = @import("tests/chaos_test.zig");
@@ -7216,6 +7864,7 @@ test {
     _ = @import("tests/cluster_test.zig");
     _ = @import("tests/ip6_test.zig");
     _ = @import("tests/sysstep_test.zig");
+    _ = @import("sim/sysstep.zig");
     _ = @import("sim/x86mem.zig");
     _ = @import("tests/sysnet_diff6_test.zig");
     _ = @import("tests/parallel_test.zig");

@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const decide = @import("../sim/decide.zig");
+const Sim = @import("../sim/Sim.zig");
 
 /// Log-linear buckets: exact below 16, then 16 sub-buckets per power of two
 /// (at most 6.25% relative error), covering all of `u64`.
@@ -44,6 +45,7 @@ pub const Histogram = struct {
     /// Adds one sample `v`, in whatever unit the caller measures (for example
     /// nanoseconds of virtual time, or bytes). Never fails or allocates.
     pub fn record(h: *Histogram, v: u64) void {
+        Sim.orderOwn(h, true);
         h.counts[bucketOf(v)] += 1;
         h.total += 1;
         h.min = @min(h.min, v);
@@ -54,6 +56,7 @@ pub const Histogram = struct {
     /// The value at quantile `q` (in ppm: 990_000 is p99), reported as the
     /// upper bound of its bucket, capped at the maximum seen. 0 if empty.
     pub fn quantile(h: *const Histogram, q: decide.Ppm) u64 {
+        Sim.orderOwn(h, false);
         if (h.total == 0) return 0;
         assert(q <= decide.ppm_one);
         if (q == 0) return h.min;
@@ -69,6 +72,7 @@ pub const Histogram = struct {
 
     /// The exact arithmetic mean of the recorded samples, rounded down. 0 if empty.
     pub fn mean(h: *const Histogram) u64 {
+        Sim.orderOwn(h, false);
         if (h.total == 0) return 0;
         return @intCast(h.sum / h.total);
     }

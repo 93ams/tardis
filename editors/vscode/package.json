@@ -1,0 +1,51 @@
+{
+  "name": "tardis",
+  "displayName": "TARDIS",
+  "description": "Run a TARDIS test, read its failure and replay it, from the editor.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Testing"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:zig", "workspaceContains:build.zig"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "It runs the workspace's own build." },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      { "command": "tardis.run", "title": "Run the Test at the Cursor", "category": "TARDIS" },
+      { "command": "tardis.replay", "title": "Replay the Last Failure", "category": "TARDIS" },
+      { "command": "tardis.replayToken", "title": "Replay a Token…", "category": "TARDIS" },
+      { "command": "tardis.page", "title": "Show the Last Failure as a Page", "category": "TARDIS" },
+      { "command": "tardis.stop", "title": "Stop", "category": "TARDIS" }
+    ],
+    "configuration": {
+      "title": "TARDIS",
+      "properties": {
+        "tardis.command": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["zig", "build", "test", "-Dtest-filter={name}", "--summary", "all"],
+          "scope": "resource",
+          "description": "The program and its arguments that run one test. {name} is the test's name."
+        },
+        "tardis.folder": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Where to run it, from the workspace's folder. Empty: the nearest folder above the file that has a build.zig."
+        },
+        "tardis.environment": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {},
+          "scope": "resource",
+          "description": "Environment variables to add, for example TARDIS_ITERATIONS_SCALE."
+        }
+      }
+    }
+  }
+}

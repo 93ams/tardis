@@ -12,6 +12,7 @@ const gpa = testing.allocator;
 
 comptime {
     sec.exportSanitizer();
+    _ = @import("orders_test.zig");
 }
 
 fn expectRace(comptime body: fn (*Env) anyerror!void) !void {

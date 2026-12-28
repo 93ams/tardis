@@ -69,6 +69,9 @@ Public from 1.0, by name:
   change in any release.
 - The replay token's syntax (`persona:seed:keys:forced`), so tools can
   pass it on. Its meaning is not stable across releases (below).
+- The VS Code extension in `editors/vscode/` (revision 230).
+- The page a failure leaves in `trace_dir` (revision 229): its name, its
+  markup and what it says.
 - The structure of the Chrome trace JSON (`traceJson`, `trace_dir`); not
   its event names.
 - The inputs of `.github/workflows/campaign.yml`.
@@ -155,7 +158,13 @@ Free to change in any release, and marked "Experimental
   `ProcessId`, `Env.CrashAt.process`);
 - the stray-system-call trap (`Options.trap_syscalls`);
 - the virtual time-stamp counter (`Options.virtual_tsc`);
-- hostile peers (`tardis.peer`);
+- answers for commands (`Env.answerProgram`, `Answer`, `Answered`,
+  `Process.answer`, `Error.UnexpectedCommand`);
+- a file lock of another program (`Env.lockedByAnother`);
+- `inotify` in system-call mode, `ResourceLimits.watches` and
+  `ResourceLimits.watch_events`;
+- hostile peers (`tardis.peer`), and services that fail
+  (`tardis.services`);
 - the instrumented-object detectors of `tardis_sec` (shadow memory, the
   race detector, lock order for `std.Io.Mutex`);
 - state merging in the exhaustive search (`ExhaustiveOptions.merge`).
@@ -243,6 +252,11 @@ Free to change in any release, and marked "Experimental
 - what revision 220 has in system-call mode: processes (docs/threads.md).
 - what revision 221 has there: `io_uring`, and `Limit.sys_rings`,
   `sys_ring_requests`, `sys_ring_completions` and `sys_ring_buffers`.
+- what revision 224 added: `Explore.branching` and `ExploreReport.places`,
+  `places_named` and `branched_runs`.
+- what revision 223 added: `VerifyOptions.skip` (`Skip`,
+  `Assumptions.skip`, `error.NotInstrumented`) and `tardis.instrumented`.
+- what revision 236 added: `tardis.tla`.
 - what revision 234 added: `TargetsReport.lines.no_room`, and in
   `TargetsReport.pairs` on which side of a branch the fault came
   (`edge.after`).

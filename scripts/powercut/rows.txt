@@ -1,0 +1,32 @@
+p 1
+c a
+w a 0 100 x
+f a
+d
+u a
+p 2
+c a
+w a 0 100 x
+f a
+d
+u a
+d
+p 3
+c a
+w a 0 100 x
+c b
+w b 0 100 y
+f a
+f b
+d
+u a
+f b
+p 4
+c a
+c b
+f a
+f b
+d
+u a
+w b 0 100 y
+f b

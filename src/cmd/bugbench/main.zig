@@ -570,6 +570,8 @@ fn all(gpa: std.mem.Allocator, io: std.Io, comptime each: anytype) !bool {
     ok = try Each.call(gpa, io, "replica", "replica left behind by a partition", @import("replica")) and ok;
     ok = try Each.call(gpa, io, "workload_kv", "a deletion undone by a restart", @import("workload_kv")) and ok;
     ok = try Each.call(gpa, io, "rolling_upgrade", "a new version that misreads an old one", @import("rolling_upgrade")) and ok;
+    ok = try Each.call(gpa, io, "http_retry", "a retry of something that was done", @import("http_retry")) and ok;
+    ok = try Each.call(gpa, io, "object_lock", "a retry refused since the first try worked", @import("object_lock")) and ok;
     if (without) |w| if (!without_found) {
         std.debug.print("bugbench: no example is called `{s}`\n", .{w});
         return error.UnknownExample;

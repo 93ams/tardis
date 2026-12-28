@@ -2,9 +2,12 @@
 
 The crash model says what a power loss may undo. This page records where
 that has been checked against a real kernel, and where it has not
-(`plan3.md` A3). So far: one rule, on ext4, with the SQLite finding that
-rests on it, and one place where the model promised more than ext4 gives,
-corrected since (revisions 96 and 98).
+(`plan3.md` A3). So far ext4 only: one rule step by step, with the SQLite
+finding that rests on it (revisions 96 and 98), and then 3,040 random
+programs with the power cut at every write (revision 228, "Every power
+cut", below). Each found places where the model promised more than ext4
+gives, corrected since. "Rule by rule", at the end, says what of the model
+has a measurement and what has none.
 
 ## The claim
 
@@ -278,6 +281,110 @@ What the rule still gets wrong, or does not cover:
 - **Other mount options** (`data=journal`, `nodelalloc`, fast commits) were
   not tried and would change these rows.
 
+## Every power cut (revision 228)
+
+The rows above are steps somebody thought of, with one cut each. What
+nobody thought of needs random programs and a cut everywhere.
+
+`scripts/powercut/vm.py` does the steps of a program on a real filesystem
+in a virtual machine (QEMU with KVM, as an ordinary user; the machine's
+only program is `scripts/powercut/guest.zig`), while QEMU logs each write
+and each flush of the disk in order. A second machine goes through the log,
+and at every write makes the disk that a power cut there leaves, mounts it,
+which replays the journal, and prints the names, lengths and bytes of the
+files. Of the writes since the last flush, a disk may have done any: it is
+given all of them, and some choices of a few.
+
+`src/tests/powercut_test.zig` then holds the model to each outcome: with
+the same steps at the same times and a crash at the same place, is there a
+prefix of the journal and a choice for the data that leaves those files?
+One the model cannot give is a loss that a program can meet on a real
+machine and never in simulation.
+
+Fifty-one campaigns of ext4, half of them with blocks of 1 KiB and half
+of 4 KiB: 3,040 programs of 4 to 12 steps (create, write, shorten,
+lengthen, rename, link, unlink, `fsync`, `fdatasync`, a directory's
+`fsync`, waiting; in the later ones often a file written anew in place)
+and 31,727 outcomes. The kernel and e2fsprogs are those above. Six of the
+model's rules were wrong, all in the unsafe direction, and with them
+corrected it gives every one of the outcomes:
+
+- **A length on the way.** A file whose length changed more than once
+  since its last sync was found with a length in between. The model knew
+  only the synced one and the last.
+- **A rename over a file keeps the length, not the data.** ext4's
+  `auto_da_alloc` was taken to make the renamed file's data durable with
+  the rename. It starts to write the data and does not wait. The journal
+  can commit the rename and the new length first, and the file is then
+  found with its length and full of zeros, also after the directory's
+  `fsync` has returned. So the well-known way to replace a file (write
+  a new one, rename it over the old) needs its `fsync` on ext4 as well,
+  where the model had let it pass without.
+- **Written to again before the rename**, the file was not even covered by
+  what the old rule said.
+- **An `fsync` that may have committed.** An `fsync` that writes data out
+  can commit the journal or not (rows 4f and 4p). The model took the case
+  that loses more at that call, no commit. But when it did commit, the next
+  `fsync` of the file has nothing left to commit, and a change made between
+  the two stays lost. Now neither call can be relied on by itself. What is
+  certain is that one of the two committed what waited before the first.
+- **A version in between.** The rename over a file, and the closing of one
+  that was opened with `O_TRUNC`, start to write the data and do not wait.
+  Written again after that and before any sync, the file can be found with
+  the data of the version in between, or of any such version, and no
+  longer only with the synced or the newest.
+- **What a truncation cut off.** With the new length committed and the data
+  not, what the last sync had kept past the shorter length is zeros. The
+  model could bring it back.
+
+The first and third came from the first five campaigns; the other two from
+three outcomes among 12,367 of twenty more. A reviewer then read the model
+against how ext4 works and named two outcomes it refused and no program had
+met. Fifteen campaigns that write files anew in place met one of them
+115 times in 9,445 outcomes; the other follows from the same reading and
+was not seen. Eleven more campaigns, run after the last correction,
+are the check on it: 6,950 outcomes, none refused.
+
+The file of outcomes the tests run on (`src/tests/powercut_ext4.txt`) has
+eleven of the campaigns, among them each in which a rule was found wrong.
+The rest is made again by
+
+```sh
+python3 scripts/powercut/vm.py --kernel IMAGE --guest PROGRAM --fs ext4 --out FILE random:60:SEED
+```
+
+with seeds 11 to 30 and `replace:60:SEED` with 41 to 56 (45 did not finish
+in its time), and `--mkfs-args="-b 4096"` for the even ones. Two
+runs are not equal to the microsecond, so their outcomes are not all the
+same.
+
+What the model gives and ext4 did not show is not a mistake found: the
+model means to lose more (rows 4h, 4p and 4q).
+
+What it still does not give: more than eight lengths, or twelve versions in
+all files together, since the last sync (the oldest are forgotten); and a
+version in between that the kernel wrote out by its own timer (after 30
+seconds or so) or for want of memory, on any filesystem.
+
+## Rule by rule
+
+| Rule (`Persona`) | ext4 | XFS | NTFS, APFS, ZFS |
+|---|---|---|---|
+| a crash keeps a prefix of the changes to names (`journalPrefixOnCrash`) | measured, at every write | none | none |
+| a file's `fsync` commits them (`fileSyncCommitsJournal`) | measured | none | none |
+| only with a change of its own (`syncNeedsOwnChange`, `dirSyncNeedsOwnChange`) | measured | from its source as remembered | the model says it always does; none |
+| the commit by time (`commitIntervalNs`) | measured at 7 s, not its edge | from its source as remembered | none in the model |
+| the clock's tick (`clockTickNs`) | inferred | inferred | none in the model |
+| what a rename over a file keeps, and what it or a close starts to write (`renameFlushesLength`, `renameFlushesData`) | measured: the length | the model says nothing is kept; none | ZFS: the data, by its design as documented. NTFS, APFS: nothing is kept; none |
+| unsynced data by sectors, or whole (`atomicWrites`) | by sectors: measured that no outcome is outside it | none | ZFS: whole, by its design as documented; none |
+
+"None" is no measurement. `posix_strict` is no filesystem: it loses what
+POSIX lets it.
+
+`vm.py` also knows XFS and btrfs. They have not been run: `mkfs.xfs` and
+`mkfs.btrfs` were not on the machine. btrfs has no persona. NTFS, APFS and
+ZFS need another system in the virtual machine.
+
 ## What this does not show
 
 - **One filesystem, one kernel, one set of mount options.** XFS, btrfs,
@@ -286,15 +393,18 @@ What the rule still gets wrong, or does not cover:
   the file's change and the unlink were made within moments of each other,
   inside one of ext4's commit intervals. Row 4g is the one case across
   two, and only at seven seconds: the interval's edge was not looked for.
-- **One point in time, and by timing.** The cut comes after every call has
+- **One point in time, and by timing** (the rows; not the random
+  programs). The cut comes after every call has
   returned and before ext4's next periodic commit (every five seconds by
   default), so everything waiting is lost at once. A commit that fell
   between the unlink and the cut would print "gone" in the first row, and
-  would contradict nothing. That the kernel can keep a proper prefix of
-  the waiting changes, which the model also allows, is not shown here.
-- **Nothing about data.** No write was in flight at the cut, so this says
-  nothing of torn writes, of which sectors of an unsynced file survive, or
-  of `auto_da_alloc`.
+  would contradict nothing.
+- **Little about torn data.** The rows had no write in flight at the cut.
+  The random programs did, but of the writes a disk may lose since its last
+  flush only a few choices were made each time, and no write was cut in
+  the middle.
+- **Small files, one program, one directory.** No random program has more
+  than one directory, a file above 32 KiB, or a second program that syncs.
 - **Not a disk.** `dm-flakey` drops writes above the loop device. A drive
   that lies about its cache flush is another matter and is outside the
   model too.

@@ -214,6 +214,28 @@ duplicated, so a pipeline works when the parent closes its copy. A child
 never waited for is a leak. A command nobody registered fails with
 `error.FileNotFound`; only `argv[0]` is matched.
 
+Most commands need no function, only an answer (revision 232,
+experimental). `env.answerProgram(name, answers)` gives each spawn of
+`name` the first answer whose arguments fit and which is not used up:
+
+```zig
+const git = try env.answerProgram("git", &.{
+    .{ .args = &.{ "rev-parse", "HEAD" }, .stdout = "1f2e3d\n" },
+    .{ .args = &.{ "push", "**" }, .stderr = "rejected\n", .exit_code = 1, .times = 1 },
+    .{ .args = &.{ "push", "**" } },
+});
+// ... the code under test
+try env.always("it pushed twice", git.commands.len == 3);
+```
+
+`"*"` is any one argument and `"**"`, at the end, any number; without
+`args` every command fits. `.spawn_error` makes the spawn itself fail,
+`.takes_ns` makes it slow, and with `.reads_stdin` it reads its input to the
+end, which is then in `git.commands[i].stdin`. A command that no answer
+fits fails the run with `error.UnexpectedCommand`, also when the program
+goes on without it, and the report names it. A child that calls `execve` in
+system-call mode is answered too.
+
 Since revision 187 a program is also given what its spawn said about
 where and with what it runs, so code that runs a tool in a scratch
 directory with a scrubbed environment (a sandbox's `execute`) can be put
@@ -607,7 +629,7 @@ make them, from the bluntest to the most exact:
   a file deleted while open keeps its pages until it is closed. `files` counts files, directories
   and links, the root among them (a filesystem out of inodes answers
   `ENOSPC` too). A create that is refused for want of a descriptor
-  makes no file and truncates none. Each call replaces all four
+  makes no file and truncates none. Each call replaces them all
   (`.{}` lifts them); a limit below what is in use takes nothing away;
   the limits stay through a crash of the node and end with the run.
   Sockets and the ends of pipes are descriptors too and count among
@@ -635,6 +657,17 @@ make them, from the bluntest to the most exact:
             }
   ```
 
+- **A watcher of files that misses something** (system-call mode,
+  `inotify`). Events come as Linux 6.18 gives them, and are lost as it
+  loses them: a queue that is full drops what comes next and says so once
+  (`IN_Q_OVERFLOW`; 16,384 events, or
+  `env.setResourceLimits(.{ .watch_events = 4 })`), and what is made in a
+  new directory before it is watched is never told. `.watches` limits the
+  watches of a node (`ENOSPC`).
+- **A lock another program has.**
+  `try env.lockedByAnother("app.lock", .exclusive, 2 * std.time.ns_per_s)`:
+  `tryLock` is refused and `lock` waits until then, for ever with
+  `std.math.maxInt(u64)`.
 - *One operation.* A rule (`env.calls().fail`, experimental) fails one
   operation of one path with the error: `NoSpaceLeft` for a `.write`,
   `.create` or `.mkdir`, `ProcessFdQuotaExceeded` or
@@ -738,7 +771,7 @@ alone.
 
 | Persona | What sets it apart in the model |
 |---|---|
-| `linux_ext4` | a rename over an existing file flushes the new file's data first; an `fsync` of a file that has not changed commits no other metadata |
+| `linux_ext4` | after a rename over an existing file the new file has its length, and may have zeros for its data; an `fsync` of a file that has not changed commits no other metadata |
 | `linux_xfs` | no flush on rename: a rename can be durable before the data it names; an `fsync` of a file or directory that has not changed commits no other metadata |
 | `windows_ntfs` | names ignore case, `\` separates, Win32 name rules; byte-range locks are mandatory; an open file can be deleted and renamed (std shares delete, Windows 10 1809 and later), but a directory with something open below it is not renamed |
 | `macos_apfs` | names ignore case and Unicode normalization; `fsync` is taken to be durable |
@@ -791,10 +824,9 @@ symbolic links, and so cannot name an error only a hard link has);
 deduplication that falls back from a link to a clone to a copy, and the
 version that loses the file.
 
-The personas are models written from documentation. One rule of
-`linux_ext4` has been checked against the real filesystem under power
-loss, and corrected by it ([power-cut.md](power-cut.md)); the rest has
-not ([qualification.md](qualification.md) says what has been checked). Run
+The personas are models written from documentation. `linux_ext4` has been
+held to 31,727 outcomes of real power cuts, and corrected by them
+([power-cut.md](power-cut.md)); the other personas have not ([qualification.md](qualification.md) says what has been checked). Run
 `posix_strict` when you want the harshest reading, and several personas
 when the code must be portable:
 
@@ -1045,6 +1077,7 @@ choose. These variables are read by `check` in test builds only:
 |---|---|
 | `TARDIS_PRESET=quick\|thorough\|nightly` | sizes every `check` whose `iterations` is 100. A check with any other number keeps it. With `nightly`, a check whose `explore` is the default also becomes guided, unless it uses `fork` or `keep_going` |
 | `TARDIS_ITERATIONS_SCALE=<n>` | multiplies every check's iterations by `n`, after the preset |
+| `TARDIS_FULL_SPEED=1` | on Windows, a run in the background is not slowed down to save power |
 | `TARDIS_CAMPAIGN_SALT=<number>` | gives every check other seeds than its usual ones. A nightly job passes a new number each night |
 
 A check that writes `.iterations = 100` cannot be told from one that left
@@ -1058,8 +1091,16 @@ cached test result is not run again for them.
 
 `Options.workers` runs the campaign on several threads, each with its own
 simulator. Which failure is reported does not depend on thread timing. In
-system-call mode a program that links libc runs on one thread whatever it
-says ([c-libraries.md](c-libraries.md)).
+system-call mode a program that links libc runs on several processes
+instead ([c-libraries.md](c-libraries.md)), so what its body writes to the
+test's own variables stays there. It stays on one if the process has other
+threads when the check begins, which a fork could not take along, with
+`resume_campaign`, or under the security layer.
+
+On Windows, a test run started in the background (by an editor, a script,
+a service) is slowed down to save power, by two to four times on the
+machine measured. `Options.full_speed`, or `TARDIS_FULL_SPEED=1` for the
+whole run, asks Windows not to.
 
 ### Verdicts
 
@@ -1106,6 +1147,27 @@ Proofs are for small configurations. To get one:
   Measured for two tasks of 16 operations: 278 and 15,533. Three nodes
   voting over a lossy network, with no preemption: 58,752 for any number of
   losses.
+- **Skip orders that make no difference** (`.skip`, below).
+
+By default an execution is not gone on with once it has come the same way as
+another, step for step: a task was stopped, and was the one to go on. That
+assumes nothing, and halves the runs. `.skip = .equivalent` also leaves out
+an execution in which the same steps ran in another order, if no two that
+changed places use one thing that either changes: the same memory, lock,
+future, file or socket. The verdict is the same (revision 223):
+
+| | nothing | repeats | equivalent |
+|---|---|---|---|
+| two tasks, an account under a lock | 433 | 237 | 137 |
+| two makers and a taker over a queue | 587 | 356 | 309 |
+| three tasks of one step, two preemptions | 135,512 | 64,840 | 4,163 |
+
+The more tasks there are that share little, the more it saves. It has to know
+which memory the tasks use, so the test must be one built with `addRaceTest`
+([security.md](security.md)); else `verify` returns `error.NotInstrumented`.
+Code that is not instrumented (a C library, assembly) must not be how two
+tasks share memory: `v.assumptions` says so. Files and sockets of one node
+count as one thing, so tasks that mostly do I/O gain little.
 
 Pass `check` the same options to replay a counterexample's token.
 `Schedule.pct` is refused, since a token would not replay under it
@@ -1190,10 +1252,49 @@ guided ones open it. Give `cover` small, meaningful values (a protocol
 state, a depth, a phase), not raw data. It does nothing under random
 exploration.
 
-`TARDIS_EXPLORE=guided` (or `random`) sets the mode for every check of a
+`TARDIS_EXPLORE=guided` (or `random`, `directed`, `branching`) sets the mode for every check of a
 test run. `Options.corpus_max` (256) bounds the corpus, and
 `Options.explore_report` receives what the campaign reached. `fork`
 applies to random exploration only.
+
+### Going on from the middle of a run
+
+Some bugs need a rare state first and then a rare step in it: two leaders,
+and then both write. From the start that takes as many runs as both chances
+multiplied. With `.explore = .branching` a run that is the first to reach
+something becomes a place to go on from: later runs make the same draws up
+to that moment and fresh ones after it. From
+[`src/tests/branch_test.zig`](../src/tests/branch_test.zig):
+
+```zig
+if (try env.fuzz(u32) % 1000 != 7) return;
+env.cover("two leaders", 1);
+// ...
+try env.always("both wrote", try env.fuzz(u32) % 200 != 3);
+```
+
+One run in 200,000 does both. Five campaigns found it after 1,000 runs on
+average, the time it takes to come to the state once and then to look around
+in it. So say where the rare states are: `env.cover(name, value)`, or a
+`sometimes` that holds. Without either, new pairs of events are the places,
+and half the runs start from the beginning.
+
+A failure is replayed and shrunk like any other. The token of the run as it
+was found holds each branch as a key that begins with `6272616e`; the shrunk
+one has none, only the decisions that matter. `Options.explore_report` counts
+the places and the runs that began at one.
+
+It runs one worker and does not fork. A run is made again up to its place, so
+this saves runs, not the time before the place. At most 16 branches lead to
+one place, so a chain of some twenty rare steps in a row is where it ends. A
+place in `setup`, or one after which the test draws nothing more, is none:
+there is nothing to do otherwise from there. `env.seed` and `env.iteration`
+stay those of the run branched from, so code that seeds its own generator
+with them does the same after the place as before: draw from `env`. A
+failure is reported under that iteration too; the token is what tells runs
+apart. Guided exploration suits bugs that need several particular values,
+this one bugs that need a particular moment (revision 224; experimental,
+[stability.md](stability.md)).
 
 ### Directed exploration
 
@@ -1516,7 +1617,8 @@ a CI log to your machine, and what must match for the replay to fail the
 same way. [trace.md](trace.md) shows how to look at a run as a timeline
 instead of reading its last events; with `Options.trace_dir`, or
 `TARDIS_TRACE_DIR=<dir>` in tests, a failing check writes that timeline
-to a file by itself.
+to a file by itself, and a page to read it on: tasks under their nodes,
+faults, what the failure needs and the failing step.
 
 The report then says what the failure needs (experimental): each decision
 the shrunk run keeps, in words, and the run beside the nearest one that
@@ -1677,7 +1779,7 @@ declare `generate` on the store's type, so that operations meet on the
 same key. An error from `apply` fails the check; when the check injects
 errors, `.errors = .unknown` lets the operation have happened or not.
 
-### Serializability: `tardis.elle`
+### Transactions: `tardis.elle`
 
 Each transaction records what it read and wrote, and the checker looks
 for a cycle of dependencies between transactions. From
@@ -1699,6 +1801,84 @@ At the end of the body:
 ```
 
 It fails with `error.TransactionalAnomaly`.
+
+A store that promises less is held to what it promises:
+
+| `elle.Options.level` | Refuses, beyond the levels below it | Allows |
+|---|---|---|
+| `.causal` | a read that misses what its client, or anything it read from, had seen or written; a part of a transaction | lost updates, clients that disagree on the order of two unrelated writes |
+| `.convergent_causal` | two orders of conflicting writes | lost updates, long forks |
+| `.snapshot_isolation` | lost updates, long forks | write skew |
+| `.serializable` | write skew | |
+
+`.realtime = true` adds, at every level, that a transaction comes after
+those that had ended when it began. For causal consistency, say which
+client made each transaction, or there is little to check:
+
+```zig
+    ctx.history.finishIn(client, start, .committed, &ops) catch {};
+    // ... and at the end:
+    try elle.expectConsistent(env.allocator, &history, .{ .level = .causal }, env.sim.config.report);
+```
+
+A transaction whose outcome its client never learned is `.unknown`: it
+counts once somebody has seen it. Values must be unique per key, and what the
+store held at the start is a transaction too.
+
+In a report `ww` is a write after a write, `wr` a read of a write, `rw` a read
+that missed a write, `so` the order of one client, `rt` real time, and `wx`,
+under snapshot isolation, two writers of one key of which the first began
+before the second had ended, and so had to end before it began.
+
+### A TLA+ specification: `tardis.tla`
+
+Where a design has a specification in TLA+, runs of the program can be held
+to it. The body records events, and after the check TLC looks for a
+behaviour of the specification that has them in their order:
+
+```zig
+var traces: tardis.tla.Traces = undefined;
+
+fn body(env: *Env) !void {
+    var t = traces.begin(env);
+    defer t.end();
+    // ... where a client takes the lock:
+    t.event("acquire", .{ .who = me });
+}
+
+test "the lock does what its design says" {
+    traces = .init(std.testing.allocator);
+    defer traces.deinit();
+    try tardis.check(std.testing.allocator, body, .{});
+    try traces.expectAllowed(std.testing.io, .{
+        .module = "LockEvents",
+        .spec_dir = "spec",
+        .config = "CONSTANT Clients = {1, 2}",
+        .jar = "tools/tla2tools.jar",
+    });
+}
+```
+
+`spec/LockEvents.tla` extends the specification and says what an event is
+there:
+
+```tla
+---- MODULE LockEvents ----
+EXTENDS Lock
+TardisStep(e) ==
+  \/ e.event = "acquire" /\ Acquire(e.who)
+  \/ e.event = "release" /\ Release(e.who)
+====
+```
+
+Each step is also held to `[Next]_vars` of the specification: `.next` and
+`.vars` name them if they are called otherwise, and `.next = null` leaves
+that out. Record an event where the step takes effect, not where the caller
+hears of it. A step of the specification that no event stands for goes into
+`TardisHidden`, with `.hidden = true`
+([`test/tla/LeaseQuiet.tla`](../test/tla/LeaseQuiet.tla)). A refused run is
+printed up to the event that is not allowed, with the token that replays
+it. TLC comes from the TLA+ project's releases and needs Java.
 
 ### Costs: `tardis.ledger`
 
@@ -1829,6 +2009,74 @@ timing side channels, and cryptography. TLS is not simulated: test the
 protocol layer under it, as these examples do. A clean campaign is
 evidence about the attacks it generated, not a proof that there are no
 others.
+
+### Services that fail: `tardis.services`
+
+What a client of an HTTP service gets wrong is seldom the answer 500. It
+is the answer that does not say whether the work was done: the connection
+closed after the request went out, the 504 of a proxy whose server went on,
+the 200 with an error in it. `tardis.services` has two services that fail
+so (experimental), spoken to over the simulated network by the client as it
+is. From [`examples/http_retry.zig`](../examples/http_retry.zig):
+
+```zig
+var bank: Bank = .{};
+const api = try tardis.services.Http.start(env, 1, &bank, Bank.handle, .{});
+// api.url is http://10.0.0.2:80
+...
+try env.always("a customer is charged once", bank.charged[customer] == 1);
+```
+
+`Bank.handle` is `fn (*Bank, *const Request, *Response) !void`. It is not
+run for a request that is refused, and what it keeps is the service's
+state, where the test looks for what was really done.
+
+| `Faults` | Done? | What the client sees |
+|---|---|---|
+| `refuse_ppm` | no | 500, 502 or 503 |
+| `rate_limit_ppm` | no | 429 and `Retry-After` |
+| `lose_ppm` | yes | the connection closes without an answer |
+| `error_after_ppm` | yes | 500, 502 or 504 |
+| `cut_ppm` | yes | the body ends before its length |
+| `slow_ppm` | yes | the answer, up to `slow_ns_max` late |
+| `hang_ppm` (off) | yes | nothing, on a connection that stays open: a client without a timeout ends as a deadlock |
+| `close_idle_ppm` | yes | the answer, and a kept connection that is closed all the same |
+
+They are the run's decisions, as other faults are: a failing run shrinks to
+those it needs. For one method and target at most `in_a_row_max` (2) of the
+failures follow each other, so a client that goes on trying gets through:
+give it more tries than three, since a request can also be lost on a
+connection just closed, and another client's success begins the count anew.
+`Faults.none` has none. An answer without a body to cut, a 204 or that of a
+`HEAD`, is lost whole instead. After a crash of the node, `restart` starts the service again; its
+state is still there.
+
+`tardis.services.ObjectStore` speaks the part of S3's interface that most
+programs use (path style, signatures not looked at): objects with ranges
+and conditions, copies, deletes, lists in pages, and uploads in parts. It
+fails as above, with S3's own errors: 503 `SlowDown`, 500 `InternalError`,
+and for a copy or the end of an upload in parts **200 with the error in the
+body**, done or not. A page of a list may hold fewer keys than it could
+(`short_page_ppm`). `get` and `put` are the test's own way to the objects,
+and `changes` counts the writes.
+[`examples/object_lock.zig`](../examples/object_lock.zig) takes a lock with
+`If-None-Match: *`; when the answer is lost, the second try is refused with
+412, and a client that believes it has a lock that nobody gives back.
+
+What the store does not know it answers with 501 and does not do: a
+parameter of the query, a condition or a copied part that is not named here
+(`GET ?tagging`, `If-Modified-Since`). What an object is besides its bytes
+is not kept, so an answer has no `Last-Modified` and no type, and a part of
+an upload may be smaller than S3's 5 MiB. Not simulated at all: TLS (an
+`https` client needs a plain address here), HTTP/2, versions, access rules
+and signatures, and a request whose `Content-Encoding` std does not know
+(`br`, `aws-chunked`), which is answered 400.
+
+Two things to know when the client is Zig 0.17's `std.http.Client`. A body
+that ends before its declared length is no error to it: compare the length
+yourself. And after a 204 or a 304 it waits for a body that never comes,
+until the service closes the connection (`idle_ns`, 20 to 40 seconds):
+`request.reader.state = .ready` before `deinit` avoids it.
 
 ## 11. System-call mode, in brief
 

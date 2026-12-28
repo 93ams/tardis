@@ -49,7 +49,7 @@ After a crash, the recovered state must be one the model allows, given what was 
 
 ### M2. Verdicts
 
-**Done** in revision 196 as `tardis.verify`, except: the persona rules a verdict rests on are not named or given evidence (M4); `reduce` and `merge` are not offered, not even with a recorded history; only the first inconclusive run is listed, the others counted; what is reported of an unfinished search is what it could not enumerate, not P's coverage. `cover` points are not witnesses; `sometimes` and `VerifyOptions.witnesses` are. Latency classes also hold the exact tie with a deadline, not only just before and just after it: since computing takes no time in the model, only a tie lets the work after two deadlines overlap.
+**Done** in revision 196 as `tardis.verify`, except: the persona rules a verdict rests on are not named or given evidence (M4); `reduce` and `merge` are not offered, not even with a recorded history (revision 223 has `VerifyOptions.skip`, which rests on what tasks were seen to share); only the first inconclusive run is listed, the others counted; what is reported of an unfinished search is what it could not enumerate, not P's coverage. `cover` points are not witnesses; `sometimes` and `VerifyOptions.witnesses` are. Latency classes also hold the exact tie with a deadline, not only just before and just after it: since computing takes no time in the model, only a tie lets the work after two deadlines overlap.
 
 ```zig
 const v = try tardis.verify(gpa, body, options, .{ .depth_max = 16, .preemptions_max = 2, .faults_max = 2 });

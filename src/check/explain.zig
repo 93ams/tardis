@@ -119,6 +119,7 @@ pub fn phrase(class: decide.DrawClass) []const u8 {
         .security => "a fault of the security layer",
         .fault_other => "a fault, or what chaos does next",
         .disk_damage => "the disk does wrong and says nothing",
+        .service => "a service of the test's fails",
     };
 }
 
