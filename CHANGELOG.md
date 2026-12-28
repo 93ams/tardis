@@ -5,6 +5,60 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 209 (core: why a run failed; plan5.md item 5)
+
+A shrunk failure came as a list of its last events and a token. What of it mattered was for the reader to work out.
+
+- After a shrink, `check` runs the failure again without each decision it keeps, says in words what the failure needs, and prints it beside the nearest run that passes, from the event where the two part. The decision that told them apart is marked.
+- **`Options.explain`** turns it on where failures are not printed, or off; **`ShrinkReport.explanation`** (`tardis.explain.Explanation`) holds it.
+- **`zig build bugbench-explain`** prints it for the benchmark's planted bugs (`docs/measurements.md`).
+
+It takes up to 33 runs more, within `shrink_seconds_max`.
+
+**Limits.** Of a failure that keeps more than 32 decisions, the last 32 are looked at. The two runs are shown for ten events from where they part, and not when that is more than 16,384 events before their end. A failure found by a whole campaign (`sometimes`, the determinism check), by `tardis.sim`, or with `shrink = false`, is not explained.
+
+**Evidence.** `src/tests/explain_test.zig` and the tests of `src/check/explain.zig`. On the benchmark, on Windows, the decision named for each bug that shrinks is the one its class needs: what the crash left for the missing syncs, the short transfer, the failed allocation, the lost datagram, the switch between tasks. Of nine faults planted in it eight are caught by a test, and one did not compile.
+
+**Review.** A review found, and this fixes: the time and place shown for a fault class turned on for the run were the previous run's; what directed exploration chose a crash to leave was called a fault; a decision not tried for want of time was printed as needed.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 208 (core: richer chaos; plan5.md item 4)
+
+A nemesis could partition nodes, crash any but node 0 and step clocks. All of this is new and off until set:
+
+- **`one_way`** cuts one direction of a link; **`slow_disks`** and **`full_disks`** slow or fill a node's disk; **`process_kills`** kills a process of `Env.spawnProcess` and calls `process_killed`; **`recovery_crashes`** crashes a node again within the first file operations of what `restart` started, and restarts it once more; **`node_0`** lets `crashes` take the body's node, the body and the nemesis living on; **`actions`** are functions of the test's own.
+- `Env.slowDisk`, `Env.fillDisk` and `Env.healDisks` do the first two by hand. `Env.heal`, and the nemesis's healing step, end them.
+
+A nemesis that names none of these draws what it drew.
+
+**Limits.** `recovery_crashes` does not cut off the recovery of node 0, and stands back while a crash of the test's own is armed. A slow disk slows reads, writes and syncs, not renames, creates or deletes.
+
+**Evidence** (`src/tests/nemesis_test.zig`): each action is seen by a check that needs it and sees nothing else; one nemesis with every old action sees none of the new; all at once repeat, shrink and replay, and leave a healed run whole. 900 runs of three old kinds of nemesis on three nodes have the traces they had before.
+
+**Review.** A review found, and this fixes with a test each: a heal that never came when node 0 crashed in the same nanosecond; `recovery_crashes` taking back a crash the test had armed, or leaving its own behind after `crashAndReboot`; a nemesis that killed processes until their node could start no more. A crash of node 0 at `Env.crashAt`, which used to end chaos for good, now spares it, and `awaitHeal` returns after `crashAndReboot` too. Five faults the reviewer planted here that no test caught are caught now.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 207 (core: random operations against a model; plan5.md item 3)
+
+A test of a store used to write its own loop: draw an operation, make it, keep a model beside it, think of crashes, and then read a long failing sequence.
+
+- **`tardis.workload.run(env, Model, &system, .{})`** does that. `Model` is a model of `tardis.lin` (what the operations are and what answers are right); `system` has `apply`, which makes one operation, and with crashes `restart`. One task or several (`tasks`), with up to `crashes_max` crashes of node 0 at a drawn file operation; every answer is checked, one order of all operations being asked for.
+- **A failure shrinks to the operations it needs.** Each operation is a decision of its own whose least value is not to make it, and its draws are keyed by its place in the sequence, so leaving one out changes no other. The report prints the shrunk sequence.
+- A run leaves out some kinds of operation altogether (with `Options.swarm`), so that long rows of the others come.
+- `apply`'s errors fail the check, or, for a check that injects errors, leave the operation's outcome open (`errors = .unknown`).
+- **`examples/workload_kv.zig`**: a store that forgets to write a deletion down. The failure shrinks to a put, a delete, a crash and a get.
+- `bugbench --only=<name>` prints one row of any table.
+
+**Limits.** Crashes are of node 0, all of it. The operations of a run are at most `ops_max` for each task between crashes. Keys and values are drawn as `env.fuzz` draws their types, so a model with 64-bit keys seldom meets one key twice: use small types or `generate`.
+
+**Evidence** (`src/tests/workload_test.zig`): a bug that needs three operations in a row and a look is shrunk to exactly those four, their inputs at the least value; an update lost between tasks; errors both ways; a log whose sync lies, with no, one and two crashes. The faults planted in it are each caught by a test, but one: that a shrink's time limit is kept is not tested.
+
+**Review.** A review by a fresh reader found no wrong verdict and six faults, fixed here with a test each: two workloads of one body drew the same operations; the history leaked from a run that ended in a deadlock; an `apply` that cannot fail did not compile; an operation's error was reported without the operations before it; an `apply` that returned `error.Canceled` by itself passed; and with a nemesis that crashes, a crash could be written down that had not come.
+
+**Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 206 (core: what a test would not notice; plan5.md item 2)
 
 A test that never crashes the machine passes with every `sync` deleted from the code. Nothing said so.

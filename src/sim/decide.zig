@@ -300,6 +300,8 @@ pub const Domain = struct {
     stream: Stream = .fault,
     /// The drawing task's spawn path (`KeyContext.path`).
     path: u64 = 0,
+    /// Of a `swarm` draw: the fault class it turns on (`FaultClass`).
+    detail: u8 = 0,
 
     /// A yes-or-no fault: what `ExhaustiveOptions.faults_max` counts.
     pub fn isFault(d: Domain) bool {
@@ -329,6 +331,8 @@ pub const DomainLog = struct {
     /// Called before each draw is logged, with how many were (revision
     /// 202: what ran since the last one).
     on_draw: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, logged: usize) void } = null,
+    /// Log only the draws of these keys, ascending; null: every one.
+    only: ?[]const u64 = null,
 
     pub fn init(buffer: []Domain) DomainLog {
         return .{ .entries = buffer };
@@ -336,6 +340,10 @@ pub const DomainLog = struct {
 
     fn add(l: *DomainLog, d: Domain) void {
         if (l.on_draw) |h| h.f(h.ctx, l.len);
+        if (l.only) |keys| {
+            const o: Overlay = .{ .keep = keys };
+            if (!o.contains(d.key)) return;
+        }
         if (l.len == l.entries.len) {
             l.overflowed = true;
             return;
@@ -412,6 +420,8 @@ pub const Decider = struct {
     on_draw: ?DrawHook = null,
     /// `Options.latency_classes`.
     latency_hook: ?LatencyHook = null,
+    /// `Domain.detail` of the next draw logged.
+    detail: u8 = 0,
     /// Key of the last keyed draw.
     last_key: u64 = 0,
 
@@ -440,6 +450,7 @@ pub const Decider = struct {
             .class = class orelse .of(kind, stream),
             .stream = stream,
             .path = d.ctx.?.path,
+            .detail = d.detail,
         });
     }
 

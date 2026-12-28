@@ -473,6 +473,8 @@ pub const Vfs = struct {
     /// The limits the test set (`ResourceLimits`); none after `reset`. A
     /// crash keeps them: the disk is the same disk.
     resources: ResourceLimits = .{},
+    /// `Env.fillDisk`: no disk of the node has a page left to give.
+    full: bool = false,
     persona: Persona,
     now_ns: u64,
     epoch: u16,
@@ -539,6 +541,7 @@ pub const Vfs = struct {
         v.limit_hook = null;
         v.resource_hook = null;
         v.resources = .{};
+        v.full = false;
         v.persona = persona;
         v.now_ns = 0;
         v.epoch = 0;
@@ -607,6 +610,7 @@ pub const Vfs = struct {
         v.devices[0] = .{ .root = root_inode, .options = .{} };
         v.devices_len = 1;
         v.resources = .{};
+        v.full = false;
         @memset(v.page_refs[0..v.page_hwm], 0);
         @memset(v.pageData(0), 0); // page 0: the shared zero page
         // The free list is pages `pages_max - 1` down to 1, so that pages
@@ -671,6 +675,7 @@ pub const Vfs = struct {
     }
 
     fn diskMax(v: *const Vfs, disk: u8) ?u32 {
+        if (v.full) return 0;
         return if (disk != 0) v.devices[disk].options.disk_pages else v.resources.disk_pages;
     }
 
@@ -843,6 +848,7 @@ pub const Vfs = struct {
         devices: [devices_max]Device,
         devices_len: u8,
         resources: ResourceLimits,
+        full: bool,
         flushed_pages: u64,
         free_pages_len: u32,
         page_hwm: u32,
@@ -946,6 +952,7 @@ pub const Vfs = struct {
             .devices = v.devices,
             .devices_len = v.devices_len,
             .resources = v.resources,
+            .full = v.full,
             .flushed_pages = v.flushed_pages,
             .free_pages_len = v.free_pages_len,
             .page_hwm = v.page_hwm,
@@ -1003,7 +1010,7 @@ pub const Vfs = struct {
             v.cur_hwm == sn.cur_hwm and v.dur_hwm == sn.dur_hwm and v.inode_hwm == sn.inode_hwm and
             v.journal_len == sn.journal_len and
             v.devicesEql(sn) and
-            std.meta.eql(v.resources, sn.resources) and
+            std.meta.eql(v.resources, sn.resources) and v.full == sn.full and
             v.page_hwm == sn.page_hwm and
             std.mem.eql(u16, v.page_refs[0..v.page_hwm], sn.page_refs) and
             std.mem.eql(u32, v.free_pages[v.limits.pages_max - v.page_hwm .. v.free_pages_len], sn.free_pages) and
@@ -1032,6 +1039,7 @@ pub const Vfs = struct {
         v.devices = sn.devices;
         v.devices_len = sn.devices_len;
         v.resources = sn.resources;
+        v.full = sn.full;
         v.flushed_pages = sn.flushed_pages;
         // A reset filesystem has taken no page, and one compared with the
         // snapshot has taken the same ones: nothing above the snapshot's

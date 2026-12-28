@@ -34,6 +34,10 @@
 //! `zig build bugbench-strength` prints the strength table (plan5.md item
 //! 2): for each fixed program, which of its syncs, writes, renames,
 //! deletes and locks its own test would not miss (`tardis.strength`).
+//!
+//! `zig build bugbench-explain` prints the explanation table (plan5.md item
+//! 5): for each planted bug, what its shrunk failure needs and which of
+//! those decisions told it from the nearest run that passes.
 
 const std = @import("std");
 const tardis = @import("tardis");
@@ -46,11 +50,10 @@ fn Run(comptime body: fn (*tardis.Env) anyerror!void) type {
     };
 }
 
-/// `--only=<name>`: the one row of the strength table to print.
+/// `--only=<name>`: the one row to print.
 var only: ?[]const u8 = null;
 
 fn strengthRow(gpa: std.mem.Allocator, _: std.Io, comptime name: []const u8, comptime _: []const u8, comptime module: type) !bool {
-    if (only) |o| if (!std.mem.eql(u8, o, name)) return true;
     if (@hasDecl(module, "supported") and (!module.supported or !tardis.syscallModeAvailable())) {
         std.debug.print("| `{s}` | not run: no system-call mode on this system | | |\n", .{name});
         return true;
@@ -70,6 +73,35 @@ fn strengthRow(gpa: std.mem.Allocator, _: std.Io, comptime name: []const u8, com
     };
     if (r.dropped > 0) std.debug.print(" ({d} calls had no place)", .{r.dropped});
     std.debug.print(" |\n", .{});
+    return true;
+}
+
+fn explainRow(gpa: std.mem.Allocator, _: std.Io, comptime name: []const u8, comptime class: []const u8, comptime module: type) !bool {
+    if (@hasDecl(module, "supported") and (!module.supported or !tardis.syscallModeAvailable())) {
+        std.debug.print("| `{s}` | {s} | not run: no system-call mode on this system | |\n", .{ name, class });
+        return true;
+    }
+    var options: tardis.Options = if (@hasDecl(module, "options")) module.options else .{ .iterations = 200 };
+    var shrunk: tardis.ShrinkReport = .{};
+    options.report = false;
+    options.explain = true;
+    options.shrink_report = &shrunk;
+    if (Run(module.buggy).check(gpa, options)) |_| {
+        std.debug.print("| `{s}` | {s} | NOT FOUND | |\n", .{ name, class });
+        return false;
+    } else |_| {}
+    const e = &(shrunk.explanation orelse {
+        std.debug.print("| `{s}` | {s} | not shrunk | |\n", .{ name, class });
+        return true;
+    });
+    std.debug.print("| `{s}` | {s} |", .{ name, class });
+    for (e.slice(), 0..) |*d, i| std.debug.print("{s} {s}{s}{s}", .{ if (i == 0) "" else ",", if (d.swarm != null) "class " else "", if (d.swarm) |c| @tagName(c) else @tagName(d.class), switch (d.without) {
+        .passes => "",
+        .fails => " (not needed)",
+        .other => " (fails otherwise without)",
+        .not_tried => " (not tried)",
+    } });
+    std.debug.print(" | {s} |\n", .{if (e.decision()) |d| (if (d.swarm) |c| @tagName(c) else @tagName(d.class)) else if (e.len == 0) "nothing: it always fails" else "none"});
     return true;
 }
 
@@ -464,6 +496,14 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
+    if (std.mem.eql(u8, mode, "--explain")) {
+        std.debug.print("| Program | Bug class | What the failure needs | What told it from a passing run |\n|---|---|---|---|\n", .{});
+        if (!try all(gpa, io, explainRow)) {
+            std.debug.print("\nbugbench: a planted bug was missed\n", .{});
+            std.process.exit(1);
+        }
+        return;
+    }
     if (std.mem.eql(u8, mode, "--schedules")) {
         std.debug.print("| Program | random, 10 | random, 50 | pct 1, 10 | pct 1, 50 | pct 2, 10 | pct 2, 50 | pct 3, 10 | pct 3, 50 | The fix under pct 3 |\n|---|---|---|---|---|---|---|---|---|---|\n", .{});
         var ok = try all(gpa, io, scheduleRow);
@@ -493,6 +533,7 @@ pub fn main(init: std.process.Init) !void {
 fn all(gpa: std.mem.Allocator, io: std.Io, comptime each: anytype) !bool {
     const Each = struct {
         fn call(gpa_: std.mem.Allocator, io_: std.Io, comptime name: []const u8, comptime class: []const u8, comptime module: type) !bool {
+            if (only) |o| if (!std.mem.eql(u8, o, name)) return true;
             if (without) |w| if (std.mem.eql(u8, w, name)) {
                 without_found = true;
                 return true;
@@ -527,6 +568,7 @@ fn all(gpa: std.mem.Allocator, io: std.Io, comptime each: anytype) !bool {
     ok = try Each.call(gpa, io, "udp_no_timeout", "waiting for ever for a lost message", @import("udp_no_timeout")) and ok;
     ok = try Each.call(gpa, io, "stale_read", "a stale read from a follower", @import("stale_read")) and ok;
     ok = try Each.call(gpa, io, "replica", "replica left behind by a partition", @import("replica")) and ok;
+    ok = try Each.call(gpa, io, "workload_kv", "a deletion undone by a restart", @import("workload_kv")) and ok;
     if (without) |w| if (!without_found) {
         std.debug.print("bugbench: no example is called `{s}`\n", .{w});
         return error.UnknownExample;

@@ -208,3 +208,10 @@ Free to change in any release, and marked "Experimental
   `Calls.damage`, `Calls.flip`, `DiskDamage`, `DrawClass.disk_damage`).
 - what revision 206 added: `tardis.strength` (`StrengthOptions`,
   `Strength`, `OmitKind`, `OmitSite`).
+- what revision 207 added: `tardis.workload`.
+- what revision 208 added: `Env.slowDisk`, `fillDisk` and `healDisks`,
+  and `Nemesis`'s `node_0`, `recovery_crashes`, `one_way`, `slow_disks`,
+  `slow_disk_ns`, `full_disks`, `process_kills`, `process_killed` and
+  `actions`.
+- what revision 209 added: `Options.explain`, `ShrinkReport.explanation`
+  and `tardis.explain`.

@@ -15,6 +15,7 @@ const Io = std.Io;
 const File = Io.File;
 const Dir = Io.Dir;
 
+const explain = @import("../check/explain.zig");
 const decide = @import("decide.zig");
 const trace_mod = @import("trace.zig");
 const fault = @import("fault.zig");
@@ -284,6 +285,8 @@ const Task = struct {
     /// The harness's own work (chaos's nemesis, and tasks it starts other
     /// than by `spawnOn`): an armed crash does not count its operations.
     harness: bool = false,
+    /// The nemesis, and the task that heals: a crash of its node spares it.
+    chaos: bool = false,
     /// Above 0 while the emulator makes operations of its own inside one of
     /// this task's system calls (`sysemu.zig`): they match no rule
     /// (revision 177). The task's own, since such an operation may wait
@@ -372,6 +375,8 @@ pub const Node = struct {
     drift_ppm: i32,
     /// Offset of the `.real` clock (NTP steps).
     real_offset_ns: i64,
+    /// `Env.slowDisk`: what each read, write and sync takes on top.
+    disk_extra_ns: u64 = 0,
     crash_count: u32,
     /// The node's volatile heap: wiped when the node crashes.
     heap: alloc_mod.SutAllocator,
@@ -418,6 +423,9 @@ holds: rules_mod.Holds = .{},
 /// Counts the operations of a check's runs (`Options.record_calls`,
 /// revision 184); the caller's.
 call_recorder: ?*rules_mod.Recorder = null,
+/// The run is the shrunk one, made once more for a check that reports:
+/// `workload` prints its operations though `config.report` is off.
+shrunk_shown: bool = false,
 /// Operations left out (`Config.omit`, revision 206).
 omit: ?omit_mod.State = null,
 /// Directed exploration (`Options.explore = .directed`, revision 197):
@@ -447,6 +455,8 @@ overlay: ?*const decide.Overlay,
 recorder: ?*decide.Recorder,
 /// Bounded exhaustive exploration: logs every keyed draw's domain.
 domain_log: ?*decide.DomainLog,
+/// Where the kept decisions of a shrunk run are made (`check/explain.zig`).
+marks: ?*explain.Marks = null,
 /// Warm starts without re-running setup (plan §9 M5).
 warm: Warm,
 /// Fuzzy replay: the (stream, task) pairs the run drew from.
@@ -476,6 +486,9 @@ setup_fn: ?*const anyopaque,
 stats: Stats,
 /// Chaos (M4): a nemesis runs while active; `generation` retires old ones.
 chaos_active: bool,
+/// A run is being set up (`beginRun`): its clock and trace are not its own
+/// yet.
+starting: bool = false,
 chaos_generation: u32,
 /// `Options.chaos`: started before every body, healed after a drawn duration.
 auto_chaos: ?@import("../root.zig").Chaos,
@@ -649,6 +662,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.strays = .{};
     s.holds = .{};
     s.call_recorder = null;
+    s.shrunk_shown = false;
     s.omit = if (config.omit) |j| .{ .job = j } else null;
     s.op_log = null;
     s.edge_watch = null;
@@ -709,6 +723,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.overlay = null;
     s.recorder = null;
     s.domain_log = null;
+    s.marks = null;
     s.step_log = null;
     s.anchors = null;
     s.warm = .{};
@@ -857,6 +872,7 @@ fn fromUserdata(userdata: ?*anyopaque) *Sim {
 pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     tls_sim = s;
     s.run_serial = runs_begun.fetchAdd(1, .monotonic) + 1;
+    s.starting = true;
     s.crash_at = null;
     s.limits_hit = 0;
     s.resources_noted = 0;
@@ -875,7 +891,7 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.decider.recorder = s.recorder;
     s.decider.domain_log = s.domain_log;
     s.decider.anchors = s.anchors;
-    s.decider.on_draw = if (s.history != null) .{ .ctx = s, .f = historyDraw } else null;
+    s.decider.on_draw = if (s.history != null) .{ .ctx = s, .f = historyDraw } else if (s.marks != null) .{ .ctx = s, .f = markDraw } else null;
     s.decider.on_natural = .{ .ctx = s, .f = recordDecision };
     s.decider.latency_hook = if (s.config.latency_classes) .{ .ctx = s, .f = latencyClasses } else null;
     if (s.sec) |a| a.provider.begin_run(a.ctx, seed);
@@ -891,11 +907,13 @@ pub fn beginRun(s: *Sim, seed: u64, persona: Persona) void {
     s.expect_broken = null;
     s.trace.reset();
     s.now_ns = 0;
+    s.starting = false;
     const drift_max = s.config.faults.clock_drift_ppm_max;
     const drift_on = drift_max > 0 and s.plan.isEnabled(.clock_drift);
     for (s.nodes) |*n| {
         n.vfs.reset(persona);
         n.real_offset_ns = 0;
+        n.disk_extra_ns = 0;
         n.crash_count = 0;
         n.drift_ppm = 0;
         n.heap.reset();
@@ -1081,6 +1099,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.reaper = false;
     t.daemon = false;
     t.harness = false;
+    t.chaos = false;
     t.rules_quiet = 0;
     t.emulating = 0;
     t.fd_held = 0;
@@ -1139,6 +1158,25 @@ fn noteDropped(s: *Sim, t: *const Task) void {
     if (syscalls.droppedInCallNote(s.seed)) {
         if (s.config.report) std.debug.print("tardis: a task was dropped inside a system call (seed=0x{x}): a C library it was in may keep a lock or half-changed state into later runs\n", .{s.seed});
     }
+}
+
+/// A keyed draw while `marks` is set. The trace has just noted it, when it
+/// was a kept one (`recordDecision`).
+fn markDraw(ctx: *anyopaque, stream: decide.Stream, key: u64, _: u64) void {
+    const s: *Sim = @ptrCast(@alignCast(ctx));
+    const m = s.marks orelse return;
+    // One that only an overlay makes (`Decider.steer`) has no domain to say
+    // what it is.
+    var d: explain.Decision = .{ .key = key, .class = if (stream == .crash) .crash_survival else .fault_other, .time_ns = 0, .task = 0, .node = 0, .events_before = 0 };
+    // Before the run's first event (`FaultPlan.drawSwarm`) clock and trace
+    // are still the last run's.
+    if (!s.starting) {
+        d.time_ns = s.now_ns;
+        d.task = @intCast(s.current);
+        d.node = s.tasks[s.current].node;
+        d.events_before = s.trace.count -| 1;
+    }
+    m.add(d);
 }
 
 fn recordDecision(ctx: *anyopaque, stream: decide.Stream, key: u64, forced: bool) void {
@@ -1261,7 +1299,7 @@ pub const Warm = struct {
     /// Runs that could not use the snapshots before warm starts give up.
     pub const interruptions_max = 4;
 
-    const Clock = struct { drift_ppm: i32, real_offset_ns: i64 };
+    const Clock = struct { drift_ppm: i32, real_offset_ns: i64, disk_extra_ns: u64 };
 
     /// What setup left on one persona.
     pub const Shot = struct {
@@ -1319,7 +1357,7 @@ fn catalogReached(s: *const Sim) u64 {
 /// campaign run, with nothing that changes or watches setup's decisions.
 fn warmPlainRun(s: *const Sim) bool {
     return s.warm.enabled and !s.warm.off and s.sec == null and s.overlay == null and
-        s.recorder == null and s.domain_log == null and s.anchors == null and
+        s.recorder == null and s.domain_log == null and s.marks == null and s.anchors == null and
         s.step_log == null and s.history == null and s.auto_chaos == null;
 }
 
@@ -1418,6 +1456,7 @@ pub fn warmRestore(s: *Sim) bool {
         n.vfs.restore(f);
         n.drift_ppm = c.drift_ppm;
         n.real_offset_ns = c.real_offset_ns;
+        n.disk_extra_ns = c.disk_extra_ns;
     }
     w.resident = s.persona;
     s.now_ns = t.now_ns;
@@ -1455,7 +1494,7 @@ pub fn warmCapture(s: *Sim) void {
         var same = s.now_ns == t.now_ns and s.trace.hash == t.trace_hash and s.trace.count == t.trace_count and
             s.tasks[s.current].keys.eql(&t.keys) and s.hosts_len == t.hosts.len;
         for (s.nodes, t.files, t.clocks) |*n, *f, c| {
-            same = same and n.vfs.matches(f) and n.drift_ppm == c.drift_ppm and n.real_offset_ns == c.real_offset_ns;
+            same = same and n.vfs.matches(f) and n.drift_ppm == c.drift_ppm and n.real_offset_ns == c.real_offset_ns and n.disk_extra_ns == c.disk_extra_ns;
             if (same and t.saved) same = n.vfs.pagesMatch(f);
         }
         if (!same) {
@@ -1481,7 +1520,7 @@ fn warmTake(s: *Sim, t: *Warm.Shot) !void {
     t.coverage = if (s.coverage) |m| try gpa.dupe(u64, m.words[0..]) else &.{};
     t.hosts = try gpa.dupe(Host, s.hosts[0..s.hosts_len]);
     t.clocks = try gpa.alloc(Warm.Clock, s.nodes.len);
-    for (s.nodes, t.clocks) |n, *c| c.* = .{ .drift_ppm = n.drift_ppm, .real_offset_ns = n.real_offset_ns };
+    for (s.nodes, t.clocks) |n, *c| c.* = .{ .drift_ppm = n.drift_ppm, .real_offset_ns = n.real_offset_ns, .disk_extra_ns = n.disk_extra_ns };
     const files = try gpa.alloc(vfs_mod.Vfs.Snapshot, s.nodes.len);
     var taken: usize = 0;
     errdefer {
@@ -2414,6 +2453,7 @@ pub fn crashAndReboot(s: *Sim, mode: CrashMode) void {
     if (s.current != 0 and s.current != s.control) {
         @panic("tardis: crashAndReboot must be called from the test body, not from a spawned task");
     }
+    s.disarmChaos(); // the nemesis goes too
     sysemu.beforeCrash(s, null, mode);
     for (s.nodes, 0..) |*n, i| s.crashVfs(&n.vfs, @intCast(i), mode);
     s.dropTasks(null, null);
@@ -2481,7 +2521,7 @@ fn dropTasks(s: *Sim, node: ?NodeId, spare: ?TaskId) void {
     for (s.tasks, 0..) |*t, i| {
         if (i == 0 or i == s.current or (spare != null and i == spare.?)) continue;
         if (t.state == .free or t.state == .finished) continue;
-        if (node) |n| if (t.node != n) continue;
+        if (node) |n| if (t.node != n or t.chaos) continue;
         const g = t.group orelse continue;
         t.group = null;
         g.state -|= 1;
@@ -2494,7 +2534,7 @@ fn dropTasks(s: *Sim, node: ?NodeId, spare: ?TaskId) void {
     for (s.tasks, 0..) |*t, i| {
         if (i == 0 or i == s.current or (spare != null and i == spare.?)) continue;
         if (t.state == .free) continue;
-        if (node) |n| if (t.node != n) continue;
+        if (node) |n| if (t.node != n or t.chaos) continue;
         s.forgetAwaiter(@intCast(i));
         s.noteDropped(t);
         t.state = .free;
@@ -2526,7 +2566,7 @@ pub fn crashNode(s: *Sim, node: NodeId, mode: CrashMode) void {
 }
 
 /// `crashNode`, sparing `spare` as well as the running task.
-fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void {
+pub fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) void {
     s.rules.reboot(node);
     if (mode != .process_crash) s.holds.reboot(node);
     sysemu.beforeCrash(s, node, mode);
@@ -2577,10 +2617,24 @@ pub fn stepClock(s: *Sim, node: NodeId, delta_ns: i64) void {
     s.record(.clock_step, node, @bitCast(delta_ns), 0, "");
 }
 
+/// `Env.slowDisk`.
+pub fn slowDisk(s: *Sim, node: NodeId, extra_ns: u64) void {
+    s.nodes[node].disk_extra_ns = extra_ns;
+    s.touchGlobal();
+    s.record(.note, node, extra_ns, 0, "disk latency added");
+}
+
+/// `Env.fillDisk`.
+pub fn fillDisk(s: *Sim, node: NodeId, full: bool) void {
+    s.nodes[node].vfs.full = full;
+    s.touchGlobal();
+    s.record(.note, node, @intFromBool(full), 0, if (full) "disk full" else "disk has room");
+}
+
 /// Starts `start(context)` as a daemon task on `node`. Daemons are not
 /// awaited; they end when they return, when their node crashes, or when the
 /// run ends.
-pub fn spawnDaemon(s: *Sim, node: NodeId, start: *const fn (context: *const anyopaque) void, context: []const u8, context_alignment: std.mem.Alignment) error{ ConcurrencyUnavailable, NoSuchNode }!void {
+pub fn spawnDaemon(s: *Sim, node: NodeId, start: *const fn (context: *const anyopaque) void, context: []const u8, context_alignment: std.mem.Alignment) error{ ConcurrencyUnavailable, NoSuchNode }!TaskId {
     if (node >= s.nodes.len) return error.NoSuchNode;
     if (!fitsBuffer(context.len, context_alignment)) return error.ConcurrencyUnavailable;
     const id = s.spawn(.{ .daemon = start }, context, null, 0) orelse return error.ConcurrencyUnavailable;
@@ -2596,6 +2650,7 @@ pub fn spawnDaemon(s: *Sim, node: NodeId, start: *const fn (context: *const anyo
     s.tasks[id].harness = false;
     s.daemons_spawned += 1;
     s.record(.node_spawn, node, id, 0, "");
+    return id;
 }
 
 /// Called by a daemon wrapper when the daemon returned an error.
@@ -3100,6 +3155,40 @@ pub fn leaks(s: *Sim, exclude: TaskId) LeakReport {
     return r;
 }
 
+/// The running task's decisions between `keyScope(n)` and `end` are keyed
+/// by `n` and their order since, as if a child task made them: one scope
+/// more or less, or another draw in one, changes no decision of another.
+/// Numbers from 0x8000_0000 up do not meet the children's.
+pub const KeyScope = struct {
+    s: *Sim,
+    task: TaskId,
+    keys: decide.KeyContext,
+    children: u32,
+
+    pub fn end(k: *const KeyScope) void {
+        const t = &k.s.tasks[k.task];
+        t.keys = k.keys;
+        t.children = k.children;
+    }
+};
+
+pub fn keyScope(s: *Sim, n: u32) KeyScope {
+    const t = &s.tasks[s.current];
+    const k: KeyScope = .{ .s = s, .task = s.current, .keys = t.keys, .children = t.children };
+    t.keys = k.keys.child(n);
+    t.children = 0;
+    return k;
+}
+
+/// A scope of its own for each call a task makes, as if the call were a
+/// child it spawned.
+pub fn callScope(s: *Sim) KeyScope {
+    const t = &s.tasks[s.current];
+    const n = t.children;
+    t.children += 1;
+    return s.keyScope(n);
+}
+
 pub fn generator(s: *Sim) fuzz.Generator {
     return .{
         .decider = &s.decider,
@@ -3125,6 +3214,8 @@ pub const CrashArm = struct {
     left_key: ?u64 = null,
     within: u32 = 0,
     mode_key: ?u64 = null,
+    /// `Nemesis.recovery_crashes` armed it, not the test.
+    chaos: bool = false,
 };
 
 /// `Env.crashAt`: node `node` crashes as a task of it (not the body, not
@@ -3152,6 +3243,16 @@ pub fn armCrash(s: *Sim, node: NodeId, proc: u8, after: ?u32, within: u32, mode:
     const left = arm.left;
     const m = arm.mode;
     s.record(.note, node, left, @as(u64, @backingInt(m)) | @as(u64, proc) << 8, "crash armed");
+}
+
+/// Whether the crash armed is chaos's own.
+pub fn chaosArmed(s: *const Sim) bool {
+    return if (s.crash_at) |c| c.chaos else false;
+}
+
+/// Takes back a crash chaos armed that has yet to come.
+pub fn disarmChaos(s: *Sim) void {
+    if (s.chaosArmed()) s.crash_at = null;
 }
 
 /// Whether a crash armed by `armCrash` has yet to come.
@@ -4269,6 +4370,8 @@ const LatencyClasses = struct {
 };
 
 fn ioLatency(s: *Sim) void {
+    const extra = s.nodes[s.currentNode()].disk_extra_ns;
+    if (extra != 0) s.sleepUntil(s.now_ns + extra, false);
     const f = s.config.faults;
     if (f.io_latency_max_ns == 0) return;
     if (!s.plan.isEnabled(.latency)) return;

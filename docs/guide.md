@@ -844,12 +844,37 @@ replays and shrinks like any other. From
 `env.heal()` stops the nemesis, heals every link and turns off every
 probabilistic fault for the rest of the run, so that what follows tests
 recovery. A `tardis.Nemesis` partitions by default; `crashes` and
-`clock_steps` are off until set, and it never crashes node 0.
+`clock_steps` are off until set, and it does not crash node 0 unless told
+to. The rest is off until set too (experimental):
+
+| Field | What the nemesis then does |
+|---|---|
+| `one_way` | cuts one direction of a link: a request arrives, its answer does not |
+| `slow_disks`, `slow_disk_ns` | slows every read, write and sync of a node (`env.slowDisk`) |
+| `full_disks` | leaves a node's disk no room for a new page (`env.fillDisk`) |
+| `process_kills`, `process_killed` | kills a process started with `env.spawnProcess`, then calls you to start another (15 a node in one run; then none is killed) |
+| `recovery_crashes` | crashes a node again while what `restart` started is still recovering |
+| `node_0` | lets `crashes` take node 0, where the body is; the body and the nemesis live on, and what the body had open is closed |
+| `actions` | functions of the test's own, each as likely as any other kind of action |
+
+```zig
+fn rotateLogs(env: *tardis.Env) anyerror!void { ... }
+
+.chaos = .{ .nemesis = .{
+    .crashes = true,
+    .restart = startService,
+    .recovery_crashes = true,
+    .actions = &.{rotateLogs},
+} },
+```
 
 `Options.chaos` does the same on a schedule: `check` starts the nemesis
 before the body and heals after a drawn time (between
 `duration_min_ns`, 500 ms, and `duration_max_ns`, 5 s). The body runs its
 workload, calls `try env.awaitHeal()`, then checks recovery.
+A crash of node 0 (`env.crashAt`, `node_0`, or `tardis.workload`'s own)
+spares the nemesis and the heal as it spares the body; `crashAndReboot`
+ends the nemesis, and `awaitHeal` still heals.
 
 ## 7. Choosing campaign size
 
@@ -1285,6 +1310,31 @@ instead of reading its last events; with `Options.trace_dir`, or
 `TARDIS_TRACE_DIR=<dir>` in tests, a failing check writes that timeline
 to a file by itself.
 
+The report then says what the failure needs (experimental): each decision
+the shrunk run keeps, in words, and the run beside the nearest one that
+passes, from the event where they part. For
+[`examples/index_before_data.zig`](../examples/index_before_data.zig):
+
+```
+tardis: what the failure needs (virtual time, task, decision; * told it from the nearest run that passes):
+    0.000000000s  t0   this run may have faults of a class: torn_write; then switch_to
+    0.000000000s  t0   this run may have faults of a class: metadata_loss
+  * 0.000000000s  t1   what a crash leaves of what was not synced; then crash power_loss
+tardis: the two runs, the same for 23 events:
+  this run                                                       | without *
+  0.000000000s t1   crash 0 0 1 power_loss                       | 0.000000000s t1   crash 0 0 0 power_loss
+  ...
+  fails: AssertionFailed                                         | passes
+```
+
+The nearest run is found by running the failure again without each
+decision: of those that pass, the one that goes the same way for longest.
+An input or a setting of the whole run is named only when nothing else
+tells the two apart. `ShrinkReport.explanation` has the same from code
+(`Options.explain = true` when the failure is not printed). A decision
+that is needed is not always the cause: a race needs the switch that
+exposes it, and the bug is the missing lock.
+
 From code, `Options.seed` and `Options.replay` do what the variables do.
 
 A panic or a fault in the code under test ends the process with no
@@ -1368,6 +1418,56 @@ earlier run or iteration, or used once its run is over. Inputs and
 outputs are hashed by what they hold, so they must hold no float, cycle
 or untagged union, unless the model gives `hashInput` and `hashOutput`
 (revision 194; experimental, [stability.md](stability.md)).
+
+### Random operations: `tardis.workload`
+
+`tardis.workload.run` writes the workload itself (experimental). The test
+gives a model, as for `tardis.lin`, and says how the code under test makes
+one operation; TARDIS draws sequences, makes them, and checks every
+answer. From [`examples/workload_kv.zig`](../examples/workload_kv.zig),
+a store that keeps its values in memory and a log on the disk:
+
+```zig
+const Model = struct {
+    pub const State = [keys]?u8;
+    pub const Input = union(enum) {
+        put: struct { key: u2, value: u8 },
+        delete: u2,
+        get: u2,
+    };
+    pub const Output = union(enum) { done, value: ?u8 };
+    // init, hash and step, as any model of tardis.lin has, and
+    /// A crash leaves one state: the one it found.
+    pub fn crash(s: State, _: u32, i: u32) ?State {
+        return if (i == 0) s else null;
+    }
+};
+```
+
+```zig
+    try tardis.workload.run(env, Model, &store, .{ .crashes_max = 2 });
+```
+
+`store` has `apply(io, input) !Output`, which makes one operation, and,
+since crashes are asked for, `restart(env) !void`, which opens the store
+again from the disk. A failure is shrunk to the operations it needs, and
+the report prints them:
+
+```
+tardis: workload: the operations of the shrunk run:
+  #0    client 0   [1, 2]  .{ .put = .{ .key = 0, .value = 0 } } -> .{ .done = void }
+  #1    client 0   [3, 4]  .{ .delete = 0 } -> .{ .done = void }
+  crash of node 0 at 6
+  #2    client 0   [8, 9]  .{ .get = 0 } -> .{ .value = 0 }  <-- cannot be placed
+```
+
+`.tasks` makes several tasks do operations at once; the answers must then
+fit some order of them (linearizability). A crash comes at a drawn file
+operation, so in the middle of an operation too: that one may have taken
+effect or not. Give keys and values small types (`u2`, not `u64`), or
+declare `generate` on the store's type, so that operations meet on the
+same key. An error from `apply` fails the check; when the check injects
+errors, `.errors = .unknown` lets the operation have happened or not.
 
 ### Serializability: `tardis.elle`
 

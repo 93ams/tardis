@@ -168,7 +168,7 @@ pub const Trace = struct {
 
     /// The event with number `index` (the run's first is 0), if the ring
     /// still holds it.
-    fn at(t: *const Trace, index: u64) ?*const Event {
+    pub fn at(t: *const Trace, index: u64) ?*const Event {
         const stored: u64 = @min(t.count, t.ring.len);
         if (index >= t.count or index < t.count - stored) return null;
         const back: usize = @intCast(t.count - index);

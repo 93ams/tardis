@@ -299,9 +299,21 @@ pub fn History(comptime M: type) type {
             while (c < h.crashes.items.len) : (c += 1) h.dumpCrash(c, v);
         }
 
-        fn dumpCrash(h: *const Self, c: usize, v: Violation) void {
+        /// Prints every operation, ordered by invocation, and the crashes.
+        pub fn dumpAll(h: *const Self) void {
+            var c: usize = 0;
+            for (h.ops.items, 0..) |op, i| {
+                while (c < h.crashes.items.len and h.crashes.items[c].call < op.call) : (c += 1) h.dumpCrash(c, null);
+                if (op.output) |out| {
+                    std.debug.print("  #{d:<4} client {d:<3} [{d}, {d}]  {any} -> {any}\n", .{ i, op.client, op.call, op.ret, op.input, out });
+                } else std.debug.print("  #{d:<4} client {d:<3} [{d}, ...)  {any} -> (none)\n", .{ i, op.client, op.call, op.input });
+            }
+            while (c < h.crashes.items.len) : (c += 1) h.dumpCrash(c, null);
+        }
+
+        fn dumpCrash(h: *const Self, c: usize, violation: ?Violation) void {
             const x = h.crashes.items[c];
-            const mark: []const u8 = if (v.stuck_crash == c) "  <-- no state it may leave fits" else "";
+            const mark: []const u8 = if (violation != null and violation.?.stuck_crash == c) "  <-- no state it may leave fits" else "";
             std.debug.print("  crash of node {d} at {d}{s}\n", .{ x.node, x.call, mark });
         }
     };

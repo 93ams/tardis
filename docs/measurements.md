@@ -42,6 +42,7 @@ any bug.
 | `udp_no_timeout` | waiting for ever for a lost message | deadlock | 20/20 | 20/20 | 20/20 |
 | `stale_read` | a stale read from a follower | `always` | 20/20 | 20/20 | 20/20 |
 | `replica` | replica left behind by a partition | `always` | 20/20 | 20/20 | 20/20 |
+| `workload_kv` | a deletion undone by a restart | `tardis.lin` | 15/20 | 20/20 | 20/20 |
 
 Measured on Windows at revision 87. `syscall_rename` (system-call mode,
 Linux on x86_64) is not in this run; its bug is caught by `always`.
@@ -271,6 +272,7 @@ the network's latency are drawn in every column too.
 | `udp_no_timeout` | `datagram_loss_ppm = 150000`, `datagram_duplicate_ppm = 0` | no | yes | no | yes | 22 -> 1 decisions |
 | `stale_read` |  | yes | yes | yes | yes | not shrunk |
 | `replica` | a partition | yes | yes | yes | yes | not shrunk |
+| `workload_kv` |  | yes | yes | yes | yes | 496 -> 7 decisions |
 
 Measured on Windows at revision 89. `syscall_rename` (system-call mode,
 Linux on x86_64) is not in this run.
@@ -365,6 +367,7 @@ correct program.
 | `udp_no_timeout` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
 | `stale_read` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
 | `replica` | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | passes |
+| `workload_kv` | 15/20 | 20/20 | 15/20 | 20/20 | 15/20 | 20/20 | 15/20 | 20/20 | passes |
 | `(one long stretch)` | 0/20 | 1/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | |
 | `(many short stretches)` | 20/20 | 20/20 | 0/20 | 0/20 | 0/20 | 0/20 | 0/20 | 0/20 | |
 
@@ -376,7 +379,7 @@ tasks have taken turns twelve times.
 
 What the table says:
 
-- **Most of the benchmark does not care.** Twenty-two of the 25 programs
+- **Most of the benchmark does not care.** Twenty-three of the 26 programs
   that run give the same count in every column: their bugs come from a
   fault, a power loss or the network, or from an order that a task
   blocking is enough to reach.
@@ -486,8 +489,9 @@ delete, rename or file lock.
 | `jobs` | 7 | 5 | the sync of /; the sync of /done |
 | `rename_unsynced` | 6 | 2 | the sync of /settings; call 1 of the sync of /; call 2 of the sync of /; the rename to /settings |
 | `wal_kv` | 6 | 4 | call 1 of the sync of /wal; the sync of / |
+| `workload_kv` | 6 | 2 | the sync of /; call 1 of the sync of /log; call 2 of the sync of /log; call 4 of the sync of /log |
 
-24 of 42 are noticed. The rest are of three kinds:
+26 of 48 are noticed. The rest are of three kinds:
 
 - **ext4 does it anyway.** An `fsync` of a new file commits its name with
   it, and a rename over a file writes the new content out first: hence
@@ -498,3 +502,49 @@ delete, rename or file lock.
   the rename altogether passes.
 - **A later call covers it.** The first syncs of a run make an empty file
   durable, or one that is synced again before the crash.
+
+## What each planted bug needs
+
+`zig build bugbench-explain` (revision 209): what the shrunk failure of
+each planted bug needs, in the order the run decides it, and which of
+those told it from the nearest run that passes (`Options.explain`). A
+"class" is a swarm draw that turns a class of faults on for the run.
+
+| Program | Bug class | What the failure needs | What told it from a passing run |
+|---|---|---|---|
+| `wal_kv` | acknowledged before durable | class torn_write, class metadata_loss, crash_survival | crash_survival |
+| `dir_sync` | missing fsync of a directory | class metadata_loss, crash_survival | crash_survival |
+| `rename_unsynced` | renamed before the data is durable | crash_survival | crash_survival |
+| `syscall_rename` | renamed before the data is durable, by system call | not run: no system-call mode on this system | |
+| `in_place_rewrite` | a file rewritten in place | | nothing: it always fails |
+| `index_before_data` | two files made durable in the wrong order | class torn_write, class metadata_loss, crash_survival | crash_survival |
+| `id_reuse` | identifier handed out twice after a restart | class metadata_loss, crash_survival | crash_survival |
+| `jobs` | applied twice after a restart | input | input |
+| `short_write` | short write taken for a whole one | class short_io, short_io | short_io |
+| `short_read` | short read taken for a whole one | class short_io, short_io | short_io |
+| `error_leak` | resource leaked on an error path | class io_error, class short_io, short_io, io_error | io_error |
+| `oom_partial` | half-finished update when memory runs out | class oom, out_of_memory | out_of_memory |
+| `counter` | lost update between tasks | class latency | latency |
+| `check_then_act` | check, then act | preemption, task_order, preemption, task_order | task_order |
+| `lin_register` | a compare-and-swap that is not atomic | preemption, task_order | task_order |
+| `write_skew` | write skew between transactions | class latency | latency |
+| `deadlock` | deadlock from lock order | | nothing: it always fails |
+| `livelock` | livelock from retrying in step | input | input |
+| `hidden_state` | state that survives a run | not shrunk | |
+| `never_retried` | code the test never reaches | not shrunk | |
+| `lease` | a duration measured with the wall clock | input | input |
+| `udp_retry` | a retry applied twice | datagram_loss | datagram_loss |
+| `udp_order` | trusting the order of arrival | latency | latency |
+| `udp_no_timeout` | waiting for ever for a lost message | datagram_loss | datagram_loss |
+| `stale_read` | a stale read from a follower | not shrunk | |
+| `replica` | replica left behind by a partition | not shrunk | |
+| `workload_kv` | a deletion undone by a restart | input, fault_other, input, input, input, input, input | fault_other |
+
+For the bugs of durability it is what the crash left; for the bugs with an
+error or a short transfer, that fault; for the lost messages, the loss;
+for the races, a switch between tasks, or the latency that makes the tasks
+meet. `jobs`, `lease` and `livelock` draw their trouble themselves, as an
+input. `deadlock` and `in_place_rewrite` fail on every run and need
+nothing. Two programs are caught by a whole campaign, not by one run
+(`hidden_state`, `never_retried`), and two turn shrinking off
+(`stale_read`, `replica`): there is nothing to explain.

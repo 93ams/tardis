@@ -751,7 +751,7 @@ fn inBackground(s: *Sim, slot: *Slot, address: ionet.IpAddress) bool {
     };
     slot.connecting = true;
     slot.attempt = attempts;
-    s.spawnDaemon(s.currentNode(), connector, std.mem.asBytes(&ctx), .of(Connector)) catch {
+    _ = s.spawnDaemon(s.currentNode(), connector, std.mem.asBytes(&ctx), .of(Connector)) catch {
         slot.connecting = false;
         return false;
     };

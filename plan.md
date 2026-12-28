@@ -872,6 +872,12 @@ Still not verified after revision 99: glibc; C++; a Rust program that is an exec
 
 **Revision 189: the system's resource limits; a regressions file.** `env.setResourceLimits` gives a node a disk of so many pages and files (`NoSpaceLeft`), a limit of open files (`ProcessFdQuotaExceeded`) and of links in a path (`SymLinkLoop`), counted by what the files hold now and not reported as limits of the simulation; `faults.no_space_ppm` and `faults.fd_quota_ppm` draw the first two as faults. `Options.regressions` names a text file of replay tokens that a failing check adds to and every check runs first.
 
+**Revision 209: why a run failed** (`plan5.md` item 5). A shrunk run is close to 1-minimal, so without any one kept decision it passes, and the passing run is the same up to that decision. The nearest is then the one without the last decision: no search is needed. Inputs and swarm draws are passed over when a fault or a switch also tells the runs apart.
+
+**Revision 208: richer chaos** (`plan5.md` item 4). The new actions come after the old ones in the nemesis's draw, and only those switched on are in it, so a nemesis without them draws from five as before.
+
+**Revision 207: random operations against a model** (`plan5.md` item 3). `src/check/workload.zig` draws them and checks them with `lin`. What makes the shrunk sequence short is `Sim.keyScope`: the decisions made inside one operation are keyed by its place, as a task's are by its spawn path, so removing an operation leaves the others as they were.
+
 **Revision 206: what a test would not notice** (`plan5.md` item 2). `tardis.strength` leaves out one operation at a time (`src/sim/omit.zig`) and runs the campaign again. The operation passes its checks and fault points first, so only its effect is gone; with nothing to leave out each operation makes one comparison more and no draw.
 
 **Revision 205: a disk that lies** (`plan5.md` item 1). At a `sync` with something to write, one page may keep what the disk held, land on another page of its file, or change by a bit, and a read may return a changed bit; nothing fails. The current page is changed just before the `sync` that makes it durable, so every rule of the model about pages, lengths and crashes holds as before.

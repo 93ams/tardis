@@ -68,6 +68,12 @@ const tasktls = @import("sim/tasktls.zig");
 /// Windows; any target in a single-threaded build).
 pub const task_locals_supported = tasktls.supported;
 pub const lin = @import("check/lin.zig");
+/// Random sequences of operations against a model (`workload.run`).
+/// Experimental (docs/stability.md).
+pub const workload = @import("check/workload.zig");
+/// What told a failure from the nearest run that passes
+/// (`ShrinkReport.explanation`). Experimental (docs/stability.md).
+pub const explain = @import("check/explain.zig");
 pub const elle = @import("check/elle.zig");
 pub const ledger = @import("check/ledger.zig");
 /// Hostile peers for testing a protocol server, and their oracles
@@ -553,6 +559,11 @@ pub const Options = struct {
     /// Decisions recorded per run while shrinking; larger runs are not shrunk.
     shrink_decisions_max: u32 = 1 << 18,
     shrink_report: ?*ShrinkReport = null,
+    /// Run a shrunk failure again without each decision it keeps, to say
+    /// what it needs and to show it beside the nearest run that passes: up
+    /// to 33 runs more. Null: when the failure is printed. The result is
+    /// in `ShrinkReport.explanation`. Experimental (docs/stability.md).
+    explain: ?bool = null,
     /// Run this replay token once instead of a campaign (`TARDIS_REPLAY`
     /// does the same from the environment).
     replay: ?[]const u8 = null,
@@ -1473,7 +1484,7 @@ pub const Env = struct {
 
     /// Whether a crash armed by `crashAt` has yet to come.
     pub fn crashArmed(env: *const Env) bool {
-        return env.sim.crashArmed();
+        return env.sim.crashArmed() and !env.sim.chaosArmed();
     }
 
     /// Gives a `std.Io.Threaded` the code keeps for the whole process a
@@ -1531,7 +1542,12 @@ pub const Env = struct {
         const s = env.sim;
         s.chaos_active = true;
         s.chaos_generation +%= 1;
-        try env.spawnOn(0, nemesisLoop, .{ env, nemesis, s.chaos_generation });
+        try env.spawnChaos(nemesisLoop, .{ env, nemesis, s.chaos_generation });
+    }
+
+    /// A task of node 0 that a crash of node 0 spares.
+    fn spawnChaos(env: *Env, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !void {
+        env.sim.tasks[try env.spawnTaskOn(0, function, args)].chaos = true;
     }
 
     /// Ends chaos: stops the nemesis, heals every link, and turns off every
@@ -1541,6 +1557,8 @@ pub const Env = struct {
         const s = env.sim;
         s.chaos_active = false;
         env.healAll();
+        env.healDisks();
+        s.disarmChaos();
         s.plan.enabled = @splat(false);
         s.trace.record(s.now_ns, s.current, .note, 0, 0, 0, "heal");
     }
@@ -1551,6 +1569,8 @@ pub const Env = struct {
     pub fn awaitHeal(env: *Env) !void {
         const s = env.sim;
         while (s.chaos_active) {
+            // `crashAndReboot` took the task that heals with the rest.
+            if (s.heal_at_ns != 0 and s.now_ns > s.heal_at_ns) return env.heal();
             const wait = if (s.heal_at_ns > s.now_ns) s.heal_at_ns - s.now_ns else std.time.ns_per_ms;
             try env.io.sleep(.fromNanoseconds(wait), .awake);
         }
@@ -1748,6 +1768,10 @@ pub const Env = struct {
     /// the end of the iteration. A daemon that returns an error (other than
     /// `error.Canceled`) fails the iteration under `check`.
     pub fn spawnOn(env: *Env, node: NodeId, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !void {
+        _ = try env.spawnTaskOn(node, function, args);
+    }
+
+    fn spawnTaskOn(env: *Env, node: NodeId, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !Sim.TaskId {
         const Args = @TypeOf(args);
         const Wrapper = struct {
             fn start(context: *const anyopaque) void {
@@ -1761,7 +1785,7 @@ pub const Env = struct {
                 }
             }
         };
-        try env.sim.spawnDaemon(node, Wrapper.start, std.mem.asBytes(&args), .of(Args));
+        return env.sim.spawnDaemon(node, Wrapper.start, std.mem.asBytes(&args), .of(Args));
     }
 
     /// Starts `function(args...)` as a new process on `node`, as
@@ -1913,6 +1937,32 @@ pub const Env = struct {
         }
     }
 
+    /// From now on each read, write and sync of a file on `node` takes
+    /// `extra_ns` on top of its latency; 0 ends it. The disk is slow, not
+    /// wrong: nothing fails. Experimental (docs/stability.md).
+    pub fn slowDisk(env: *Env, node: NodeId, extra_ns: u64) void {
+        env.sim.slowDisk(node, extra_ns);
+    }
+
+    /// `full`: from now on `node`'s disks have no page to give. A write
+    /// that needs one comes back short or fails with `NoSpaceLeft`; one
+    /// over pages the file has goes through, and so does a delete, which
+    /// makes no room while this holds. False: they have room again.
+    /// (`setResourceLimits` gives a disk of a size.) Experimental
+    /// (docs/stability.md).
+    pub fn fillDisk(env: *Env, node: NodeId, full: bool) void {
+        env.sim.fillDisk(node, full);
+    }
+
+    /// Ends what `slowDisk` and `fillDisk` did, on every node.
+    /// Experimental (docs/stability.md).
+    pub fn healDisks(env: *Env) void {
+        for (env.sim.nodes, 0..) |*n, i| {
+            if (n.disk_extra_ns != 0) env.sim.slowDisk(@intCast(i), 0);
+            if (n.vfs.full) env.sim.fillDisk(@intCast(i), false);
+        }
+    }
+
     /// Heals every link.
     pub fn healAll(env: *Env) void {
         for (0..env.sim.nodes.len) |a| {
@@ -1956,7 +2006,7 @@ fn startAutoChaos(env: *Env) !void {
     const d = s.decider.range(.fault, c.duration_min_ns, @max(c.duration_min_ns, c.duration_max_ns));
     try env.startChaos(c.nemesis);
     s.heal_at_ns = s.now_ns + d;
-    try env.spawnOn(0, healer, .{ env, s.chaos_generation, d });
+    try env.spawnChaos(healer, .{ env, s.chaos_generation, d });
 }
 
 fn healer(env: *Env, generation: u32, duration_ns: u64) !void {
@@ -1977,6 +2027,39 @@ pub const Nemesis = struct {
     /// Called on the nemesis task right after it crashes `node`, to restart
     /// that node's services (for example with `env.spawnOn`).
     restart: ?*const fn (env: *Env, node: NodeId) anyerror!void = null,
+
+    // Revision 208; all experimental (docs/stability.md). A nemesis that
+    // names none of these draws what it drew before.
+
+    /// `crashes` may take node 0 too, but for the body and the nemesis,
+    /// which live on; what the body had open is closed, and its next use
+    /// of it fails. A body that waits for tasks of node 0 should wait
+    /// with a `std.Io.Group`, whose `await` returns when they are dropped
+    /// (see `Env.crashAt`).
+    node_0: bool = false,
+    /// After some crashes with `restart` (of nodes but node 0) the node
+    /// crashes again within the first 30 file operations of what was
+    /// restarted, and is restarted once more: recovery is itself cut off.
+    /// Not while a crash of the test's own is armed (`Env.crashAt`).
+    recovery_crashes: bool = false,
+    /// Cut one direction of a link: the other side hears and cannot answer.
+    one_way: bool = false,
+    /// Slow the disk of a node (`Env.slowDisk`), by up to `slow_disk_ns`.
+    slow_disks: bool = false,
+    slow_disk_ns: u64 = 100 * std.time.ns_per_ms,
+    /// Fill the disk of a node (`Env.fillDisk`).
+    full_disks: bool = false,
+    /// Kill a process (`Env.spawnProcess`), on any node.
+    process_kills: bool = false,
+    /// Called on the nemesis task right after it kills `process`, to start
+    /// another in its place. A node starts at most 15 processes in a run;
+    /// once it has, none of its processes is killed.
+    process_killed: ?*const fn (env: *Env, process: ProcessId) anyerror!void = null,
+    /// The test's own: each is as likely as any other kind of action. It
+    /// runs on the nemesis task, on node 0, and can draw with `env.fuzz`.
+    actions: []const *const fn (env: *Env) anyerror!void = &.{},
+
+    const Extra = enum { one_way, slow_disk, full_disk, process_kill };
 };
 
 fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
@@ -1984,32 +2067,97 @@ fn nemesisLoop(env: *Env, n: Nemesis, generation: u32) !void {
     // Not the work: an armed crash (`Env.crashAt`) does not count its steps.
     s.tasks[s.current].harness = true;
     const nodes: u64 = s.nodes.len;
+    var extra_buf: [std.enums.values(Nemesis.Extra).len]Nemesis.Extra = undefined;
+    var extra: std.ArrayList(Nemesis.Extra) = .initBuffer(&extra_buf);
+    if (n.one_way) extra.appendAssumeCapacity(.one_way);
+    if (n.slow_disks) extra.appendAssumeCapacity(.slow_disk);
+    if (n.full_disks) extra.appendAssumeCapacity(.full_disk);
+    if (n.process_kills) extra.appendAssumeCapacity(.process_kill);
     while (true) {
         const d = s.decider.range(.fault, n.interval_min_ns, @max(n.interval_min_ns, n.interval_max_ns));
         try env.io.sleep(.fromNanoseconds(d), .awake);
         if (!s.chaos_active or s.chaos_generation != generation) return;
         // Action 0 (the benign decision) heals.
-        switch (s.decider.uniform(.fault, 5)) {
-            0 => env.healAll(),
+        const action = s.decider.uniform(.fault, 5 + extra.items.len + n.actions.len);
+        switch (action) {
+            0 => {
+                env.healAll();
+                env.healDisks();
+            },
             1 => if (n.partitions and nodes >= 2) {
                 const a: NodeId = @intCast(s.decider.uniform(.fault, nodes));
                 const b: NodeId = @intCast((a + 1 + s.decider.uniform(.fault, nodes - 1)) % nodes);
                 env.partition(a, b);
             },
             2 => if (n.partitions and nodes >= 2) env.isolate(@intCast(s.decider.uniform(.fault, nodes))),
-            3 => if (n.crashes and nodes >= 2) {
-                const node: NodeId = @intCast(1 + s.decider.uniform(.fault, nodes - 1));
-                env.crashNode(node, if (s.decider.boolean(.fault)) .power_loss else .process_crash);
-                if (n.restart) |r| try r(env, node);
+            3 => if (n.crashes and (nodes >= 2 or n.node_0)) {
+                const node: NodeId = @intCast(if (n.node_0) s.decider.uniform(.fault, nodes) else 1 + s.decider.uniform(.fault, nodes - 1));
+                const mode: CrashMode = if (s.decider.boolean(.fault)) .power_loss else .process_crash;
+                if (node == 0) {
+                    s.crashNodeSparing(0, mode, s.control);
+                } else env.crashNode(node, mode);
+                if (n.restart) |r| {
+                    try r(env, node);
+                    if (n.recovery_crashes and node != 0) try crashRecovery(env, node, r);
+                }
             },
             4 => if (n.clock_steps) {
                 const node: NodeId = @intCast(s.decider.uniform(.fault, nodes));
                 const step: i64 = @as(i64, @intCast(s.decider.range(.fault, 0, 2 * std.time.ns_per_s))) - std.time.ns_per_s;
                 env.stepClock(node, step);
             },
-            else => unreachable,
+            else => |i| if (i - 5 < extra.items.len) try nemesisExtra(env, n, extra.items[@intCast(i - 5)]) else try n.actions[@intCast(i - 5 - extra.items.len)](env),
         }
     }
+}
+
+fn nemesisExtra(env: *Env, n: Nemesis, what: Nemesis.Extra) !void {
+    const s = env.sim;
+    const nodes: u64 = s.nodes.len;
+    switch (what) {
+        .one_way => if (nodes >= 2) {
+            const a: NodeId = @intCast(s.decider.uniform(.fault, nodes));
+            env.cutLink(a, @intCast((a + 1 + s.decider.uniform(.fault, nodes - 1)) % nodes));
+        },
+        .slow_disk => {
+            const node: NodeId = @intCast(s.decider.uniform(.fault, nodes));
+            env.slowDisk(node, s.decider.range(.fault, 0, n.slow_disk_ns));
+        },
+        .full_disk => env.fillDisk(@intCast(s.decider.uniform(.fault, nodes)), true),
+        .process_kill => {
+            var alive: [64]ProcessId = undefined;
+            var len: usize = 0;
+            for (0..s.nodes.len) |node| for (1..16) |number| {
+                const p: ProcessId = .{ .node = @intCast(node), .number = @intCast(number) };
+                if (len == alive.len or !env.processAlive(p)) continue;
+                // It could not be replaced.
+                if (n.process_killed != null and s.procs_next[node] >= Sim.procs_per_node) continue;
+                alive[len] = p;
+                len += 1;
+            };
+            if (len == 0) return;
+            const p = alive[@intCast(s.decider.uniform(.fault, len))];
+            env.killProcess(p);
+            if (n.process_killed) |f| try f(env, p);
+        },
+    }
+}
+
+/// `Nemesis.recovery_crashes`: `node` has just been restarted.
+fn crashRecovery(env: *Env, node: NodeId, restart: *const fn (env: *Env, node: NodeId) anyerror!void) !void {
+    const s = env.sim;
+    if (s.crashArmed() or !s.decider.boolean(.fault)) return;
+    const crashes = env.nodeCrashCount(node);
+    s.armCrash(node, 0, null, 30, null);
+    s.crash_at.?.chaos = true;
+    // It looks often, so that the node is not down for long; `heal` takes
+    // the crash back if it has not come.
+    for (0..200) |_| {
+        if (env.nodeCrashCount(node) != crashes or !s.chaosArmed()) break;
+        try env.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    s.disarmChaos();
+    if (env.nodeCrashCount(node) != crashes) try restart(env, node);
 }
 
 fn expectNoLeaksExcluding(s: *Sim, exclude: Sim.TaskId) !void {
@@ -2486,6 +2634,9 @@ pub const ShrinkReport = struct {
     /// The shrink was ended by `Options.shrink_seconds_max`: the result is
     /// the smallest failing run it had found.
     timed_out: bool = false,
+    /// What the shrunk run needs (`Options.explain`); null if not looked
+    /// at. Experimental (docs/stability.md).
+    explanation: ?explain.Explanation = null,
     token_buf: [token_bytes_max]u8 = undefined,
     token_len: usize = 0,
 
@@ -2517,7 +2668,7 @@ fn runCandidate(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, pers
 
 /// Fills `report` from a finished shrinker and prints it (the shrunk run
 /// must have just been re-run, so the trace ring shows it).
-fn reportShrunk(s: *Sim, sh: *shrink.Shrinker, persona: Persona, seed: u64, report: *ShrinkReport, print: bool) void {
+fn reportShrunk(s: *Sim, sh: *shrink.Shrinker, persona: Persona, seed: u64, report: *ShrinkReport, print: bool, why: ?*const Explained) void {
     report.before = sh.before;
     report.after = sh.keep().len;
     report.values = sh.lowered;
@@ -2528,6 +2679,7 @@ fn reportShrunk(s: *Sim, sh: *shrink.Shrinker, persona: Persona, seed: u64, repo
     std.debug.print("tardis: shrunk {d} -> {d} decisions and lowered {d} values in {d} runs (every other decision is benign: no fault, no preemption, nothing lost in a crash, minimal input)\n", .{ report.before, report.after, report.values, report.runs });
     s.trace.dump(16);
     writeFailureTrace(s, persona, seed, true, true);
+    if (why) |w| explain.print(&w.what, &w.failing, if (w.what.told_apart != null) &w.passing else null, w.err);
     if (report.token_len > 0) {
         std.debug.print("tardis: replay the shrunk run with:  TARDIS_REPLAY={s} {s}\n\n", .{ report.token(), replayCommand() });
     } else {
@@ -2592,10 +2744,19 @@ fn shrinkAndReport(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!vo
     }
     budget.say(&sh);
 
+    rec = decide.Recorder.init(rec_buf);
+    var why: Explained = undefined;
+    const explained = (options.explain orelse print) and !budget.cut and
+        why.find(gpa, s, body, seed, persona, &sh, target, finding, options.leak_check, &rec, budget.deadline);
+    defer if (explained) why.deinit(gpa);
+    if (explained) report.explanation = why.what;
+
     // Re-run the shrunk case so the trace ring shows it.
     rec = decide.Recorder.init(rec_buf);
+    s.shrunk_shown = print;
     _ = runCandidate(s, body, seed, persona, .{ .keep = sh.keep(), .forced = sh.forcedResult(), .recorder = &rec }, target, finding, options.leak_check);
-    reportShrunk(s, &sh, persona, seed, &report, print);
+    s.shrunk_shown = false;
+    reportShrunk(s, &sh, persona, seed, &report, print, if (explained) &why else null);
     report.timed_out = budget.cut;
     // Shrinking is over: an interrupt in the leak report's run is not one
     // of it.
@@ -2605,6 +2766,103 @@ fn shrinkAndReport(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!vo
         reportLeakedAllocations(s, body, seed, persona, sh.keep(), sh.forcedResult());
     }
 }
+
+/// `Options.explain`: what a shrunk failure needs, and the traces of it and
+/// of the nearest run that passes.
+const Explained = struct {
+    what: explain.Explanation,
+    failing: trace.Trace,
+    /// Only with `what.told_apart`.
+    passing: trace.Trace,
+    err: anyerror,
+
+    /// Longer than the run's own ring usually is: the runs may part long
+    /// before they end.
+    const ring_len_max = 1 << 14;
+
+    fn deinit(x: *Explained, gpa: Allocator) void {
+        gpa.free(x.failing.ring);
+        gpa.free(x.passing.ring);
+    }
+
+    /// False: nothing to say (no memory, or the run did not fail again).
+    fn find(x: *Explained, gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: Persona, sh: *shrink.Shrinker, target: anyerror, finding: u64, leak_check: bool, rec: *decide.Recorder, deadline: ?i96) bool {
+        const keep = sh.keep();
+        var rings: [3][]trace.Event = @splat(&.{});
+        var given = false;
+        defer if (!given) for (rings) |r| gpa.free(r);
+        for (&rings) |*r| r.* = gpa.alloc(trace.Event, ring_len_max) catch return false;
+        const less = gpa.alloc(u64, keep.len) catch return false;
+        defer gpa.free(less);
+        const own = s.trace.ring;
+        defer {
+            s.trace.ring = own;
+            s.trace.reset();
+        }
+
+        // Where each is made, and what it decides.
+        var marks: explain.Marks = .{ .keep = keep };
+        const domains = gpa.alloc(decide.Domain, keep.len) catch return false;
+        defer gpa.free(domains);
+        var log: decide.DomainLog = .init(domains);
+        log.only = keep;
+        s.marks = &marks;
+        s.domain_log = &log;
+        s.trace.ring = rings[0];
+        const fails = runCandidate(s, body, seed, persona, .{ .keep = keep, .forced = sh.forcedResult(), .recorder = rec }, target, finding, leak_check);
+        s.marks = null;
+        s.domain_log = null;
+        if (!fails) return false;
+        x.failing = s.trace;
+        x.err = target;
+        marks.into(&x.what);
+        for (x.what.decisions[0..x.what.len]) |*d| {
+            for (log.slice()) |*l| if (l.key == d.key) {
+                d.class = l.class;
+                if (l.class == .swarm) d.swarm = @fromBackingInt(@intCast(l.detail));
+            };
+            var i = d.events_before;
+            while (explain.nextShown(&x.failing, &i)) |v| if (v.task == d.task) {
+                d.next = v.*;
+                break;
+            };
+        }
+
+        // Without each, the last first: the first that passes is the
+        // nearest.
+        var scratch: usize = 1;
+        x.passing = .init(rings[2]);
+        var i: usize = x.what.len;
+        while (i > 0) {
+            i -= 1;
+            if (deadline) |t| if (ShrinkBudget.now() >= t) break;
+            const d = &x.what.decisions[i];
+            var n: usize = 0;
+            for (keep) |k| if (k != d.key) {
+                less[n] = k;
+                n += 1;
+            };
+            const overlay: decide.Overlay = .{ .keep = less[0..n], .forced = sh.forcedResult() };
+            s.overlay = &overlay;
+            s.trace.ring = rings[scratch];
+            const out = runOnce(s, body, seed, persona, null, leak_check);
+            s.overlay = null;
+            d.without = if (out.result) |_| .passes else |err| if (err == target and out.finding == finding) .fails else .other;
+            if (d.without != .passes) continue;
+            if (x.what.told_apart) |best| {
+                if (!explain.setting(x.what.decisions[best].class) or explain.setting(d.class)) continue;
+            }
+            x.what.told_apart = @intCast(i);
+            x.passing = s.trace;
+            scratch = if (scratch == 1) 2 else 1;
+        }
+        // Of the three, the one not in a result.
+        if (x.what.told_apart == null) x.passing = .init(rings[2]);
+        gpa.free(if (x.passing.ring.ptr == rings[1].ptr) rings[2] else rings[1]);
+        given = true;
+        return true;
+    }
+};
 
 /// How long a shrink may run (`Options.shrink_seconds_max`), a line on its
 /// progress every `progress_s` seconds, and the replay line of the
@@ -6146,7 +6404,7 @@ pub const Simulation = struct {
                 if (self.shrink_deadline) |d| if (ShrinkBudget.now() >= d) self.shrinker.?.stop();
             },
             .final => {
-                reportShrunk(self.s, &self.shrinker.?, self.persona(), self.failed_seed, &self.report, self.print);
+                reportShrunk(self.s, &self.shrinker.?, self.persona(), self.failed_seed, &self.report, self.print, null);
                 if (self.options.shrink_report) |r| r.* = self.report;
                 self.stop();
             },
@@ -6319,6 +6577,7 @@ test {
     _ = @import("search/persist.zig");
     _ = @import("check/lin.zig");
     _ = @import("check/elle.zig");
+    _ = @import("check/explain.zig");
     _ = @import("check/ledger.zig");
     _ = @import("check/peer.zig");
     _ = @import("sim/forkserver.zig");
@@ -6341,6 +6600,7 @@ test {
     _ = @import("tests/open_lock_test.zig");
     _ = @import("tests/disk_damage_test.zig");
     _ = @import("tests/strength_test.zig");
+    _ = @import("tests/workload_test.zig");
     _ = omit;
     _ = @import("tests/sync_test.zig");
     _ = @import("tests/device_test.zig");
@@ -6371,6 +6631,8 @@ test {
     _ = @import("tests/lin_test.zig");
     _ = @import("tests/elle_test.zig");
     _ = @import("tests/chaos_test.zig");
+    _ = @import("tests/explain_test.zig");
+    _ = @import("tests/nemesis_test.zig");
     _ = @import("tests/parallel_test.zig");
     _ = @import("tests/fork_test.zig");
     _ = @import("tests/crash_test.zig");

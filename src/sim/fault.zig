@@ -139,8 +139,10 @@ pub const Plan = struct {
             // sets neither rate runs as it did before the class was.
             if (i == @backingInt(FaultClass.resource) and p.options.no_space_ppm == 0 and p.options.fd_quota_ppm == 0) continue;
             if (i == @backingInt(FaultClass.disk_damage) and !p.options.damagesDisk()) continue;
+            d.detail = @intCast(i);
             e.* = d.boolean(.swarm);
         }
+        d.detail = 0;
     }
 
     pub fn isEnabled(p: *const Plan, class: FaultClass) bool {
