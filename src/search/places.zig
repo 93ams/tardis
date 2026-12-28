@@ -15,6 +15,8 @@ pub const depth_max = 40;
 /// Distinct places; those past it count as unknown.
 pub const places_max = 1 << 12;
 const stacks_max = 1 << 14;
+/// Of a task's stack left, for walking it: a debug build takes some 20 KiB.
+pub const room = 64 * 1024;
 
 /// A line of the code under test. Place 0 is "not known".
 pub const Place = struct {
@@ -42,6 +44,8 @@ pub const Places = struct {
     cwd: []const u8 = "",
     /// Stacks left out: too many, or no memory.
     lost: u32 = 0,
+    /// Calls made with less than `room` of their task's stack left.
+    no_room: u32 = 0,
 
     pub fn init(gpa: Allocator) Allocator.Error!Places {
         var p: Places = .{ .gpa = gpa, .text = .init(gpa) };

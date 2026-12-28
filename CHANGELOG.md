@@ -5,6 +5,28 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 234 (search: a fault beside a branch, and kept runs that stay kept; plan5.md item 16)
+
+Item 16 was built twice at once. Revision 222 is the version kept; this one fixes in it what the tests and the review of the other showed.
+
+- **A fault just before or just after a branch** are two pairs, and only the chance of that fault next to the branch counts. Before, one within eight decisions on either side did, so a fault at a neighbouring call of the same helper passed for it. `TargetsReport.pairs` says which side (`edge.after`).
+- **Fixed: with `Options.directed.lines`, a task with a small stack could end the process.** Walking the stack takes some 20 KiB in a debug build. A call made with less than 64 KiB of its task's stack left now has no line, and the report counts them (`lines.no_room`). The same goes for a thread the program starts with a small stack in system-call mode.
+- **Fixed: running out of memory while the kept runs were loaded freed them twice.**
+- **Fixed: a kept run that failed was forgotten.** After one campaign against a broken build, what it leads to was lost to the next ones. Also one in whose middle the campaign ran out of memory.
+- **Fixed: a run was told by its persona's place in `Options.personas`**, so with another list the runs of one persona were taken for those made for another, and not made.
+- **Fixed: only some options told two campaigns apart.** With another `setup`, `limits` or `swarm`, for example, plans that may lead elsewhere now were not tried. Every option that shapes a run counts now, and `campaign_seed` with `setup`. By value: what a pointer in an option leads to is not looked at, nor are `task_locals` and which security provider it is.
+- **Fixed, older than directed exploration: a corpus file that could not be read for lack of memory was replaced by an empty one.**
+- **Fixed: every directed campaign with a corpus file read and hashed the whole program again.** With its debug information a test program can be hundreds of megabytes (838 MB for this library's own), so many small campaigns spent their time on that. It is read once in a process now: in a program of 47 MB, a test of 250 campaigns went from 47 s to 7.
+- Edges that ran after more decisions than are logged are in no pair, and a kept run whose forced decisions are out of order does not decode.
+
+**Changed behaviour.** With pairs and `Options.edge_scope`, a campaign makes other runs in another order, and has up to twice as many such pairs. The first directed campaign after the change makes its kept runs again, as after any change of the program. What a seed or a replay token means is as before.
+
+**Evidence** (`src/tests/directed_more_test.zig`, `src/sec/tests/edge_directed.zig`): of 81 writes by one helper only one matters; it is found in 3 to 7 runs, depending on what else is in the scope, where revision 222 did not find it in 1,000. (The campaign's seed changes nothing in that search, so this is one sample.) Runs that all fail for one campaign lead to every target again in the next. Of 19 faults planted in the new code, five passed the tests at first; tests were added or sharpened, and all 19 are caught now.
+
+**Review.** By a fresh agent, with experiments. Found and fixed: the check for room on the stack did not see the threads a program starts; the double free above; with a security report no two processes knew each other's runs, since addresses were compared; an operation that makes several draws of one fault was called open though the fault came, and before a branch its first draw was taken for the nearest; faults past the 32nd in a run were not seen beside a branch. Six faults the reviewer planted in the pairs' code passed the tests as they were. Held up: no kept target is lost at any of some 240 allocations that fail; what is kept does not grow while runs keep failing; found as fast with four other tasks writing beside the branch.
+
+**Verified.** On Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes. On Linux two of the last four runs of the main test program had to be repeated: they never ended, stuck in tests that step threads one instruction at a time (revisions 215 to 219). Revision 222 does the same, in 5 of 38 runs of those tests; the cause is not known. `aarch64-macos` does not compile, as at revision 222 (`syscalls.raw6`).
+
 ## Revision 222 (search: directed exploration finished; plan5.md item 16)
 
 Directed exploration went for each fault alone, took two calls that do the same for one, and began at nothing every time.

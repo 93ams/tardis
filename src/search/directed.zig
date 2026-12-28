@@ -286,13 +286,16 @@ pub const forced_max = explore.forced_max;
 /// edge that ran near it.
 pub const PairKey = struct {
     first: Key,
-    second: union(enum) { target: Key, edge: u32 },
+    /// `after`: the fault came after the edge.
+    second: union(enum) { target: Key, edge: struct { edge: u32, after: bool } },
 };
-/// An edge is near a fault when it ran within this many draws of it.
+/// An edge is near a fault when it ran within this many draws of it, with
+/// no other chance of that same fault between them: of calls made in a
+/// loop, only the one beside the edge is its own.
 pub const near_draws = 8;
 /// Pairs known at once; more are left out.
 const pairs_max = 1 << 16;
-/// Of a run's faults, those pairs are made of.
+/// Of a run's faults, those pairs with other targets are made of.
 const taken_max = 32;
 
 const Parent = struct {
@@ -341,11 +344,14 @@ pub const Directed = struct {
     /// `Options.directed.pairs`; their queue per persona, and the faults
     /// and the flips of the run looked at.
     pairs: bool = false,
+    /// The campaign's personas (`setPersonas`).
+    who: []const vfs.Persona = &.{},
     pair_table: std.AutoArrayHashMapUnmanaged(PairKey, Info) = .empty,
     pair_queues: []std.ArrayList(PairKey),
     pair_heads: []usize,
     taken: std.ArrayList(Taken) = .empty,
     offers: std.ArrayList(Offer) = .empty,
+    near: std.ArrayList(Near) = .empty,
     pair_flips: u32 = 0,
     pairs_full: bool = false,
     /// The runs that brought something new, for the next campaign; and the
@@ -362,6 +368,8 @@ pub const Directed = struct {
     suite_runs: u32 = 0,
     /// The run under way is one of them.
     from_suite: bool = false,
+    /// It, until `keep` has seen it.
+    unseen: ?*const Run = null,
     /// The run looked at reached a target or found one.
     news: bool = false,
     /// The edges' flips, when edges are measured; per persona: its last
@@ -395,6 +403,20 @@ pub const Directed = struct {
         draw: ?u32,
         flips: [3]decide.Forced,
         len: u8,
+    };
+
+    /// One of `taken` or (it did not come) of `offers`, by its draw.
+    const Near = struct {
+        draw: u32,
+        index: u32,
+        came: bool,
+
+        fn less(_: void, a: Near, b: Near) bool {
+            return a.draw < b.draw;
+        }
+        fn order(at: u32, x: Near) std.math.Order {
+            return std.math.order(at, x.draw);
+        }
     };
 
     /// What replays a run.
@@ -450,6 +472,7 @@ pub const Directed = struct {
         d.gpa.free(d.suite_heads);
         d.taken.deinit(d.gpa);
         d.offers.deinit(d.gpa);
+        d.near.deinit(d.gpa);
         d.sited.deinit(d.gpa);
         d.kept.deinit(d.gpa);
         d.ran.deinit(d.gpa);
@@ -477,6 +500,7 @@ pub const Directed = struct {
         d.from_suite = false;
         if (d.nextOfSuite(persona_index)) |r| {
             d.from_suite = true;
+            d.unseen = r;
             d.suite_runs += 1;
             return .{ .seed = r.seed, .iteration = r.iteration, .forced = r.forcedSlice() };
         }
@@ -538,7 +562,7 @@ pub const Directed = struct {
             const p = info.parent orelse continue;
             // Another pair's flip was the same run meanwhile, and did not
             // reach this one.
-            if (d.ran.contains(runHash(p.persona_index, p.seed, p.iteration, p.forced))) {
+            if (d.ran.contains(d.hashOf(p.persona_index, p.seed, p.iteration, p.forced))) {
                 d.missed(info);
                 continue;
             }
@@ -561,6 +585,18 @@ pub const Directed = struct {
 
     /// What a run is told by, whichever target it was made for.
     pub const runHash = edges.Frontier.planHash;
+
+    fn hashOf(d: *const Directed, persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced) u64 {
+        return runHash(edges.Frontier.idOf(d.who, persona_index), seed, iteration, forced);
+    }
+
+    /// Before the first run and `load`; `personas` outlives this. Without
+    /// it a persona is told by its place, which another campaign's list may
+    /// give to another.
+    pub fn setPersonas(d: *Directed, personas: []const vfs.Persona) void {
+        d.who = personas;
+        if (d.frontier) |f| f.who = personas;
+    }
 
     /// The site of an operation of group `group` made from `stack`.
     fn siteOf(d: *Directed, group: u16, stack: u16) !u16 {
@@ -617,8 +653,11 @@ pub const Directed = struct {
             if (failed) continue;
             // Each class of fault it could have met, once.
             var offered: std.EnumSet(decide.DrawClass) = .empty;
+            // For an edge after it, the last draw is the nearest.
+            var last: std.EnumMap(decide.DrawClass, u32) = .{};
             for (span, op.from..) |x, at| {
                 if (x.path != op.path or !x.isFault() or x.outcome != 0) continue;
+                last.put(x.class, @intCast(at));
                 if (offered.contains(x.class)) continue;
                 offered.insert(x.class);
                 const key: Key = .{ .site = site, .outcome = .{ .kind = .fault, .class = x.class } };
@@ -629,7 +668,17 @@ pub const Directed = struct {
                     .iteration = iteration,
                     .forced = &.{},
                 }, forced, &flips);
+                // The fault did come in this operation, by another draw.
+                if (std.meta.eql(outcome, key.outcome)) continue;
                 try d.couldHave(key, @intCast(2 * i + 1), @intCast(at), &flips);
+            }
+            if (d.frontier == null) continue;
+            var classes = last.iterator();
+            while (classes.next()) |c| {
+                const at = c.value.*;
+                const key: Key = .{ .site = site, .outcome = .{ .kind = .fault, .class = c.key } };
+                if (std.meta.eql(outcome, key.outcome)) continue;
+                try d.couldHave(key, @intCast(2 * i + 1), at, &.{.{ .key = draws[at].key, .value = std.math.maxInt(u64) }});
             }
         }
     }
@@ -727,7 +776,7 @@ pub const Directed = struct {
     }
 
     fn took(d: *Directed, t: Taken) !void {
-        if (d.pairs and d.taken.items.len < taken_max) try d.taken.append(d.gpa, t);
+        if (d.pairs) try d.taken.append(d.gpa, t);
     }
 
     fn couldHave(d: *Directed, key: Key, at: u32, draw: ?u32, flips: []const decide.Forced) !void {
@@ -739,18 +788,20 @@ pub const Directed = struct {
 
     /// The pairs of a run, from what `observe` and `observeCrashes` found
     /// in it: after them, before `settle`. `watch`: the edges that ran.
-    pub fn observePairs(d: *Directed, persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced, watch: ?*const edges.Watch) !void {
+    /// `logged`: the draws that were, if the run made more.
+    pub fn observePairs(d: *Directed, persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced, watch: ?*const edges.Watch, logged: ?u32) !void {
         if (!d.pairs) return;
         const depth: u16 = @intCast(forced.len);
         const parent: Parent = .{ .persona_index = persona_index, .seed = seed, .iteration = iteration, .forced = &.{} };
         const taken = d.taken.items;
-        for (taken, 0..) |*a, i| for (taken[i + 1 ..]) |*b| {
+        const some = taken[0..@min(taken.len, taken_max)];
+        for (some, 0..) |*a, i| for (some[i + 1 ..]) |*b| {
             // Crashes are listed after the operations.
             const first, const second = if (a.at <= b.at) .{ a, b } else .{ b, a };
             try d.reachPair(.{ .first = first.key, .second = .{ .target = second.key } }, depth);
         };
-        for (taken, 0..) |*t, i| {
-            const before = for (taken[0..i]) |*x| {
+        for (some, 0..) |*t, i| {
+            const before = for (some[0..i]) |*x| {
                 if (std.meta.eql(x.key, t.key)) break true;
             } else false;
             if (before) continue;
@@ -770,30 +821,45 @@ pub const Directed = struct {
         }
         const w = watch orelse return;
         if (w.mixed) return;
-        // By the draw, for those near an edge's.
-        const byDraw = struct {
-            fn less(_: void, a: Offer, b: Offer) bool {
-                return (a.draw orelse std.math.maxInt(u32)) < (b.draw orelse std.math.maxInt(u32));
-            }
-            fn order(at: u32, o: Offer) std.math.Order {
-                return std.math.order(at, o.draw orelse std.math.maxInt(u32));
-            }
-        };
-        std.mem.sort(Offer, d.offers.items, {}, byDraw.less);
+        // The faults that came and those that could have, by their draws.
+        d.near.clearRetainingCapacity();
+        for (taken, 0..) |*x, i| if (x.draw) |at| try d.near.append(d.gpa, .{ .draw = at, .index = @intCast(i), .came = true });
+        for (d.offers.items, 0..) |*x, i| if (x.draw) |at| try d.near.append(d.gpa, .{ .draw = at, .index = @intCast(i), .came = false });
+        const all = d.near.items;
+        std.mem.sort(Near, all, {}, Near.less);
         for (w.hits, 0..) |*h, e| {
             var buf: [edges.Hits.most]u32 = undefined;
             for (h.slice(&buf)) |hit| {
-                const from = hit -| near_draws;
-                for (taken) |*t| {
-                    const at = t.draw orelse continue;
-                    if (at >= from and at < hit + near_draws) try d.reachPair(.{ .first = t.key, .second = .{ .edge = @intCast(e) } }, depth);
-                }
-                for (d.offers.items[std.sort.lowerBound(Offer, d.offers.items, from, byDraw.order)..]) |*o| {
-                    if ((o.draw orelse break) >= hit + near_draws) break;
-                    try d.offerPair(.{ .first = o.key, .second = .{ .edge = @intCast(e) } }, parent, forced, o.flips[0..o.len]);
+                // After the log's end: how long after is not known.
+                if (logged) |n| if (hit >= n) continue;
+                // The edge ran before draw `hit`, and after the one before.
+                const from = std.sort.lowerBound(Near, all, hit, Near.order);
+                var to = from;
+                while (to < all.len and all[to].draw < hit +| near_draws) to += 1;
+                for (all[from..to], from..) |x, i| try d.nearEdge(x, all[from..i], @intCast(e), true, parent, forced);
+                to = from;
+                while (to > 0 and all[to - 1].draw >= hit -| near_draws) to -= 1;
+                var i = from;
+                while (i > to) {
+                    i -= 1;
+                    try d.nearEdge(all[i], all[i + 1 .. from], @intCast(e), false, parent, forced);
                 }
             }
         }
+    }
+
+    fn keyOf(d: *const Directed, x: Near) Key {
+        return if (x.came) d.taken.items[x.index].key else d.offers.items[x.index].key;
+    }
+
+    /// `x` is on one side of an edge that ran, with `nearer` between them.
+    fn nearEdge(d: *Directed, x: Near, nearer: []const Near, edge: u32, after: bool, parent: Parent, forced: []const decide.Forced) !void {
+        const key = d.keyOf(x);
+        for (nearer) |y| if (std.meta.eql(d.keyOf(y), key)) return;
+        const pair: PairKey = .{ .first = key, .second = .{ .edge = .{ .edge = edge, .after = after } } };
+        if (x.came) return d.reachPair(pair, @intCast(forced.len));
+        const o = &d.offers.items[x.index];
+        try d.offerPair(pair, parent, forced, o.flips[0..o.len]);
     }
 
     fn reachPair(d: *Directed, key: PairKey, depth: u16) !void {
@@ -837,14 +903,16 @@ pub const Directed = struct {
     }
 
     /// After everything has looked at a run: whether the next campaign
-    /// makes it first. One that failed is kept with the failures.
+    /// makes it first. One that failed is kept with the failures; one that
+    /// an earlier campaign kept stays too, since once the test passes it
+    /// leads where it did.
     pub fn keep(d: *Directed, persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced, failed: bool) !void {
         // A fresh run's is never asked for.
-        if (forced.len > 0) try d.ran.put(d.gpa, runHash(persona_index, seed, iteration, forced), !failed);
-        if (failed) return;
-        const news = d.news or if (d.frontier) |f| f.news else false;
-        if (!news or forced.len > forced_max) return;
-        if (d.kept.items.len < persist.runs_max) try d.kept.append(d.gpa, .of(persona_index, seed, iteration, forced));
+        if (forced.len > 0) try d.ran.put(d.gpa, d.hashOf(persona_index, seed, iteration, forced), !failed);
+        const news = if (failed) d.from_suite else d.news or if (d.frontier) |f| f.news else false;
+        if (news and forced.len <= forced_max and d.kept.items.len < persist.runs_max)
+            try d.kept.append(d.gpa, .of(persona_index, seed, iteration, forced));
+        d.unseen = null;
     }
 
     /// Begins with what an earlier campaign kept. Returns the first
@@ -858,12 +926,13 @@ pub const Directed = struct {
             runs[n] = .of(@intCast(pi), r.seed, r.iteration, r.forced[0..r.forced_len]);
             n += 1;
         }
-        d.suite_all = runs;
-        d.suite = runs[0..n];
         if (program != 0 and program == kept.program) for (kept.ran.items) |h| {
             try d.ran.put(d.gpa, h, true);
             if (d.frontier) |f| try f.tried.put(f.gpa, h, {});
         };
+        // Its own from here on.
+        d.suite_all = runs;
+        d.suite = runs[0..n];
         return if (kept.campaign_seed == campaign_seed) kept.fresh else 0;
     }
 
@@ -876,6 +945,8 @@ pub const Directed = struct {
             if (std.mem.indexOfScalar(vfs.Persona, personas, r.persona) == null) try k.runs.append(d.gpa, r);
         };
         for (d.kept.items) |*r| try k.add(d.gpa, personas, r);
+        // The campaign ended, out of memory, in the middle of this one.
+        if (d.unseen) |r| try k.add(d.gpa, personas, r);
         for (d.suite_heads, 0..) |head, pi| for (d.suite[head..]) |*r| {
             if (r.persona_index == pi) try k.add(d.gpa, personas, r);
         };
@@ -940,7 +1011,7 @@ pub const Directed = struct {
         }.less);
         // It ran before, in this campaign or an earlier one, and was no
         // way there.
-        if (d.ran.contains(runHash(parent.persona_index, parent.seed, parent.iteration, list.items))) {
+        if (d.ran.contains(d.hashOf(parent.persona_index, parent.seed, parent.iteration, list.items))) {
             d.missed(e.value_ptr);
             return false;
         }
@@ -987,7 +1058,7 @@ pub const Directed = struct {
         const all = if (d.frontier) |f| f.edges else &.{};
         r.pairs.flips = d.pair_flips;
         r.pairs.full = d.pairs_full;
-        if (d.places) |p| r.lines = .{ .asked = true, .places = @intCast(p.places.items.len - 1), .lost = p.lost };
+        if (d.places) |p| r.lines = .{ .asked = true, .places = @intCast(p.places.items.len - 1), .lost = p.lost, .no_room = p.no_room };
         for (d.pair_table.values()) |info| switch (info.shown()) {
             .reached => r.pairs.reached += 1,
             .open => r.pairs.open += 1,
@@ -1001,7 +1072,7 @@ pub const Directed = struct {
                     .first = d.listed(key.first, info, rec, personas),
                     .second = switch (key.second) {
                         .target => |k| .{ .target = d.listed(k, info, rec, personas) },
-                        .edge => |e| .{ .edge = .{ .line = all[e].line, .column = all[e].column, .scope = all[e].scope } },
+                        .edge => |x| .{ .edge = .{ .line = all[x.edge].line, .column = all[x.edge].column, .scope = all[x.edge].scope, .after = x.after } },
                     },
                 };
                 r.pairs.listed_len += 1;
@@ -1063,8 +1134,10 @@ pub const Report = struct {
     pairs: Pairs = .{},
     /// With `Options.directed.lines`: how many lines were seen (none: the
     /// program has no debug info), and stacks left out because there were
-    /// too many. A call from one of those has no line.
-    lines: struct { asked: bool = false, places: u32 = 0, lost: u32 = 0 } = .{},
+    /// too many. A call from one of those has no line, nor has one made with
+    /// less than 64 KiB of its task's stack left (`no_room`; the stacks'
+    /// size is `Options.limits.fiber_stack_bytes`).
+    lines: struct { asked: bool = false, places: u32 = 0, lost: u32 = 0, no_room: u32 = 0 } = .{},
     /// Runs an earlier campaign kept (`Options.corpus_dir`), made first
     /// and not counted among the iterations.
     again: u32 = 0,
@@ -1110,8 +1183,9 @@ pub const Report = struct {
             try w.writeByte('\n');
         }
         if (r.again > 0) try w.print("tardis: directed: {d} runs kept from an earlier campaign were made again first\n", .{r.again});
-        if (r.lines.asked and r.lines.places == 0) try w.writeAll("tardis: directed: lines not known: no debug info for the code that makes the calls\n");
+        if (r.lines.asked and r.lines.places == 0 and r.lines.no_room == 0) try w.writeAll("tardis: directed: lines not known: no debug info for the code that makes the calls\n");
         if (r.lines.lost > 0) try w.print("tardis: directed: {d} calls came from more different stacks than are kept, and have no line\n", .{r.lines.lost});
+        if (r.lines.no_room > 0) try w.print("tardis: directed: {d} calls were made with less than 64 KiB of their task's stack left, and have no line (Options.limits.fiber_stack_bytes)\n", .{r.lines.no_room});
         try r.edges.write(w);
         try r.pairs.write(w);
     }
@@ -1137,8 +1211,9 @@ pub const Pairs = struct {
         first: Listed,
         second: union(enum) {
             target: Listed,
-            /// `scope`: which of `Options.edge_scope`.
-            edge: struct { scope: u16, line: u32, column: u32 },
+            /// `scope`: which of `Options.edge_scope`. `after`: the fault
+            /// came after the branch, not before it.
+            edge: struct { scope: u16, line: u32, column: u32, after: bool },
         },
     };
 
@@ -1165,7 +1240,7 @@ pub const Pairs = struct {
                     try w.writeAll(", then ");
                     try t.write(w);
                 },
-                .edge => |e| try w.print(", near line {d}:{d}", .{ e.line, e.column }),
+                .edge => |e| try w.print(", just {s} line {d}:{d}", .{ if (e.after) "after" else "before", e.line, e.column }),
             }
             try w.writeByte('\n');
         }
@@ -1415,4 +1490,123 @@ test "a target that no run is known for any more is not said to be open" {
     try std.testing.expectEqual(.not_reached, i.shown());
     i.status = .reached;
     try std.testing.expectEqual(.reached, i.shown());
+}
+
+test "a fault beside an edge: on which side, the nearest of its kind, within the window and the log" {
+    const gpa = std.testing.allocator;
+    const list = [_]edges.Edge{.{ .counter = 0, .line = 1, .function = 1 }};
+    var live: [1]u8 = @splat(0);
+    var w: edges.Watch = try .init(gpa, &live, &list);
+    defer w.deinit(gpa);
+    // Forty calls that do the same, a chance of the same fault in each; the
+    // edge runs between those of draws 19 and 20.
+    var draws: [40]decide.Domain = undefined;
+    var ops: [40]Op = undefined;
+    for (&draws, &ops, 0..) |*x, *op, i| {
+        x.* = fault(100 + i, .io_error, false, 1);
+        op.* = .{ .site = 0, .err = 0, .from = @intCast(i), .to = @intCast(i + 1), .path = 1 };
+    }
+    w.begin();
+    live[0] += 1;
+    w.sweep(20);
+    const key: Key = .{ .site = 0, .outcome = .{ .kind = .fault, .class = .io_error } };
+    const Case = struct { taken: ?usize, logged: ?u32 = null, before: ?Status, after: ?Status };
+    for ([_]Case{
+        .{ .taken = null, .before = .open, .after = .open },
+        // At a call further off, on either side: neither is reached.
+        .{ .taken = 18, .before = .open, .after = .open },
+        .{ .taken = 21, .before = .open, .after = .open },
+        .{ .taken = 19, .before = .reached, .after = .open },
+        .{ .taken = 20, .before = .open, .after = .reached },
+        .{ .taken = null, .logged = 20, .before = null, .after = null },
+        .{ .taken = null, .logged = 21, .before = .open, .after = .open },
+    }) |c| {
+        var d = try Directed.init(gpa, 1);
+        defer d.deinit();
+        d.pairs = true;
+        if (c.taken) |i| draws[i].outcome = 1;
+        defer if (c.taken) |i| {
+            draws[i].outcome = 0;
+        };
+        try d.observe(0, 7, 0, &.{}, &ops, &draws, false, false);
+        try d.observePairs(0, 7, 0, &.{}, &w, c.logged);
+        d.settle();
+        for ([_]bool{ false, true }, [_]?Status{ c.before, c.after }, [_]u64{ 119, 120 }) |after, want, flip| {
+            const info = d.pair_table.get(.{ .first = key, .second = .{ .edge = .{ .edge = 0, .after = after } } });
+            try std.testing.expectEqual(want, if (info) |i| i.status else null);
+            if (want == .open) try std.testing.expectEqual(flip, info.?.parent.?.forced[0].key);
+        }
+    }
+    // Further from the edge than the window: no pair.
+    var d = try Directed.init(gpa, 1);
+    defer d.deinit();
+    d.pairs = true;
+    for (&draws, 0..) |*x, i| if (i + near_draws >= 20 and i < 20 + near_draws) {
+        x.* = .{ .key = 100 + i, .kind = .pick, .outcomes = 3, .stream = .schedule, .path = 1 };
+    };
+    try d.observe(0, 7, 0, &.{}, &ops, &draws, false, false);
+    try d.observePairs(0, 7, 0, &.{}, &w, null);
+    try std.testing.expectEqual(0, d.pair_table.count());
+}
+
+test "a fault beside an edge: operations of several draws, and more faults than pairs are made of" {
+    const gpa = std.testing.allocator;
+    const list = [_]edges.Edge{.{ .counter = 0, .line = 1, .function = 1 }};
+    var live: [1]u8 = @splat(0);
+    var w: edges.Watch = try .init(gpa, &live, &list);
+    defer w.deinit(gpa);
+    var f: edges.Frontier = try .init(gpa, &list, 1);
+    defer f.deinit();
+    var draws: [40]decide.Domain = undefined;
+    for (&draws, 0..) |*x, i| x.* = fault(100 + i, .io_error, false, 1);
+    w.begin();
+    live[0] += 1;
+    w.sweep(20);
+    const at = struct {
+        fn at(d: *const Directed, site: u16, after: bool) ?Info {
+            return d.pair_table.get(.{ .first = .{ .site = site, .outcome = .{ .kind = .fault, .class = .io_error } }, .second = .{ .edge = .{ .edge = 0, .after = after } } });
+        }
+    }.at;
+    // One operation of twenty draws on each side: before the edge its last
+    // is the nearest, after it its first.
+    const two = [_]Op{ .{ .site = 0, .err = 0, .from = 0, .to = 20, .path = 1 }, .{ .site = 0, .err = 0, .from = 20, .to = 40, .path = 1 } };
+    {
+        var d = try Directed.init(gpa, 1);
+        defer d.deinit();
+        d.pairs = true;
+        d.frontier = &f;
+        try d.observe(0, 7, 0, &.{}, &two, &draws, false, false);
+        try d.observePairs(0, 7, 0, &.{}, &w, null);
+        try std.testing.expectEqual(119, at(&d, 0, false).?.parent.?.forced[0].key);
+        try std.testing.expectEqual(120, at(&d, 0, true).?.parent.?.forced[0].key);
+    }
+    // Its second draw came: the operation had the fault, whatever its first.
+    {
+        draws[21].outcome = 1;
+        defer draws[21].outcome = 0;
+        var d = try Directed.init(gpa, 1);
+        defer d.deinit();
+        d.pairs = true;
+        d.frontier = &f;
+        try d.observe(0, 7, 0, &.{}, &two, &draws, false, false);
+        try d.observePairs(0, 7, 0, &.{}, &w, null);
+        try std.testing.expectEqual(Status.reached, at(&d, 0, true).?.status);
+    }
+    // Many faults before the one beside the edge.
+    var ops: [taken_max + 2]Op = undefined;
+    var many: [taken_max + 2]decide.Domain = undefined;
+    for (&ops, &many, 0..) |*op, *x, i| {
+        op.* = .{ .site = if (i == ops.len - 1) 1 else 0, .err = 0, .from = @intCast(i), .to = @intCast(i + 1), .path = 1 };
+        x.* = fault(100 + i, .io_error, true, 1);
+    }
+    w.begin();
+    live[0] += 1;
+    w.sweep(many.len);
+    var d = try Directed.init(gpa, 1);
+    defer d.deinit();
+    d.pairs = true;
+    d.frontier = &f;
+    try d.observe(0, 7, 0, &.{}, &ops, &many, false, false);
+    try d.observePairs(0, 7, 0, &.{}, &w, null);
+    try std.testing.expectEqual(Status.reached, at(&d, 1, false).?.status);
 }

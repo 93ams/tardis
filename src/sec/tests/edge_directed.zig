@@ -336,3 +336,45 @@ test "edges: a fault right after a branch is a pair with it" {
     o.directed.pairs = true;
     try std.testing.expectError(error.Both, tardis.check(gpa, afterBranch, o));
 }
+
+noinline fn append(env: *Env, f: *std.Io.File, at: u64) bool {
+    f.writePositionalAll(env.io, "x", at) catch {
+        sink +%= 1;
+        return false;
+    };
+    return true;
+}
+
+noinline fn commit(env: *Env, f: *std.Io.File) bool {
+    sink +%= 3;
+    return append(env, f, 500);
+}
+
+/// Of 81 appends to one file, only the one made by `commit` matters.
+noinline fn stages(env: *Env) !void {
+    var f = env.dir.createFile(env.io, "log", .{}) catch return;
+    defer f.close(env.io);
+    var kept = true;
+    for (0..40) |k| {
+        _ = append(env, &f, k);
+        if (k == 20) kept = commit(env, &f);
+        _ = append(env, &f, k);
+    }
+    if (!kept) return error.CommitLost;
+}
+
+test "pairs: a fault is taken right after the branch, not at a call beside it" {
+    var report: tardis.TargetsReport = .{};
+    var o = rare;
+    o.iterations = 300;
+    o.explore = .directed;
+    o.targets_report = &report;
+    o.edge_scope = &.{.{ .file = here, .functions = &.{ "stages", "append", "commit" } }};
+    if (@import("builtin").mode == .debug) try tardis.check(gpa, stages, o);
+    for (0..4) |seed| {
+        o.campaign_seed = seed;
+        o.directed.pairs = true;
+        try std.testing.expectError(error.CommitLost, tardis.check(gpa, stages, o));
+        try std.testing.expect(report.flips + report.fresh < 60);
+    }
+}

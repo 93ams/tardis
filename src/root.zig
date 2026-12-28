@@ -3578,12 +3578,23 @@ const Keeping = struct {
             if (persist.decode(gpa, bytes)) |kept| {
                 k.kept = kept;
                 if (k.report) std.debug.print("tardis: corpus {s}: {d} entries and {d} failed runs kept from earlier campaigns\n", .{ path, kept.entries.items.len, kept.failures_len });
-            } else |_| if (k.report) std.debug.print("tardis: corpus {s} does not decode (another version, or damaged): starting empty\n", .{path});
+            } else |err| if (err == error.OutOfMemory) {
+                return k.unread(gpa);
+            } else if (k.report) std.debug.print("tardis: corpus {s} does not decode (another version, or damaged): starting empty\n", .{path});
         } else |err| switch (err) {
             error.FileNotFound => {},
+            error.OutOfMemory => return k.unread(gpa),
             else => if (k.report) std.debug.print("tardis: cannot read corpus {s} ({s}): starting empty\n", .{ path, @errorName(err) }),
         }
         return k;
+    }
+
+    /// There may be a good file, which an empty one must not replace: this
+    /// campaign keeps nothing.
+    fn unread(k: *Keeping, gpa: Allocator) ?Keeping {
+        std.debug.print("tardis: out of memory reading corpus {s}: this campaign neither uses nor changes it\n", .{k.path});
+        k.close(gpa);
+        return null;
     }
 
     /// Where this campaign begins: the kept progress of the same campaign,
@@ -3674,6 +3685,38 @@ fn progressKey(options: Options) u64 {
         h.update(&.{0});
     }
     return h.final();
+}
+
+test "a corpus file that memory was too short to read is not taken for an empty one" {
+    const T = struct {
+        fn body(_: *Env) !void {}
+    };
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [64]u8 = undefined;
+    const o: Options = .{ .corpus_dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}), .corpus_name = "k", .report = false };
+    {
+        var k = Keeping.open(gpa, T.body, o, 0).?;
+        defer k.close(gpa);
+        k.kept.directed = .{ .program = 7, .fresh = 11 };
+        try k.kept.directed.?.runs.append(gpa, .{ .persona = .linux_ext4, .seed = 5, .iteration = 2 });
+        try k.kept.directed.?.ran.append(gpa, 3);
+        k.save(gpa);
+    }
+    var short: u32 = 0;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = i });
+        var k = Keeping.open(failing.allocator(), T.body, o, 0) orelse {
+            short += 1;
+            continue;
+        };
+        defer k.close(failing.allocator());
+        try std.testing.expectEqual(11, k.kept.directed.?.fresh);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(short >= 4);
 }
 
 fn BodyName(comptime body: fn (*Env) anyerror!void) type {
@@ -3852,8 +3895,7 @@ const Targets = struct {
     const ops_max = 1 << 14;
     const crashes_max = 1 << 12;
 
-    /// `who`: the body's name.
-    fn init(gpa: Allocator, options: Options, keep: ?*Keeping, who: []const u8) !Targets {
+    fn init(gpa: Allocator, comptime body: fn (*Env) anyerror!void, options: Options, keep: ?*Keeping) !Targets {
         var d: directed.Directed = try .init(gpa, options.personas.len);
         var given = false;
         errdefer if (!given) d.deinit();
@@ -3892,9 +3934,9 @@ const Targets = struct {
         var t: Targets = .{ .directed = d, .draws = draws, .ops = ops, .crashes = crashes, .edges = edges, .measured = measured, .places = places };
         given = true;
         errdefer t.directed.deinit();
+        t.directed.setPersonas(options.personas);
         if (keep) |k| {
-            t.program = programHash(k.io);
-            if (t.program != 0) t.program = decide.mix(t.program, settingsHash(options, who)) | 1;
+            t.program = stateKey(programHash(k.io), body, options);
             if (k.kept.directed) |*x| t.fresh = try t.directed.load(x, options.personas, t.program, options.campaign_seed);
             t.fresh_next = t.fresh;
         }
@@ -3943,21 +3985,136 @@ const Targets = struct {
     }
 };
 
-/// What decides, beside the program, whether a plan leads where it led: a
-/// campaign that goes for other targets makes its plans again.
-fn settingsHash(options: Options, body: []const u8) u64 {
-    var h: std.hash.Wyhash = .init(0x222);
-    h.update(body);
-    h.update(&.{ @intFromBool(options.directed.pairs), @intFromBool(options.directed.lines), options.nodes });
-    for (options.edge_scope) |s| std.hash.autoHashStrat(&h, s, .Deep);
-    std.hash.autoHashStrat(&h, options.faults, .Deep);
-    std.hash.autoHashStrat(&h, options.net, .Deep);
-    std.hash.autoHash(&h, options.preempt_ppm);
-    return h.final();
+/// What makes the state of two directed campaigns the same: the program,
+/// the check's body, and every option that shapes a run or says what is a
+/// target. Not the personas: a run is told by its own. 0 when the program's file cannot be read.
+fn stateKey(program: u64, comptime body: fn (*Env) anyerror!void, options: Options) u64 {
+    if (program == 0) return 0;
+    var h: std.hash.Wyhash = .init(program);
+    h.update(@typeName(BodyName(body)));
+    // Which runs a campaign makes, and what it says and keeps of them, not
+    // what a run does; and memory the runs themselves change.
+    const besides = [_][]const u8{
+        "seed",                    "campaign_seed",        "iterations",         "report",               "shrink",
+        "shrink_runs_max",         "explain",              "shrink_seconds_max", "shrink_decisions_max", "replay_fuzzy",
+        "corpus_max",              "resume_campaign",      "resume_save_ns",     "workers",              "epoch_iterations",
+        "determinism_check_every", "targets_report",       "shrink_report",      "explore_report",       "replay_report",
+        "warm_report",             "interleave_report",    "keep_going",         "record_calls",         "regressions",
+        "trace_dir",               "corpus_dir",           "corpus_name",        "corpus_io",            "replay",
+        "task_locals",             "task_locals_resolved", "personas",           "security",
+    };
+    @setEvalBranchQuota(100_000);
+    inline for (@typeInfo(Options).@"struct".field_names) |name| {
+        const skip = comptime for (besides) |x| {
+            if (std.mem.eql(u8, x, name)) break true;
+        } else false;
+        if (!skip) hashOption(&h, @field(options, name));
+    }
+    // What `setup` draws.
+    if (options.setup != null) hashOption(&h, options.campaign_seed);
+    if (options.security) |x| for (x.params, 0..) |p, i| {
+        if (x.addresses >> @intCast(i) & 1 == 0) hashOption(&h, p);
+    };
+    return @max(h.final(), 1);
 }
 
-/// A hash of this program's file; 0 when it cannot be read.
+/// An option's values: plain ones, those of slices, and which function a
+/// pointer to one is, by its place in the program. What a pointer to data
+/// leads to is not looked at.
+fn hashOption(h: *std.hash.Wyhash, v: anytype) void {
+    switch (@typeInfo(@TypeOf(v))) {
+        .int, .bool, .float, .@"enum" => h.update(std.mem.asBytes(&v)),
+        .optional => if (v) |x| {
+            h.update(&.{1});
+            hashOption(h, x);
+        } else h.update(&.{0}),
+        .array => for (v) |x| hashOption(h, x),
+        .@"struct" => |s| inline for (s.field_names) |name| hashOption(h, @field(v, name)),
+        .@"union" => |u| if (u.tag_type != null) switch (v) {
+            inline else => |x, tag| {
+                h.update(@tagName(tag));
+                hashOption(h, x);
+            },
+        },
+        .pointer => |p| if (p.size == .slice) {
+            h.update(std.mem.asBytes(&v.len));
+            for (v) |x| hashOption(h, x);
+        } else if (@typeInfo(p.child) == .@"fn") {
+            h.update(std.mem.asBytes(&(@intFromPtr(v) -% @intFromPtr(&programHash))));
+        },
+        else => {},
+    }
+}
+
+test "the state of a directed campaign is of one program, body and options" {
+    const T = struct {
+        fn a(_: *Env) !void {}
+        fn b(_: *Env) !void {
+            return error.B;
+        }
+        fn setup(_: *Env) !void {}
+    };
+    const o: Options = .{ .faults = .{ .io_error_ppm = 5 }, .net = .{ .links = &.{.{ .shape = .{ .bytes_per_s = 100 } }} } };
+    const key = stateKey(1, T.a, o);
+    try std.testing.expectEqual(0, stateKey(0, T.a, o));
+    try std.testing.expect(key != stateKey(2, T.a, o));
+    try std.testing.expect(key != stateKey(1, T.b, o));
+    // What shapes a run, a slice's contents and functions included.
+    var other: [12]Options = @splat(o);
+    other[0].faults.io_error_ppm = 6;
+    other[1].net.links = &.{.{ .shape = .{ .bytes_per_s = 200 } }};
+    other[2].setup = T.setup;
+    other[3].directed.pairs = true;
+    other[4].trap_syscalls = false;
+    other[5].trap_syscalls = true;
+    other[6].limits.fiber_stack_bytes += 4096;
+    other[7].swarm = !o.swarm;
+    other[8].edge_scope = &.{.{ .file = "a" }};
+    other[9].chaos = .{};
+    other[10].setup = T.setup;
+    other[10].campaign_seed = 1;
+    other[11].security = .{ .provider = undefined, .params = @splat(1), .addresses = 2 };
+    for (other, 0..) |x, i| {
+        const k = stateKey(1, T.a, x);
+        try std.testing.expect(k != key);
+        for (other[0..i]) |y| try std.testing.expect(k != stateKey(1, T.a, y));
+    }
+    // What does not.
+    var same = o;
+    var report: TargetsReport = .{};
+    var log: FailureLog = .{};
+    same.targets_report = &report;
+    same.keep_going = &log;
+    same.iterations = 9;
+    same.corpus_dir = "x";
+    same.personas = &.{.macos_apfs};
+    try std.testing.expectEqual(key, stateKey(1, T.a, same));
+    // Where the security layer's report is, is not either.
+    var at = other[11];
+    at.security.?.params[1] = 77;
+    try std.testing.expectEqual(stateKey(1, T.a, other[11]), stateKey(1, T.a, at));
+    try std.testing.expect(programHash(std.testing.io) != 0);
+    // The file is read once: what is known is what the next one gets.
+    const real = program_hash.swap(4711, .monotonic);
+    defer program_hash.store(real, .monotonic);
+    try std.testing.expectEqual(hashProgram(std.testing.io), real);
+    try std.testing.expectEqual(4711, programHash(std.testing.io));
+}
+
+var program_hash: std.atomic.Value(u64) = .init(0);
+
+/// A hash of this program's file; 0 when it cannot be read. The file is
+/// read once in a process: with its debug information it can be hundreds of
+/// megabytes, and a test may make many campaigns.
 fn programHash(io: std.Io) u64 {
+    const known = program_hash.load(.monotonic);
+    if (known != 0) return known;
+    const h = hashProgram(io);
+    program_hash.store(h, .monotonic);
+    return h;
+}
+
+fn hashProgram(io: std.Io) u64 {
     const file = std.process.openExecutable(io, .{}) catch return 0;
     defer file.close(io);
     var h: std.hash.Wyhash = .init(0x7E5E_0222);
@@ -4647,7 +4804,7 @@ fn campaign(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void, opt
     } else {
         var guided: ?Guided = if (options.explore == .guided) try Guided.init(gpa, options, keep) else null;
         defer if (guided) |*g| g.deinit(gpa, options, keep);
-        var targets: ?Targets = if (options.explore == .directed and s.call_recorder != null) try .init(gpa, options, keep, bodyName(body)) else null;
+        var targets: ?Targets = if (options.explore == .directed and s.call_recorder != null) try .init(gpa, body, options, keep) else null;
         if (options.explore != .directed and (options.directed.pairs or options.directed.lines) and s.config.report)
             std.debug.print("tardis: Options.directed does nothing without explore = .directed\n", .{});
         defer if (targets) |*t| {
@@ -4789,7 +4946,7 @@ fn campaignRange(gpa: Allocator, s: *Sim, comptime body: fn (*Env) anyerror!void
                 if (a.places) |p| try p.resolve();
                 try a.directed.observe(@intCast(pi), seed, run_iteration, forced, op_log.slice(), draw_log.slice(), op_log.overflowed, failed);
                 try a.directed.observeCrashes(@intCast(pi), seed, run_iteration, forced, op_log.points(), failed);
-                try a.directed.observePairs(@intCast(pi), seed, run_iteration, forced, if (a.edges) |e| &e.watch else null);
+                try a.directed.observePairs(@intCast(pi), seed, run_iteration, forced, if (a.edges) |e| &e.watch else null, if (draw_log.overflowed) @intCast(draw_log.slice().len) else null);
                 a.directed.settle();
                 if (a.edges) |e| try e.frontier.observe(&e.watch, @intCast(pi), seed, run_iteration, forced, draw_log.slice(), draw_log.overflowed, failed);
                 try a.directed.keep(@intCast(pi), seed, run_iteration, forced, failed);

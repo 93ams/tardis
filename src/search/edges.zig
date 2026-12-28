@@ -45,6 +45,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const vfs = @import("../model/vfs.zig");
 const decide = @import("../sim/decide.zig");
 const explore = @import("explore.zig");
 
@@ -335,6 +336,8 @@ pub const Frontier = struct {
     /// first edge, then all of the second.
     given: []Given,
     personas: usize,
+    /// Who they are, for `planHash`; empty: told by their place in the list.
+    who: []const vfs.Persona = &.{},
     /// Where the search for the next flip goes on: each anchor in turn.
     cursor: u32 = 0,
     /// Runs looked at, and those left out because another simulator was
@@ -420,15 +423,20 @@ pub const Frontier = struct {
     }
 
     /// A plan's run, whichever target it is for.
-    pub fn planHash(persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced) u64 {
-        var h = decide.mix(decide.mix(seed, persona_index), iteration);
+    /// `persona`: `idOf`, which another campaign's list does not change.
+    pub fn planHash(persona: u8, seed: u64, iteration: u32, forced: []const decide.Forced) u64 {
+        var h = decide.mix(decide.mix(seed, persona), iteration);
         for (forced) |k| h = decide.mix(decide.mix(h, k.key), k.value);
         return h;
     }
 
     /// Another target's flip is run too: not again for an edge.
+    pub fn idOf(who: []const vfs.Persona, persona_index: u8) u8 {
+        return if (persona_index < who.len) @backingInt(who[persona_index]) else persona_index;
+    }
+
     pub fn note(f: *Frontier, persona_index: u8, seed: u64, iteration: u32, forced: []const decide.Forced) !void {
-        const h = planHash(persona_index, seed, iteration, forced);
+        const h = planHash(idOf(f.who, persona_index), seed, iteration, forced);
         try f.tried.put(f.gpa, h, {});
         f.under_way = h;
     }
@@ -459,7 +467,7 @@ pub const Frontier = struct {
             buf[at] = flip;
             @memcpy(buf[at + 1 ..][0 .. o.forced.len - at], o.forced[at..]);
             const plan: Plan = .{ .seed = o.seed, .iteration = o.iteration, .forced = buf[0 .. o.forced.len + 1] };
-            const h = planHash(persona_index, plan.seed, plan.iteration, plan.forced);
+            const h = planHash(idOf(f.who, persona_index), plan.seed, plan.iteration, plan.forced);
             const e = try f.tried.getOrPut(f.gpa, h);
             if (e.found_existing) continue;
             s.flipped += 1;

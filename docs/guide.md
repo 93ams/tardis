@@ -1253,8 +1253,11 @@ A target is done once it was reached, so two faults that are each handled
 are never met together unless one leads to the other. With
 `.directed = .{ .pairs = true }` they are gone for as well: every fault
 with every fault, crash or later one that follows it in the same run, the
-same fault twice, and a fault near each branch of the code in
-`Options.edge_scope`. From
+same fault twice, and a fault just before and just after each branch of the
+code in `Options.edge_scope`. "Just" is within eight decisions, and of calls
+that do the same only the one next to the branch counts: when one helper
+writes eighty records and one of them matters, a branch beside that call is
+enough to have its failure tried. From
 [`src/tests/directed_more_test.zig`](../src/tests/directed_more_test.zig):
 
 ```zig
@@ -1285,7 +1288,9 @@ made the call: the innermost line of its stack that is not std's or
 TARDIS's. The report then names the line. When your calls all go through a
 helper of your own, that line is the helper's for each of them. It needs debug info, and walks
 the stack at every operation. With system-call mode it works for calls the
-program makes itself or through a library.
+program makes itself or through a library. A call made with less than 64 KiB
+of its task's stack left has no line, since walking the stack takes room on
+it; the report counts them, and `Options.limits.fiber_stack_bytes` gives more.
 
 #### Going on in the next campaign
 
@@ -1295,8 +1300,11 @@ campaign makes the kept runs first, beside its own iterations, and goes
 on with what was left open. When the program has changed, all runs count
 as not made, since they may do something else now; the kept ones are still
 where it starts. What a target needs may have moved with the change, and
-it is then found again as at first. The same holds when the test's faults,
-nodes or `Options.directed` have changed.
+it is then found again as at first. The same holds when an option that
+shapes a run has changed (the faults, the nodes, `setup`, `Options.directed`
+and so on; options are compared by value, but not what a pointer in them
+leads to). A kept run that fails stays kept: once the test passes again, it
+leads where it did.
 
 The fresh runs go on too, with the iterations after the last campaign's:
 `env.iteration` can be past `Options.iterations`, so do not index a table of

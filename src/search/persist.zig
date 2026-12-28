@@ -309,6 +309,8 @@ pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Kept {
             const persona = try r.persona();
             var x: Directed.Run = .{ .persona = .linux_ext4, .seed = try r.int(u64), .iteration = try r.int(u32) };
             x.forced_len = try r.forced(&x.forced);
+            // The order a run looks them up in.
+            for (x.forced[@min(1, x.forced_len)..x.forced_len], 0..) |f, i| if (f.key <= x.forced[i].key) return error.Malformed;
             if (persona) |p| {
                 x.persona = p;
                 try d.runs.append(gpa, x);

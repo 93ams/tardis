@@ -323,3 +323,228 @@ test "directed: a campaign without pairs does not keep the next from trying them
     try testing.expect(report.pairs.reached >= 28);
     try testing.expectEqual(0, report.pairs.open);
 }
+
+fn failsNow(_: *Env) !void {
+    return error.Bug;
+}
+
+test "directed: kept runs that fail for a while lead on once they pass" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var first: tardis.TargetsReport = .{};
+    try tardis.check(gpa, many, kept(dir, "k", 100, &first));
+    try testing.expectEqual(0, first.open);
+    var log: tardis.FailureLog = .{};
+    var report: tardis.TargetsReport = .{};
+    var o = kept(dir, "k", 20, &report);
+    o.keep_going = &log;
+    try testing.expectError(error.Bug, tardis.check(gpa, failsNow, o));
+    // One iteration beside the kept runs.
+    try tardis.check(gpa, many, kept(dir, "k", 1, &report));
+    try testing.expectEqual(first.reached, report.reached);
+    try testing.expectEqual(0, report.open);
+}
+
+test "directed: a run is told by its persona, not by where a campaign lists it" {
+    const forced = [_]decide.Forced{.{ .key = 9, .value = 1 }};
+    var d: directed.Directed = try .init(gpa, 2);
+    defer d.deinit();
+    d.setPersonas(&.{ .macos_apfs, .linux_ext4 });
+    try d.keep(0, 5, 2, &forced, false);
+    var k = try d.store(null, &.{ .macos_apfs, .linux_ext4 }, 7, 0, 0);
+    defer k.deinit(gpa);
+    for ([_][2]tardis.Persona{ .{ .linux_ext4, .macos_apfs }, .{ .macos_apfs, .linux_ext4 } }) |personas| {
+        var next: directed.Directed = try .init(gpa, 2);
+        defer next.deinit();
+        next.setPersonas(&personas);
+        _ = try next.load(&k, &personas, 7, 0);
+        for (personas, 0..) |p, pi| {
+            // One flip of that run: made for one persona, not for the other.
+            const draws = [_]decide.Domain{.{ .key = 9, .kind = .chance, .outcomes = 2, .class = .io_error, .stream = .fault, .path = 1 }};
+            var flip = forced;
+            flip[0].value = std.math.maxInt(u64);
+            try testing.expectEqual(p == .macos_apfs, next.ran.contains(directed.Directed.runHash(@backingInt(p), 5, 2, &forced)));
+            try next.keep(@intCast(pi), 5, 2, &flip, false);
+            try next.observe(@intCast(pi), 5, 2, &.{}, &.{.{ .site = @intCast(pi), .err = 0, .from = 0, .to = 1, .path = 1 }}, &draws, false, false);
+            next.settle();
+            // Told by where it is listed, the second's would be the first's.
+            try testing.expectEqual(0, next.queues[2 * pi].items.len);
+        }
+    }
+}
+
+const decide = @import("../sim/decide.zig");
+
+fn smallStack(env: *Env) !void {
+    var g: std.Io.Group = .init;
+    try g.concurrent(env.io, struct {
+        fn f(e: *Env) void {
+            many(e) catch {};
+        }
+    }.f, .{env});
+    try g.await(env.io);
+}
+
+test "directed: by line, a task with little stack left is not made to overflow it" {
+    var report: tardis.TargetsReport = .{};
+    var o = rare(3);
+    o.targets_report = &report;
+    o.directed.lines = true;
+    try tardis.check(gpa, smallStack, o);
+    try testing.expectEqual(0, report.lines.no_room);
+    o.limits.fiber_stack_bytes = 24 * 1024;
+    try tardis.check(gpa, smallStack, o);
+    if (std.debug.sys_can_stack_trace) try testing.expect(report.lines.no_room >= 8 * 3);
+}
+
+/// One allocation fails, and those after it do not.
+const FailOnce = struct {
+    at: usize = std.math.maxInt(usize),
+    count: usize = 0,
+
+    fn allocator(f: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        defer f.count += 1;
+        return if (f.count == f.at) null else gpa.rawAlloc(len, a, ra);
+    }
+
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        return gpa.rawResize(m, a, n, ra);
+    }
+
+    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return gpa.rawRemap(m, a, n, ra);
+    }
+
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        gpa.rawFree(m, a, ra);
+    }
+};
+
+test "directed: a campaign that runs out of memory as it begins keeps what the last one left" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var report: tardis.TargetsReport = .{};
+    try tardis.check(gpa, many, kept(dir, "k", 100, &report));
+    const all = report.reached;
+    // How many allocations a check makes, and then the one that fails.
+    var one: FailOnce = .{};
+    try tardis.check(one.allocator(), many, kept(dir, "k", 1, &report));
+    const made = one.count;
+    var failed: u32 = 0;
+    const first_part = 90;
+    for (0..first_part + 35) |i| {
+        // Those of the beginning, some of the runs', and those of the end.
+        const at = if (i < first_part) i else if (i < first_part + 10) made * (i - first_part) / 10 else made - (first_part + 35 - i);
+        one = .{ .at = at };
+        tardis.check(one.allocator(), many, kept(dir, "k", 1, &report)) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failed += 1;
+        };
+        try tardis.check(gpa, many, kept(dir, "k", 1, &report));
+        if (report.reached != all) std.debug.print("allocation {d} of {d}: {d} reached\n", .{ at, made, report.reached });
+        try testing.expectEqual(all, report.reached);
+    }
+    try testing.expect(failed > 0);
+}
+
+test "directed: kept runs with values no campaign writes do not decode, or do no harm" {
+    var k: persist.Kept = .{ .directed = .{ .program = 7, .fresh = 11 } };
+    defer k.deinit(gpa);
+    var run: persist.Directed.Run = .{ .persona = .linux_ext4, .seed = 5, .iteration = 2, .forced_len = 2 };
+    run.forced[0] = .{ .key = 3, .value = 1 };
+    run.forced[1] = .{ .key = 4, .value = 1 };
+    try k.directed.?.runs.append(gpa, run);
+    const good = try persist.encode(gpa, &k);
+    defer gpa.free(good);
+    var back = try persist.decode(gpa, good);
+    back.deinit(gpa);
+    // Out of order, and twice.
+    for ([_]u64{ 5, 4 }) |key| {
+        k.directed.?.runs.items[0].forced[0].key = key;
+        const bad = try persist.encode(gpa, &k);
+        defer gpa.free(bad);
+        try testing.expectError(error.Malformed, persist.decode(gpa, bad));
+    }
+}
+
+test "directed: a campaign with its personas in another order takes no run of one for the other's" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var report: tardis.TargetsReport = .{};
+    var o = kept(dir, "k", 100, &report);
+    // Neither has the number of its place.
+    o.personas = &.{ .windows_ntfs, .linux_ext4 };
+    try tardis.check(gpa, many, o);
+    o.personas = &.{ .linux_ext4, .windows_ntfs };
+    try tardis.check(gpa, many, o);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.bufPrint(&path_buf, "{s}/k", .{dir}), gpa, .unlimited);
+    defer gpa.free(bytes);
+    var k = try persist.decode(gpa, bytes);
+    defer k.deinit(gpa);
+    // Every kept run with a flip is known as made, by its own persona.
+    var flips: u32 = 0;
+    for (k.directed.?.runs.items) |*r| if (r.forced_len > 0) {
+        flips += 1;
+        const h = directed.Directed.runHash(@backingInt(r.persona), r.seed, r.iteration, r.forced[0..r.forced_len]);
+        try testing.expect(std.mem.indexOfScalar(u64, k.directed.?.ran.items, h) != null);
+    };
+    try testing.expect(flips >= 4);
+}
+var path_buf: [128]u8 = undefined;
+
+var thread_stack: usize = 0;
+
+fn inThread(_: *Env) !void {
+    if (comptime @import("builtin").os.tag != .linux) return;
+    const t = try std.Thread.spawn(.{ .stack_size = thread_stack }, struct {
+        fn f() void {
+            const linux = std.os.linux;
+            const fd: i32 = @intCast(linux.openat(linux.AT.FDCWD, "a", .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600));
+            defer _ = linux.close(fd);
+            _ = linux.write(fd, "x", 1);
+        }
+    }.f, .{});
+    t.join();
+}
+
+test "system-call mode: by line, a thread with a small stack is not made to overflow it" {
+    if (!tardis.syscallModeAvailable()) return error.SkipZigTest;
+    var report: tardis.TargetsReport = .{};
+    var o = rare(2);
+    o.mode = .syscalls;
+    o.targets_report = &report;
+    o.directed.lines = true;
+    for ([_]usize{ 32, 1024 }) |kib| {
+        thread_stack = kib * 1024;
+        try tardis.check(gpa, inThread, o);
+        try testing.expectEqual(kib == 32, report.lines.no_room > 0);
+        if (kib > 32) try testing.expect(report.lines.places > 0);
+    }
+}
+
+test "directed: out of memory while the kept runs are loaded frees each once" {
+    var k: persist.Directed = .{ .program = 7 };
+    defer k.deinit(gpa);
+    for (0..4) |i| try k.runs.append(gpa, .{ .persona = .linux_ext4, .seed = i, .iteration = 2 });
+    for (0..100) |i| try k.ran.append(gpa, i);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = i });
+        var d = directed.Directed.init(failing.allocator(), 1) catch continue;
+        defer d.deinit();
+        _ = d.load(&k, &.{.linux_ext4}, 7, 0) catch continue;
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(i > 8);
+}

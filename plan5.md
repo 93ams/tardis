@@ -38,7 +38,7 @@ An item is **done** when its last column holds. What cannot be done from this re
 
 | # | Item | Size | Done when |
 |---|---|---|---|
-| 16 (revision 222) | **Finish directed exploration:** pairs, source lines, targets kept between runs (`plan4.md` P0.3, P5). | M | As there. |
+| 16 (revisions 222, 234) | **Finish directed exploration:** pairs, source lines, targets kept between runs (`plan4.md` P0.3, P5). | M | As there. |
 | 17 | **Proofs for larger tests:** `verify` skips orders that are equivalent, soundly. | L | Same verdicts as without, on every example small enough for both, in fewer runs. |
 | 18 | **Branching from a point in the middle of a run.** | L | A bug behind a rare state is found in fewer runs than from the start. |
 | 19 | **Parallel campaigns for C libraries**, in processes of their own. | M | Same result for any number of workers. |

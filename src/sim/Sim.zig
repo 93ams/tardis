@@ -5517,6 +5517,21 @@ fn callStack(s: *Sim, l: *directed.OpLog) u16 {
     // As an allocation's stack is taken (`alloc.zig`).
     const saved = syscalls.untrap();
     defer syscalls.selectorRestore(saved);
+    // Walking the stack takes room on it, which a small one does not have.
+    const stack = s.tasks[s.current].stack;
+    const here = @frameAddress();
+    const lowest = @intFromPtr(stack.ptr);
+    // (The body's own task has none here: it is on the check's.)
+    if (stack.len > 0) {
+        const enough = if (here >= lowest and here < lowest + stack.len)
+            here - lowest >= places_mod.room
+        else
+            syscalls.roomBelow(here, places_mod.room);
+        if (!enough) {
+            p.no_room +|= 1;
+            return 0;
+        }
+    }
     const t = syscalls.callerStack(s.tasks[s.current].call_context, &buf);
     return p.note(t);
 }

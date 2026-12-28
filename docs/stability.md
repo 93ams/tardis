@@ -243,6 +243,9 @@ Free to change in any release, and marked "Experimental
 - what revision 220 has in system-call mode: processes (docs/threads.md).
 - what revision 221 has there: `io_uring`, and `Limit.sys_rings`,
   `sys_ring_requests`, `sys_ring_completions` and `sys_ring_buffers`.
+- what revision 234 added: `TargetsReport.lines.no_room`, and in
+  `TargetsReport.pairs` on which side of a branch the fault came
+  (`edge.after`).
 - what revision 222 added: `Options.directed` (`DirectedOptions`),
   `TargetsReport.pairs` (`TargetPairs`) and `again`, `Target.line` and
   `file`, and what directed exploration keeps in a corpus file. Another

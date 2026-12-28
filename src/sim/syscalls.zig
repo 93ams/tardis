@@ -359,6 +359,22 @@ pub fn callerStack(context: ?*anyopaque, buf: []usize) []const usize {
     return std.debug.captureCurrentStackTrace(.{}, buf).return_addresses;
 }
 
+/// Whether the `room` bytes below `here` can be read: they are part of the
+/// stack of a thread the program made, whose size nobody told. A stack's
+/// guard page cannot. In a handler, with the calls let through
+/// (`untrap`).
+pub fn roomBelow(here: usize, room: usize) bool {
+    if (!supported) return true;
+    var at = here;
+    while (here - at < room) {
+        at -|= std.heap.page_size_min;
+        // It reads the set, then refuses what it is told to do with it.
+        const rc = linux.syscall4(.rt_sigprocmask, std.math.maxInt(u32), at & ~@as(usize, 7), 0, linux.NSIG / 8);
+        if (linux.errno(rc) != .INVAL) return false;
+    }
+    return true;
+}
+
 threadlocal var unwinder_warm = false;
 
 /// Unwinds once, outside any run, so that what the unwinder sets up the

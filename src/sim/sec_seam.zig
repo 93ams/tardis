@@ -246,6 +246,8 @@ pub const Params = [24]u64;
 pub const Security = struct {
     provider: *const Provider,
     params: Params = @splat(0),
+    /// Bit i: `params[i]` is an address, not a setting.
+    addresses: u32 = 0,
 };
 
 /// A provider's instance, held by core.

@@ -875,7 +875,7 @@ pub fn withSecurity(config: SecurityConfig) tardis.Options {
     active_config = c;
     var o = c.base;
     if (c.mode == .certification_eal7) o.determinism_check_every = 1;
-    o.security = .{ .provider = &engine.provider, .params = paramsOf(c) };
+    o.security = .{ .provider = &engine.provider, .params = paramsOf(c), .addresses = param_addresses };
     return o;
 }
 
@@ -890,9 +890,17 @@ pub const default_config: SecurityConfig = .{
     .double_fetch_preempt_ppm = 0,
     .byzantine_ppm = 0,
 };
-pub const default_security: ?tardis.sec_seam.Security = .{ .provider = &engine.provider, .params = paramsOf(default_config) };
+pub const default_security: ?tardis.sec_seam.Security = .{ .provider = &engine.provider, .params = paramsOf(default_config), .addresses = param_addresses };
 
 /// The engine's configuration words for `c` (see `engine.Param`).
+/// The parameters that say where something is, which differs from one start
+/// of the program to the next.
+const param_addresses: u32 = blk: {
+    var bits: u32 = 0;
+    for ([_]engine.Param{ .report, .mcdc_report, .campaign, .check_sarif }) |p| bits |= 1 << @backingInt(p);
+    break :blk bits;
+};
+
 fn paramsOf(c: SecurityConfig) tardis.sec_seam.Params {
     var params: tardis.sec_seam.Params = @splat(0);
     params[@backingInt(engine.Param.glitch_ppm)] = c.instruction_skip_glitch_ppm;
