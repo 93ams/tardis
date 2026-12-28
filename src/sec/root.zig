@@ -2110,6 +2110,15 @@ test {
     _ = traceability;
     _ = evidence;
     _ = @import("git.zig");
+    _ = @import("amplify.zig");
+    _ = @import("datarace.zig");
+    _ = @import("edges.zig");
+    _ = @import("engine.zig");
+    _ = @import("mcdc.zig");
+    _ = @import("races.zig");
+    _ = @import("registry.zig");
+    _ = @import("shadow.zig");
+    _ = @import("spectre.zig");
 }
 
 test "registry and certification mode" {

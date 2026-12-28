@@ -55,7 +55,8 @@ Public from 1.0, by name:
   `requirement`, `criticalCheck`, `criticalEql`, `Shared`, `Mutex`,
   `work`, `untrustedInput`, `enterSandbox`).
 - In `build.zig`: `addInstrumentedObject` and the fields of
-  `InstrumentedObject`, and the options `-Dsec` and `-Dlibc`. The other
+  `InstrumentedObject`, `addRaceTest` and those of `RaceTest`
+  (experimental), and the options `-Dsec` and `-Dlibc`. The other
   build options are for developing TARDIS itself.
 - The environment variables in the README's "When a test fails" table,
   and `TARDIS_SEC`.
@@ -144,9 +145,13 @@ Free to change in any release, and marked "Experimental
 (docs/stability.md)" in their doc comments:
 
 - system-call mode (`Options.mode = .syscalls`) and what it emulates,
-  with `Options.processors`, `syscall_root_fd`, `syscallThreadsAvailable`
+  with `Options.processors`, `Options.thread_preempt_ppm`,
+  `Options.thread_preempt_instructions`, `syscall_root_fd`, `syscallThreadsAvailable`
   and `droppedInCallSeed`, and several processes per node
   (`Env.spawnProcess`, `Env.killProcess`, `Env.processAlive`,
+  `Env.processOf`, `Env.signalProcess`, `Signal`, `catchSignal` and its
+  three relatives of `Env` and `Process`, `Process.inherited_files`,
+  `inherited_dirs`,
   `ProcessId`, `Env.CrashAt.process`);
 - the stray-system-call trap (`Options.trap_syscalls`);
 - the virtual time-stamp counter (`Options.virtual_tsc`);
@@ -226,3 +231,12 @@ Free to change in any release, and marked "Experimental
   `fileAttrs` and `setFileAttrs`, `tardis.User` and `FileAttrs`.
 - what revision 214 added: `NetOptions.ipv6`, `Env.address6`, `cutIp6`
   and `healIp6`.
+- what revision 215 added: `Options.thread_preempt_ppm` and
+  `thread_preempt_instructions`.
+- what revision 216 added: `addRaceTest` and `RaceTest` in `build.zig`.
+- what revision 217 added: `Options.atomics`, and `tardis.sync`'s
+  `Event`, `Condition`, `Semaphore` and `Queue`.
+- what revision 218 added: `tardis.Signal`, `Env.signalProcess` and
+  `processOf`, and the `catchSignal`, `ignoreSignal`, `waitSignal` and
+  `takeSignal` of `Env` and `Process`.
+- what revision 219 added: `Limit.sys_signal_processes`.

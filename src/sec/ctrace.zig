@@ -123,7 +123,7 @@ fn Access(comptime bytes: u8, comptime store: bool) type {
             if (!simulating()) return;
             trace.accesses += 1;
             // With a shadowed heap, the access is checked against it (§3.8).
-            engine.shadowAccess(@intFromPtr(addr), bytes, store);
+            engine.shadowAccess(@intFromPtr(addr), bytes, store, @returnAddress());
             const kind: u64 = if (store) 0x5700 else 0x1D00;
             trace.fold(kind | (@as(u64, bytes) << 6) | cacheSet(@intFromPtr(addr)));
             // After a marked bounds check, the value this load is about

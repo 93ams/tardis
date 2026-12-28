@@ -94,6 +94,9 @@ pub fn phrase(class: decide.DrawClass) []const u8 {
     return switch (class) {
         .preemption => "the task is stopped here and another runs",
         .task_order => "which task runs next",
+        .stale_load => "a load reads an older value than the last one stored",
+        .store_before => "a store is overtaken by another thread's, made before it",
+        .spurious_exchange => "a weak compare and swap fails though the value was the expected one",
         .store_held => "a store is not yet seen by other threads",
         .async_inline => "how an async call is run",
         .io_error => "an operation fails",

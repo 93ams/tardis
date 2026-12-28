@@ -104,10 +104,53 @@ giving it back, between two accesses another task could come between)
 gives the simulator the choice; so does `tardis.atomic.Value` for the
 atomics.
 
+**Which memory model** (revision 217, experimental). `Options.atomics` says
+what the orderings given to `tardis.atomic.Value` mean:
+
+- `.tso`, the default, is x86: a store weaker than `.seq_cst` may be seen
+  late by the other tasks, and nothing else is out of order.
+- `.c11` is what the orderings promise and no more, as compilers and ARM
+  processors take them. A `.monotonic` load may read an older value than
+  the last one stored, though the task has already seen something stored
+  after it; two stores of one task may be seen by others in the other
+  order; a store may be overtaken by another thread's, made before it; and
+  `cmpxchgWeak` may fail without a reason. A `.release` store and an
+  `.acquire` load that reads it rule this out for all that came before the
+  store. So a flag raised with `.monotonic` where `.release` is needed is
+  found, which no x86 machine shows.
+
+With `.c11`:
+
+- **Use the types of `tardis.sync`**: `Mutex`, `RwLock`, `Event`,
+  `Condition`, `Semaphore` and `Queue`, each with std's methods. What
+  reaches the `Io` (a spawn, an await, a sleep, a file or a socket) orders
+  what the tasks have seen, and so do these. std's own do their work with
+  atomics when nobody waits, and make no call: what one task hands to
+  another through a `std.Io.Mutex`, `Event` or `Queue` would seem
+  unordered, and a correct program could fail. So could one that orders
+  its tasks by a `std.atomic.Value`.
+- A read-modify-write, and a compare and swap that fails, may read an old
+  value too; no two read-modify-writes read the same one, so a counter
+  loses nothing.
+- It is C11 as repaired by Lahav and others (RC11, 2017), with C++20's
+  release sequences: an acquire load orders if it reads the release store
+  or a read-modify-write after it, not a later `.monotonic` store of the
+  same thread. One outcome that ARM allows is left out: two threads that
+  each read what the other stores only after its own load (load
+  buffering). A pass does not rule that out.
+- An atomic in memory used again starts anew if the memory is a task's
+  stack or `env.allocator`'s. In another allocator's, one that begins with
+  the value the last one there ended with may show that one's old values.
+- The last 8 values of an atomic can be read, of 1,024 atomics in a run; an
+  operation on any other orders everything, which only hides bugs.
+- Ordinary memory is not part of it. That two tasks use it without an order
+  between them is for the race detector ([security.md](security.md)).
+
 **Locks that are scheduling points** (revision 187). `tardis.sync.Mutex`
 and `tardis.sync.RwLock` are `std.Io.Mutex` and `std.Io.RwLock` with a
 scheduling point before each acquire and after each release, and the
-same methods, so they replace the std ones field for field:
+same methods, so they replace the std ones field for field. So do
+`Event`, `Condition`, `Semaphore` and `Queue` (revision 217):
 
 ```zig
 const Counter = struct {
@@ -207,17 +250,110 @@ Two things that look like exceptions and are not:
 - `Options.mode = .syscalls` answers the threads the code starts, but
   does not run them as real threads: each `clone` of a thread becomes a
   simulated task on the one real thread, and the seed decides when it
-  runs (`src/sim/systhread.zig`). Tasks switch only at system calls, so
-  a thread spinning on memory with no system call in the loop hangs the
-  run, and a data race between two instructions is never explored. It
-  needs Linux x86_64 with the FSGSBASE instructions (Linux 5.9); without
-  them, starting a thread is a stray call.
+  runs (`src/sim/systhread.zig`). It needs Linux x86_64 with the FSGSBASE
+  instructions (Linux 5.9); without them, starting a thread is a stray
+  call. What happens between two system calls is the next section.
 
 If some code cannot take an `Io` and must start threads (a C library with
 its own worker pool), system-call mode on Linux x86_64 runs those threads
 as tasks, with the limits above. Elsewhere TARDIS cannot test its
 concurrency: test the parts around it, and keep the threaded part behind
 an interface the test can replace.
+
+## Threads between two system calls
+
+In system-call mode a thread runs alone from one system call to the next.
+Two things about that (revision 215, `src/sim/sysstep.zig`):
+
+**Stopping a thread between two instructions** is off by default, and on
+with a probability:
+
+```zig
+try tardis.check(gpa, body, .{ .mode = .syscalls, .thread_preempt_ppm = 200_000 });
+```
+
+Each time a thread goes on after a system call, the seed then decides
+whether it is stopped, and after how many instructions (up to
+`thread_preempt_instructions`, 10,000 unless you say otherwise; few are as
+likely as many). Another thread runs there. That is how an update made
+without its lock is lost, and how a lock-free structure with a mistake in
+it breaks. What to know:
+
+- Each instruction before a stop costs about a microsecond. Lower the
+  probability before the number of iterations.
+- It is one processor's order: threads take turns, and each sees what the
+  others wrote at once. What another processor may see out of order is not
+  explored this way (`tardis.atomic.Value` does it, for code that can use
+  it, with `Options.atomics = .c11`).
+- The test's own body, and tasks of `env`, are not stopped so.
+- A replay counts instructions, so the program has to make the same ones
+  again. Code that keeps something from one run to the next (an
+  allocator's cache, a table filled at first use) may not; `Options.prime`
+  helps with what is set up once.
+- `exhaustive` and `verify` do not use it.
+- A thread is stopped wherever it is, also while it holds a lock of the
+  whole process. If the body then returns without joining it, the thread
+  never goes on, and whoever wants that lock next, the test itself
+  included, waits for ever. So join every thread, also when the body
+  fails (`defer`), or give threads an allocator the test does not use:
+  `std.testing.allocator` has such a lock, `env.allocator` has none.
+
+**A thread that waits by reading memory** (a spin lock, `while (!ready) {}`)
+is recognized: when it has run for a while without a system call and is
+found to repeat the same state, with nothing new in its registers, on its
+stack or in the memory it reads, the others run, and it looks again when
+one has. If no other can run, that is a deadlock, and reported as one. This
+needs no option, and works for the test's body too once a thread was
+started. A loop that also counts its turns repeats no state, and one that
+looks through very much memory (100,000 words, say) takes too long to; neither is
+recognized: such a run may hang, and says so after ten seconds of
+processor time. Looking costs a computation that makes no call, while a
+thread is alive, about a fifth more time at worst.
+
+To do this TARDIS takes the signal SIGTRAP and real-time signal 50 for
+itself while threads run. A program's own handler for SIGTRAP is kept and
+gets the program's breakpoints.
+
+## Signals in system-call mode
+
+With `Options.mode = .syscalls` the program's signal calls are answered by
+the simulation (revision 219) and never reach the kernel: `rt_sigaction`,
+`rt_sigprocmask`, `sigaltstack`, `kill`, `tkill`, `tgkill`,
+`rt_sigqueueinfo`, `rt_sigsuspend`, `pause`, `rt_sigtimedwait`,
+`rt_sigpending`, `signalfd`, `alarm`, `setitimer(ITIMER_REAL)`,
+`timer_create`, and the masks of `ppoll`, `pselect6` and `epoll_pwait`.
+Each simulated process has handlers of its own, each thread its own mask,
+and timers run in virtual time.
+
+- A thread sees a signal when it comes out of a system call, when it is
+  preempted between two (above), or in a loop that waits by reading memory.
+  One that computes for long without a system call sees it later than on
+  Linux.
+- A wait a handler interrupts returns `EINTR`, or is made again if the
+  handler has `SA_RESTART` and the kernel does so for that call. This is
+  where programs forget to look.
+- `Env.signalProcess` runs the handler of a process that has one, so a
+  test can send `TERM` to a real server and watch it shut down.
+- Code that waits through `std.Io` (`env.io`) has its handlers run there:
+  as it makes such a call, or while it waits in one, which then goes on. The handler
+  is called as a function, on the task's own stack, with a `ucontext` of
+  which only the mask means anything. `siglongjmp` out of it is not
+  supported.
+- A child's end sends `SIGCHLD` with its pid and exit status. An ignored
+  signal is ignored by the programs a process starts; handlers are not
+  passed on, and a process of `Env.spawnProcess` begins with neither.
+- A thread, a task of `env.io` and a program begin with the mask of the
+  one that starts them, as threads do on Linux: block a signal before you
+  start them if only one thread is to wait for it.
+- `SIGPIPE` is ignored until the program says otherwise, as Zig's start
+  code leaves it.
+- At most 1,024 simulated processes can have handlers in one run
+  (`Limit.sys_signal_processes`); past that the calls fail with `ENOMEM`.
+- A real fault (`SIGSEGV` and the like) still goes to the kernel, whose
+  handlers are the whole test's, not one simulated process's: with several
+  `workers`, the one set last by any of them. The handler then runs
+  outside the simulation. `sigaction` tells each process of its own.
+- `ITIMER_VIRTUAL` and `ITIMER_PROF` are stray calls.
 
 ## What catches an escape
 
@@ -298,7 +434,8 @@ What it does not catch:
   with every task on one thread it stops them all. A signal aimed
   anywhere else (another process, the process group, every process,
   another thread, or this process with a signal that any of its threads
-  may take) is refused and fails the run, here too: it is not sent.
+  may take) is refused and fails the run: it is not sent. (System-call
+  mode answers the signal calls from the simulation, see above.)
 - **Clock reads through the vDSO.** `clock_gettime`, `gettimeofday` and
   `getcpu` are usually answered in user space and are not system calls.
   (System-call mode answers these from the simulation; the trap alone

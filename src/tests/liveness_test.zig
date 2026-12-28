@@ -58,6 +58,35 @@ test "liveness: a spinning task is found when no preemption is drawn, and while 
     try testing.expectError(error.Livelock, tardis.check(gpa, spinsForEver, .{ .iterations = 3, .report = false, .shrink_runs_max = 50, .shrink_report = &report }));
 }
 
+/// Two tasks wait by looking for what a third does.
+fn waitsByLooking(env: *Env) !void {
+    const Shared = struct {
+        ready: tardis.atomic.Value(u32) = .init(0),
+        fn look(s: *@This()) void {
+            while (s.ready.load(.seq_cst) == 0) std.atomic.spinLoopHint();
+        }
+        fn raise(s: *@This()) void {
+            s.ready.store(1, .seq_cst);
+        }
+    };
+    var s: Shared = .{};
+    var a = try env.io.concurrent(Shared.look, .{&s});
+    defer a.await(env.io);
+    var b = try env.io.concurrent(Shared.look, .{&s});
+    defer b.await(env.io);
+    var c = try env.io.concurrent(Shared.raise, .{&s});
+    defer c.await(env.io);
+    s.look();
+    return error.Raised;
+}
+
+test "liveness: tasks that wait by looking give way when no decision stops them" {
+    // Revision 217: shrinking such a run, or one without preemptions,
+    // never came to an end.
+    try testing.expectError(error.Raised, tardis.check(gpa, waitsByLooking, .{ .iterations = 3, .report = false }));
+    try testing.expectError(error.Raised, tardis.check(gpa, waitsByLooking, .{ .iterations = 3, .report = false, .preempt_ppm = 0 }));
+}
+
 fn setupArms(env: *Env) !void {
     env.expectProgress("a request is answered", .{ .within_ns = 20 * std.time.ns_per_ms });
 }

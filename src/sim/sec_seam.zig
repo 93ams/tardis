@@ -210,6 +210,19 @@ pub fn pipeKey(slot: usize) usize {
     return (@as(usize, 1) << (@bitSizeOf(usize) - 2)) | (slot * 2 + 1);
 }
 
+/// The `TaskSync` key of the tasks of `node` that have ended, in whatever
+/// way: whoever sees a node or a process gone acquires it. Odd, and no
+/// other key's.
+pub fn endedKey(node: usize) usize {
+    return (@as(usize, 1) << (@bitSizeOf(usize) - 3)) | (node * 4 + 1);
+}
+
+/// ... and of those a crash or a kill ended: what is started on the node
+/// next acquires it.
+pub fn downKey(node: usize) usize {
+    return (@as(usize, 1) << (@bitSizeOf(usize) - 3)) | (node * 4 + 3);
+}
+
 /// What `campaign_end` is told.
 pub const CampaignEnd = struct {
     /// `check`'s error, or null when it passed.

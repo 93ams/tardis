@@ -5,6 +5,108 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 219 (system-call mode: signals; plan5.md item 14)
+
+In system-call mode a program's handlers were given to the kernel and never ran for a simulated signal; one thread could not signal another, and nothing interrupted a wait. Servers that shut down on `SIGTERM`, retry on `EINTR` or use `alarm` could not be tested as they are.
+
+- **Handlers run where the kernel runs them**: on the way out of a system call, or between two instructions where the thread is preempted, on a signal frame on the thread's stack or its alternate one, which the handler may read, change, or leave by `siglongjmp`. Each simulated process has its own handlers, each thread its own mask.
+- **Waits are interrupted**: `EINTR`, or the call is made again with `SA_RESTART`, by the kernel's rule for each call. `sigsuspend`, `pause`, `sigtimedwait`, `signalfd` and the masks of `ppoll`, `pselect6` and `epoll_pwait` work.
+- **Timers**: `alarm`, `setitimer(ITIMER_REAL)` and `timer_create`, in virtual time.
+- **`Env.signalProcess` runs the program's handler** if it has one. Signals between simulated processes work, with permissions.
+- **Code that waits through `std.Io`** has its handlers run there, called as functions.
+- A write nobody reads raises `SIGPIPE`, ignored until the program says otherwise. A child's end raises `SIGCHLD`, with its pid and status.
+
+**Changed behaviour.** `KILL` and `STOP` can no longer be masked. A signal for another thread or process is delivered, or fails as on Linux, instead of failing the run as a stray call; so does `select` with nothing to wait for but a signal.
+
+**Limits.** A thread that computes between two system calls sees a signal at the next one, or when it is preempted. A handler run in an `std.Io` call cannot leave by `siglongjmp`. Handlers for real faults (`SIGSEGV` and the like) are still the kernel's, shared by all simulated processes. `ITIMER_VIRTUAL` and `ITIMER_PROF` are stray.
+
+**Evidence** (`src/tests/syssignal_test.zig`): 1,500 random sequences of 40 signal calls give the same results, handler runs, frames and masks here and in a real process on the running kernel; and scenarios of threads and processes. Of more than ninety faults planted in it and in the fixes of the two reviews, all are caught by a test but some fifteen. Most of those take out one of two checks that do the same. Three are not covered: that the limit on processes with handlers is said and does not reach the kernel, that an interrupted `connect` keeps the time it began at, and that one of several workers that ends leaves the others their handlers for real faults.
+
+**Review.** Two fresh agents, one after the other. The first found twelve things, all fixed: a futex's wait was never interrupted, nor a wait through `std.Io`; an interrupted `connect` was forgotten instead of going on; past 32 processes with handlers the calls reached the real kernel; a C library installs handlers of its own once, which the second run did not have, and those for faults stayed from one run to the next; a signal one thread had been chosen for stayed with it when it blocked it; a process's timers stopped when its node crashed; `SIGCHLD` came only to `Env.waitSignal`; a wait that began again after a signal that came to nothing had its whole time once more. Also, in revision 217's fairness: a lock that is tried by adding and taking back could go on for ever under `.pct`.
+
+The second looked at those fixes and found nine things. Fixed: a cancel that came while a handler waited was spent on the handler's wait, and the operation it was for went on; a `connect` interrupted while the answer was on its way made two connections, or failed on a bound socket; with several workers one run's handler for a fault was seen by the others and could stay after the test; a sleep through `std.Io` ended early when another thread took the signal that woke it; a new task had the mask of an ended one that had its place, and not its maker's; a spawned program did not ignore what its starter had ignored by `sigaction`; a handler's own network calls could use up a rule meant for the transfer it interrupted. The ninth was none: a child killed by a signal is reported without a core file, as on Linux where none is written.
+
+**Verified.** With revisions 215 to 219 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 218 (core: signals, and programs that are processes; plan5.md item 15)
+
+A program `std.process.spawn` started was part of the process that started it. What it left open stayed open, tasks it left ran on, and `child.kill` canceled its first task: its `defer`s ran, which `SIGTERM` does not give a program, and there was no way to test one that handles the request.
+
+- **A spawned program is a process of its own.** Its end closes its files (and their locks), sockets and pipe ends, and ends its other tasks, as `Env.spawnProcess`'s does. In system-call mode it has its own descriptor numbers and `getpid`, which is what its parent has as the child's id.
+- **Signals.** `Env.signalProcess` sends one to a program, to a process `spawnProcess` started, or to a node's own. A process catches it (`catchSignal`, then `waitSignal` or `takeSignal`), ignores it, or ends. `.STOP` and `.CONT` stop a process while the clock runs on. `child.kill` sends `TERM`, as std's does. A program hears of its child's end by `CHLD` if it catches it.
+- **Inherited files and directories** (`SpawnOptions.inherit_files`, `inherit_dirs`), a program's own streams for a child whose spawn says `.inherit`, and `start_suspended`.
+
+**Changed behaviour.** A killed program ends where it is and runs none of its `defer`s; one that never reaches a cancelation point is no longer waited for. A file a program leaves open is no leak any more. A program's child writes to the program's pipe, not nowhere, so whoever reads that pipe waits for both. Runs with spawned programs may make other decisions than before; other runs do not.
+
+**Limits.** No handler breaks into a running program: it is told of a signal where it asks. `sigaction` in system-call mode is not this. At most 16 programs run at once.
+
+**Evidence** (`src/tests/signal_test.zig`). The faults planted in it and in the fixes of the review are each caught by a test, but one that changes nothing.
+
+**Review.** A fresh agent found seven bugs, all fixed: a caught signal that came while the process was stopped woke nobody; two ending signals at a `CONT` ended the process twice, and the second end closed the next program's files; `CONT` left a pending `TSTP`; `crashAndReboot` kept what the old programs had said of signals (and which user they ran as); a crash of the body's node forgot what the body had said; a service that signalled its own node's process panicked; a task started on a stopped node ran. Also new since: a child ignores what its parent ignores, and `CHLD` reaches a program that asks for it.
+
+**Verified.** With revisions 215 to 219 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 217 (core: C11's memory model; plan5.md item 11)
+
+`tardis.atomic.Value` followed x86: a store could be seen late, and nothing else was out of order. A `.monotonic` where `.release` or `.acquire` is needed, wrong on ARM and in what a compiler may do, always passed.
+
+- **`Options.atomics = .c11`** gives the orderings the meaning C11 gives them and no more: a load may read an older value, a store may be overtaken by another thread's, `cmpxchgWeak` may fail without a reason. `.tso`, the default, is what there was, and draws what it drew.
+- **A task that waits by looking gives way.** Under the random schedule a task that spun on an atomic, or on a file, was only ever stopped by a drawn preemption. A shrunk run has none, so a failing test with such a loop hung while it was shrunk; so did a test with `preempt_ppm = 0`. After 4,096 operations in a row at which another task could have run, the next one runs now, as `.pct` has it. Seeds keep their meaning, but for a run that goes on that long: with `preempt_ppm` of about 2,000 or less (the default is 250,000), a shrunk token or an exhaustive search.
+- **`tardis.sync.Event`, `Condition`, `Semaphore` and `Queue`**: std's, with scheduling points, as `Mutex` and `RwLock` are. Code that hands work over through them is interleaved there, and is ordered under `.c11`.
+
+**The model** is RC11 (Lahav and others, 2017) without fences, run forward: each atomic keeps its last stores in order, each task how far along each it has seen, a release store what its task had seen (`src/sim/weak.zig`). A read-modify-write stands right after the store it reads, which need not be the last. Release sequences are C++20's. A simulated operation orders all tasks that make one.
+
+**Limits.** Load buffering, which ARM and C11 allow, is not produced: a load gives its value at once, and that one would depend on what has not run. An uncontended `std.Io.Mutex`, `Event`, `Semaphore` or `Queue` calls nothing and is not seen: use `tardis.sync` (docs/threads.md). Eight values of an atomic and 1,024 atomics in a run; past that an operation orders everything.
+
+**Evidence** (`src/tests/c11_test.zig`): a second implementation, which shares no code with the first, works out from RC11's axioms every outcome of a small program. The litmus tests MP, SB, LB, IRIW, CoRR and WRC, each relaxed, with release and acquire, and sequentially consistent, 2+2W and a release passed on by a read-modify-write give exactly the outcomes allowed, all of them. Random programs of two to four threads give no other outcome either: 120 in the suite, 1,500 once by hand, where 20,648 of the 23,161 allowed were seen. The faults planted in it are each caught by a test, but two that change nothing.
+
+**Review.** A fresh agent found six things. Fixed: an await of a task that had already ended ordered nothing, nor did std's events, semaphores and queues (hence the new types); an atomic on the stack of a killed task, or in a block used again, showed the old one's values; read-modify-writes and failed compare and swaps never read an old value. Corrected here: whose release sequences these are, and which seeds change.
+
+**Verified.** With revisions 215 to 219 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 216 (security: data races in an ordinary test; plan5.md item 10)
+
+The race detector saw only code built as an object of its own and reached through `extern fn`: almost no test was written so, and a race in a test's own module was never reported.
+
+- **`addRaceTest`** in `build.zig` takes the module of an ordinary test and builds it with every load and store of its own code, and of what it imports, looked at, those of the standard library too: two tasks that append to one `ArrayList` without a lock are reported. No change to Zig was needed: Zig links a sanitizer runtime of its own into a program with an instrumented module, which cannot live beside TARDIS's, but not into an object. So the whole test is an object, and TARDIS brings the program around it and the test runner.
+- **A race's report names both accesses** by source line, as does that of a bad heap access.
+- A run that uses more atomics (4,096) or tasks (128) than the detector keeps finds no race from there on; it says so now.
+
+**What had to change underneath.** In a program with any instrumented module LLVM sends the atomic operations of every module to the sanitizer's functions, also of modules built without it. TARDIS's versions of these functions used atomics themselves and called themselves without end; they are written in assembly now, on x86_64 and arm64.
+
+**Limits.** The simulator uses the standard library as well, so in such a build only memory from `env.allocator`, the tasks' stacks and globals are looked at. (On systems other than Windows and those with ELF programs, globals are not.) It is a second build of the test, by LLVM and with libc.
+
+**Evidence** (`src/sec/tests/race_test.zig`, on Windows and Linux): a counter without its lock is reported on the heap, on the stack and as a global, and with its lock or an atomic is not; tasks ordered by a queue, a group or a socket have none; two ordered by time alone have one. A separate package outside this repository, using `addRaceTest` as documented, had its planted race reported at the line. The atomics ran on x86_64, and on arm64 and riscv64 under emulation. Each of the 27 faults planted in it, and those in the fixes of the review, is caught by a test.
+
+**Review.** By an agent that did not write it, who built the examples and 41 of the library's own test files this way. It found, and this revision now has right:
+
+- A run that used too many atomics ended the process, by saying so with an atomic. 4,096 are kept now, 512 before.
+- Correct programs were reported: one that locks with `tardis.atomic.Value`; one whose task uses a stack that another task had before; one that starts again after a crash or a kill, or looks at what those left; a nemesis's `restart` that uses what the body set up; and any that frees memory with `shadow_memory` on.
+- Races were missed when a copy of a whole met a load of a part, since accesses were matched by their first byte. They are matched by the bytes they touch now.
+- A test with a C file on Windows, or one that links an object, a library or `std.http`'s client, did not build.
+- Limits that only the source named are in `docs/security.md`.
+
+Two more were found while mending these. A lock the simulator's own allocator takes looked like one of the program's and hid races between tasks whose calls allocated. And two places in memory that were in each other's way in the detector's table were so in every run, so that a race could never be found; each has four places to go now. An atomic orders only as far as its ordering says, so a value handed over by a `.monotonic` flag is reported; until now any atomic ordered.
+
+**Verified.** With revisions 215 to 219 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
+## Revision 215 (core: threads between two system calls; plan5.md item 9)
+
+In system-call mode a thread ran alone from one system call to the next. An update without its lock was never lost there, and a thread that waited for another by reading memory hung the run, with nothing said.
+
+- **`Options.thread_preempt_ppm`** has the seed stop threads between two instructions, up to `thread_preempt_instructions` after they go on. Off by default; what a seed meant it means still.
+- **A loop that waits by reading memory** lets the others run, without any option, and one that can never end is `error.Deadlock`. It is recognized by its state: its registers, its stack and all it reads are the same two rounds in a row.
+- A restartable sequence (`rseq`) that a thread is stopped in begins again at its abort handler, as the kernel has it.
+- **Fixed: a panic at the start of some programs** ("the thread-local block … is not found on this one"), possible since revision 136. The linker had left the value TARDIS looks for twice in the program's template; the block is found by the thread pointer now.
+
+**Limits.** Linux on x86_64, as threads are. It is the order one processor gives: what another may see out of order is not explored. A loop that counts its turns, or looks through more memory than some 65,000 instructions read (a wait for one of 100,000 words), is not recognized; after ten seconds of processor time the run says where it is. A program's own handler for `SIGTRAP`, when a thread raises it, sees the simulator's thread-local variables. `exhaustive` and `verify` do not stop threads between instructions.
+
+**Evidence** (`src/tests/sysstep_test.zig`): an update lost without a lock is found and none is lost under a spin lock, in both schedules; a lock-free stack breaks when its head does not count its changes, and does not when it does; threads that wait in a chain, take turns, or wait for one that sleeps all get on; the same seed stops at the same instructions. Two mistakes of the first version were found by tests written to break it: a loop that counts in memory alone was taken for one that waits, and of two threads that wake each other by memory alone neither was woken. Of 21 faults planted in it 17 are caught by a test, and the other four change no outcome: two leave out a shortcut or a precaution, one reads an address too many, and one needs a loop whose rounds differ in the processor's flags alone.
+
+**Review.** By an agent that did not write it, who compared the decoding of 254,535 instructions of three libraries with `objdump`'s and found none wrong. It found that a thread nobody joins, stopped after it had unmapped its own stack and before it had left it, crashed the process; and two limits that were not written down (a wait that looks through very much memory, and a handler for `SIGTRAP`).
+
+**Verified.** With revisions 215 to 219 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 214 (core: IPv6; plan5.md item 13)
 
 Every machine had an IPv4 address alone, and an IPv6 one was refused: what a program does on a machine with both, or with one of them broken, could not be tested.
@@ -33,7 +135,7 @@ Off, the default, an IPv6 address is refused as before and seeds mean what they 
 
 **Fixed.** On arm64 a walk of a task's stack did not end at the task's first function: the return address of that function is in a register, which held what the last switch of tasks left there. An allocator that records its callers, `std.testing.allocator` for one, then read another task's frames and crashed. riscv64 keeps the address the same way and got the same change, though it was not seen to crash there.
 
-**What ran.** The library's suite, built for `aarch64-linux-musl`, under QEMU's user emulation: 627 tests passed, 141 were skipped (system-call mode is x86_64 only) and none failed; before the fix it crashed about half way. That is an emulated processor on an x86_64 kernel: **no arm64 machine, and no Mac, has run it here**, so both stay unsupported until the workflows have passed on them. riscv64 was built and not run in full.
+**What ran.** The library's suite, built for `aarch64-linux-musl`, under QEMU's user emulation: 627 tests passed, 141 were skipped (system-call mode is x86_64 only) and none failed; before the fix it crashed about half way. That is an emulated processor on an x86_64 kernel: **no arm64 machine, and no Mac, has run it here**, so both stay unsupported until the workflows have passed on them. On riscv64 the suite reached 726 of its 796 tests before the time limit: 585 passed, the rest were skipped, none failed.
 
 **Verified.** With revisions 204 to 214 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
 

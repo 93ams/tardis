@@ -102,6 +102,27 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     sec_step.dependOn(&b.addRunArtifact(shadow_tests).step);
+    // Data races in a test's own module, built as a user's is.
+    const race_mod = b.createModule(.{
+        .root_source_file = b.path("src/sec/tests/race_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = sec_imports,
+        .link_libc = true,
+    });
+    // What a test may link: C of its own, a library, an object.
+    race_mod.addCSourceFile(.{ .file = b.path("src/sec/tests/race_link.c"), .flags = &.{"-DNAME=race_source"} });
+    inline for (.{ "race_library", "race_object" }, 0..) |name, i| {
+        const c = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        c.addCSourceFile(.{ .file = b.path("src/sec/tests/race_link.c"), .flags = &.{"-DNAME=" ++ name} });
+        if (i == 0) race_mod.linkLibrary(b.addLibrary(.{ .name = name, .root_module = c })) else race_mod.addObject(b.addObject(.{ .name = name, .root_module = c }));
+    }
+    const race_tests = addRaceTest(b, .{
+        .name = "race_test",
+        .root_module = race_mod,
+        .filters = test_filters,
+    });
+    sec_step.dependOn(&b.addRunArtifact(race_tests).step);
     test_step.dependOn(sec_step);
 
     // `zig build evidence`: the certification campaigns in certification
@@ -497,6 +518,130 @@ pub fn addInstrumentedObject(b: *std.Build, tests: *std.Build.Step.Compile, opti
     tests.root_module.addObject(object);
     tests.use_llvm = true;
     return object;
+}
+
+pub const RaceTest = struct {
+    name: []const u8 = "race-test",
+    /// The test, as for `addTest`. It imports `tardis_sec`, exports the
+    /// runtime (`comptime { tardis_sec.exportSanitizer(); }`) and turns the
+    /// detector on (`SecurityConfig.data_races`).
+    root_module: *std.Build.Module,
+    filters: []const []const u8 = &.{},
+};
+
+/// An ordinary test in which data races between tasks are found (revision
+/// 216): the loads and stores of its own module, and of every module it
+/// imports but TARDIS and those built with `sanitize_thread = false`, are
+/// reported to `tardis_sec`. From a consumer's `build.zig`:
+///
+///     const races = @import("tardis").addRaceTest(b, .{ .root_module = mod });
+///     test_step.dependOn(&b.addRunArtifact(races).step);
+///
+/// `mod` is not changed, and can be a plain test's too. Zig links its own
+/// sanitizer runtime into a program with an instrumented module, but not
+/// into an object: the test is one, and the program around it is TARDIS's.
+/// `std` is reported too, so that two tasks appending to one `ArrayList` are
+/// seen; what it does for the simulator is told apart by whose memory it is
+/// (`engine.zig`, `programs`).
+pub fn addRaceTest(b: *std.Build, options: RaceTest) *std.Build.Step.Compile {
+    const arena = b.graph.arena;
+    const root = options.root_module;
+    const std_module = b.createModule(.{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "std/std.zig"),
+        .sanitize_thread = true,
+    });
+    const graph = root.getGraph();
+    const copies = arena.alloc(*std.Build.Module, graph.modules.len) catch @panic("OOM");
+    var ours: ?*std.Build = null;
+    for (graph.modules, copies) |m, *copy| {
+        copy.* = arena.create(std.Build.Module) catch @panic("OOM");
+        copy.*.* = m.*;
+        copy.*.import_table = .empty;
+        copy.*.cached_graph = .{ .modules = &.{}, .names = &.{} };
+        if (isOurs(m)) {
+            ours = m.owner;
+            copy.*.sanitize_thread = false;
+        } else if (m.sanitize_thread == null) copy.*.sanitize_thread = true;
+    }
+    for (graph.modules, copies) |m, copy| {
+        for (m.import_table.keys(), m.import_table.values()) |name, import| {
+            const i = std.mem.indexOfScalar(*std.Build.Module, graph.modules, import).?;
+            copy.addImport(name, copies[i]);
+        }
+        if (!m.import_table.contains("std")) copy.addImport("std", std_module);
+    }
+    const tardis_b = ours orelse @panic("addRaceTest: the test's module imports neither tardis nor tardis_sec");
+    const object = b.addTest(.{
+        .name = options.name,
+        .root_module = copies[0],
+        .filters = options.filters,
+        .emit_object = true,
+        .use_llvm = true,
+        .test_runner = .{ .path = tardis_b.path("src/sec/race/runner.zig"), .mode = .simple },
+    });
+    const exe = b.addExecutable(.{
+        .name = options.name,
+        .root_module = b.createModule(.{
+            .root_source_file = tardis_b.path("src/sec/race/main.zig"),
+            .target = root.resolved_target,
+            .optimize = root.optimize,
+            // An instrumented object is built for a C library.
+            .link_libc = true,
+        }),
+        .use_llvm = true,
+    });
+    exe.root_module.addObject(object);
+    for (graph.modules, copies) |m, copy| linkRaceTest(exe, m, copy);
+    // What `std` asks for by name (`extern "crypt32"`), which an object
+    // does not hand on.
+    if (root.resolved_target.?.result.os.tag == .windows) exe.root_module.linkSystemLibrary("crypt32", .{});
+    return exe;
+}
+
+/// Moves what `copy`, a module of the instrumented object, links to the
+/// program around it: an object linked into an object is lost, or breaks
+/// it. C sources stay, and are instrumented too, but on Windows, which
+/// clang has no sanitizer for: there they are an object of their own.
+fn linkRaceTest(exe: *std.Build.Step.Compile, m: *std.Build.Module, copy: *std.Build.Module) void {
+    const b = exe.root_module.owner;
+    const arena = b.graph.arena;
+    const to = exe.root_module;
+    copy.link_objects = .empty;
+    const windows = to.resolved_target.?.result.os.tag == .windows;
+    var c_sources: ?*std.Build.Module = null;
+    for (m.link_objects.items) |o| switch (o) {
+        .static_path, .other_step, .system_lib, .win32_resource_file => to.link_objects.append(arena, o) catch @panic("OOM"),
+        .assembly_file, .c_source_file, .c_source_files => {
+            const from = if (!windows) copy else c_sources orelse blk: {
+                const c = arena.create(std.Build.Module) catch @panic("OOM");
+                c.* = m.*;
+                c.root_source_file = null;
+                c.import_table = .empty;
+                c.link_objects = .empty;
+                c.cached_graph = .{ .modules = &.{}, .names = &.{} };
+                c.resolved_target = c.resolved_target orelse to.resolved_target;
+                c.optimize = c.optimize orelse to.optimize;
+                c.sanitize_thread = false;
+                to.addObject(b.addObject(.{ .name = b.fmt("{s}-c", .{exe.name}), .root_module = c, .use_llvm = true }));
+                c_sources = c;
+                break :blk c;
+            };
+            from.link_objects.append(arena, o) catch @panic("OOM");
+        },
+    };
+    to.lib_paths.appendSlice(arena, m.lib_paths.items) catch @panic("OOM");
+    to.rpaths.appendSlice(arena, m.rpaths.items) catch @panic("OOM");
+    for (m.frameworks.keys(), m.frameworks.values()) |name, how| to.frameworks.put(arena, name, how) catch @panic("OOM");
+    if (m.link_libcpp == true) to.link_libcpp = true;
+}
+
+/// Whether a module is this package's `tardis` or `tardis_sec`, or what
+/// the first imports as its default security layer.
+fn isOurs(m: *std.Build.Module) bool {
+    const modules = &m.owner.modules;
+    const core = modules.get("tardis") orelse return false;
+    const sec = modules.get("tardis_sec") orelse return false;
+    return m == core or m == sec or core.import_table.get("tardis_sec_default") == m;
 }
 
 fn tools(

@@ -71,10 +71,12 @@ ran, no run broke a property the test stated. It does not mean more.
   identity, so a recursive mutex (owned by the thread) does not exclude a
   second task. Do not share an object behind a recursive lock (a SQLite
   connection) between tasks. Threads the code starts itself are tasks with
-  their own thread pointer (revision 97) and do not have this limit, but
-  they switch only at system calls: a thread spinning on memory hangs the
-  run unreported, and data races between threads are not explored. A
-  thread may not use `std.Io`.
+  their own thread pointer (revision 97) and do not have this limit. They
+  switch only at system calls unless `Options.thread_preempt_ppm` is set
+  (revision 215), so without it data races between threads are not
+  explored, and with it only as one processor would show them: another
+  processor's order of memory operations is not. A thread may not use
+  `std.Io`.
   A crash or the end of a run that drops a task holding a C library's
   mutex leaves it held, into the next run (C statics are the process's).
 - In system-call mode: clock reads through the vDSO are answered from

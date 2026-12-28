@@ -30,6 +30,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const syscalls = @import("syscalls.zig");
 const vdso = @import("vdso.zig");
+const sysstep = @import("sysstep.zig");
 const crash = @import("crash.zig");
 
 pub const supported = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
@@ -81,6 +82,7 @@ fn onSegv(sig: i32, info: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
         reading = false;
         if (len != 0) {
             reads += 1;
+            sysstep.called();
             const value = now.* +% reads;
             gregs[reg_rax] = value & 0xffff_ffff;
             gregs[reg_rdx] = value >> 32;

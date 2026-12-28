@@ -55,7 +55,6 @@ pub fn block() ?[]u8 {
 
 fn linuxBlock() ?[]u8 {
     const Found = struct {
-        template: []const u8 = &.{},
         memsz: usize = 0,
         at: usize = 0,
     };
@@ -65,9 +64,9 @@ fn linuxBlock() ?[]u8 {
             for (info.phdr[0..info.phnum]) |ph| {
                 if (ph.type != .TLS) continue;
                 const template = @as([*]const u8, @ptrFromInt(info.addr + ph.vaddr))[0..ph.filesz];
-                // The object whose template holds the probe, once.
-                const at = findProbe(template) orelse continue;
-                out.* = .{ .template = template, .memsz = ph.memsz, .at = at };
+                // The object whose template holds the probe.
+                const at = findProbe(template, programBlock(ph.memsz, ph.@"align")) orelse continue;
+                out.* = .{ .memsz = ph.memsz, .at = at };
                 return error.Done;
             }
         }
@@ -78,18 +77,40 @@ fn linuxBlock() ?[]u8 {
     return @as([*]u8, @ptrFromInt(lo))[0..found.memsz];
 }
 
-/// The probe's offset in `template`, if its value is there once and
-/// aligned.
-fn findProbe(template: []const u8) ?usize {
+/// The probe's offset in `template`, if its value is there and aligned.
+/// Where it is there more than once (what a linker left behind in bytes no
+/// variable has an initial value for), the one that puts the block at `lo`.
+fn findProbe(template: []const u8, lo: ?usize) ?usize {
     const needle = std.mem.asBytes(&probe_value);
+    const here = @intFromPtr(&probe);
     var at: ?usize = null;
+    var count: usize = 0;
     var i: usize = 0;
     while (std.mem.indexOfPos(u8, template, i, needle)) |k| : (i = k + 1) {
         if ((@intFromPtr(template.ptr) + k) % @alignOf(u64) != 0) continue;
-        if (at != null) return null;
+        if (lo != null and here -% k == lo.?) return k;
         at = k;
+        count += 1;
     }
-    return at;
+    return if (count == 1) at else null;
+}
+
+/// Where this thread's block of the program itself (not of a library it
+/// loaded) begins, as the ABI places it by the thread pointer.
+fn programBlock(memsz: usize, alignment: usize) ?usize {
+    const a = @max(alignment, 1);
+    return switch (builtin.cpu.arch) {
+        .x86_64 => asm ("movq %%fs:0, %[tp]"
+            : [tp] "=r" (-> usize),
+        ) - std.mem.alignForward(usize, memsz, a),
+        .aarch64 => asm ("mrs %[tp], tpidr_el0"
+            : [tp] "=r" (-> usize),
+        ) + std.mem.alignForward(usize, 16, a),
+        .riscv64 => asm ("mv %[tp], tp"
+            : [tp] "=r" (-> usize),
+        ),
+        else => null,
+    };
 }
 
 fn windowsBlock() ?[]u8 {
@@ -153,6 +174,7 @@ pub fn length(rs: []const Range) usize {
 
 /// The variables' values on this thread, into `out` (`length` bytes).
 pub fn snapshot(rs: []const Range, out: []u8) void {
+    if (rs.len == 0) return;
     const c: Copies = .{ .ranges = rs, .len = length(rs), .base = thisBase() };
     c.save(out);
 }
@@ -247,7 +269,12 @@ pub const Copies = struct {
 threadlocal var test_counter: u32 = 7;
 var test_plain: u32 = 0;
 
+/// Bytes that hold the probe's value a second time, as a linker's leftovers
+/// do.
+threadlocal var second: u64 = probe_value;
+
 test "a thread-local variable is found in the block, a plain one is not" {
+    try std.testing.expectEqual(probe_value, second);
     if (!supported or builtin.single_threaded) return error.SkipZigTest;
     const b = block() orelse return error.TestUnexpectedResult;
     const p = @intFromPtr(&test_counter);

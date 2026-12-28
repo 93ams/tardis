@@ -804,7 +804,7 @@ fn create(gpa: std.mem.Allocator, params: seam.Params) error{OutOfMemory}!*anyop
     errdefer e.untrusted.deinit(gpa);
     if (e.param(.shadow) != 0) e.shadow_memory = try shadow.Shadow.init(gpa);
     errdefer if (e.shadow_memory) |*m| m.deinit(gpa);
-    if (e.param(.data_races) & 1 != 0) e.race_detector = try datarace.Detector.init(gpa);
+    if (e.param(.data_races) & 1 != 0) e.race_detector = try datarace.Detector.init(gpa, std_instrumented);
     e.reset(0);
     return e;
 }
@@ -1198,27 +1198,47 @@ pub fn spectreLoad(addr: usize, value: u64) void {
 /// Instrumented code is about to read or write `len` bytes at `addr`
 /// (`shadow.zig`): checked against the heap's shadow and for a data
 /// race, whichever the run has.
-pub fn shadowAccess(addr: usize, len: usize, write: bool) void {
+/// `site`: where in the code, for the report.
+pub fn shadowAccess(addr: usize, len: usize, write: bool, site: usize) void {
     const e = checking orelse return;
     // A copy or a fill of no bytes touches nothing.
     if (len == 0) return;
-    heapAccess(e, addr, len, write);
-    raceAccess(e, addr, len, write);
+    heapAccess(e, addr, len, write, site);
+    raceAccess(e, addr, len, write, site);
 }
 
-/// What an atomic operation does to the ordering of tasks (§4.5).
-pub const AtomicOp = enum { load, store, read_modify_write };
-
 /// Instrumented code is about to perform an atomic operation on `len`
-/// bytes at `addr`. Checked against the heap's shadow; never a data
-/// race, and a point that orders the tasks using it.
-pub fn atomicAccess(addr: usize, len: usize, op: AtomicOp) void {
+/// bytes at `addr`. Checked against the heap's shadow; never a data race.
+pub fn atomicAccess(addr: usize, len: usize, write: bool, site: usize) void {
     const e = checking orelse return;
-    heapAccess(e, addr, len, op != .load);
+    heapAccess(e, addr, len, write, site);
+}
+
+/// ... and has performed it, no other task having run between: a point
+/// that orders the tasks using it, as far as its ordering says.
+pub fn atomicOrder(addr: usize, acquires: bool, releases: bool) void {
+    const e = checking orelse return;
     const d = &(e.race_detector orelse return);
-    const task = tardis.Sim.activeOrNull().?.current;
-    if (op != .store) d.acquire(task, addr);
-    if (op != .load) d.release(task, addr);
+    const s = tardis.Sim.activeOrNull().?;
+    // A lock the simulator takes for itself orders nothing of the program.
+    if (s.switching or s.own_work > 0) return;
+    const task = s.current;
+    if (acquires) d.acquire(task, addr);
+    if (releases) d.release(task, addr);
+    if (d.blind) noteBlind();
+}
+
+/// Not an atomic: in an instrumented build that would come back here.
+threadlocal var blind_noted = false;
+
+/// A run used more places to order its tasks by than are kept: said once,
+/// since such a run finds no race and looks like one without any.
+fn noteBlind() void {
+    if (blind_noted) return;
+    const s = tardis.Sim.activeOrNull() orelse return;
+    if (!s.config.report) return;
+    blind_noted = true;
+    std.debug.print("tardis: data races: a run used more than {d} atomics and futures, or {d} tasks: from there on races in it are not looked for (seed=0x{x})\n", .{ datarace.syncs_max, datarace.tasks_max, s.seed });
 }
 
 /// Instrumented code took (`held`) or dropped a lock-shaped atomic at
@@ -1239,6 +1259,10 @@ pub fn atomicLock(addr: usize, held: bool) void {
 
 fn onTaskSync(ctx: *anyopaque, op: seam.TaskSync, a: usize, b: usize) void {
     const d = &(engineOf(ctx).race_detector orelse return);
+    defer if (d.blind) noteBlind();
+    if (op == .spawn) if (tardis.Sim.activeOrNull()) |s| {
+        d.stacks = .{ .base = @intFromPtr(s.stacks.mem.ptr), .len = s.stacks.mem.len, .slot = s.stacks.slot_bytes };
+    };
     switch (op) {
         .spawn => d.spawn(a, b),
         .wake => d.wake(a, b),
@@ -1247,25 +1271,45 @@ fn onTaskSync(ctx: *anyopaque, op: seam.TaskSync, a: usize, b: usize) void {
     }
 }
 
-/// An access of up to this many bytes is checked for races at its first
-/// byte (accesses are matched by start address, `datarace.zig`); a longer
-/// one, a copy or a fill, also at every eighth byte after it, up to
-/// `race_range_max`.
-const race_range_bytes = 16;
-const race_range_max = 4096;
+/// The standard library reports its loads and stores too (`addRaceTest`).
+/// It works for the simulator as well as for the program, and the
+/// simulator's tables are no concern of the program's tasks.
+pub const std_instrumented = @hasDecl(@import("root"), "tardis_std_instrumented");
 
-fn raceAccess(e: *Engine, addr: usize, len: usize, write: bool) void {
+/// Whether `addr` is the program's: on a simulated heap, on a task's
+/// stack, or a global.
+fn programs(d: *const datarace.Detector, s: *tardis.Sim, addr: usize) bool {
+    if (addr -% @intFromPtr(s.stacks.mem.ptr) < s.stacks.mem.len) return true;
+    if (inImage(addr)) return true;
+    return d.onHeap(addr);
+}
+
+/// Whether `addr` is in the program's own file as it was loaded.
+fn inImage(addr: usize) bool {
+    if (builtin.os.tag == .windows) {
+        const base = @intFromPtr(&struct {
+            extern const __ImageBase: u8;
+        }.__ImageBase);
+        const header = base + @as(*align(1) const u32, @ptrFromInt(base + 0x3c)).*;
+        return addr -% base < @as(*align(1) const u32, @ptrFromInt(header + 24 + 56)).*; // SizeOfImage
+    }
+    if (builtin.object_format != .elf) return false;
+    const ends = struct {
+        extern const __executable_start: u8;
+        extern const _end: u8;
+    };
+    return addr >= @intFromPtr(&ends.__executable_start) and addr < @intFromPtr(&ends._end);
+}
+
+fn raceAccess(e: *Engine, addr: usize, len: usize, write: bool, site: usize) void {
     const d = &(e.race_detector orelse return);
     const s = tardis.Sim.activeOrNull().?;
+    if (std_instrumented and (s.switching or s.own_work > 0 or !programs(d, s, addr))) return;
     const node: u8 = @intCast(s.currentNode());
-    var found: ?datarace.Race = d.access(s.current, node, addr, write);
-    if (len > race_range_bytes) {
-        var at: usize = 8;
-        while (at < @min(len, race_range_max)) : (at += 8) {
-            if (d.access(s.current, node, addr + at, write)) |r| found = found orelse r;
-        }
-    }
-    const r = found orelse return;
+    const r = d.access(s.current, node, addr, len, write, site) orelse {
+        if (d.blind) noteBlind();
+        return;
+    };
     for (e.findingsSlice()) |f| if (f.kind == .data_race) return;
     e.report(.{
         .cwe = 362,
@@ -1278,11 +1322,20 @@ fn raceAccess(e: *Engine, addr: usize, len: usize, write: bool) void {
         .at_ns = s.now_ns,
     });
     s.securityFailed(362, "data_race");
+    s.securityAt(.{
+        .{ .what = if (write) "a store, by one task" else "a load, by one task", .address = site },
+        .{ .what = if (r.other_write) "a store, by another before it" else "a load, by another before it", .address = r.other_site },
+    });
 }
 
 /// The first bad access of a run is its finding, and fails it.
-fn heapAccess(e: *Engine, addr: usize, len: usize, write: bool) void {
+fn heapAccess(e: *Engine, addr: usize, len: usize, write: bool, site: usize) void {
     const m = &(e.shadow_memory orelse return);
+    if (std_instrumented) {
+        // The heap itself looks at guards and freed blocks, through `std`.
+        const s = tardis.Sim.activeOrNull().?;
+        if (s.switching or s.own_work > 0) return;
+    }
     m.accesses += 1;
     const hit = m.check(addr, len) orelse return;
     const s = tardis.Sim.activeOrNull().?;
@@ -1303,6 +1356,7 @@ fn heapAccess(e: *Engine, addr: usize, len: usize, write: bool) void {
         .at_ns = s.now_ns,
     });
     s.securityFailed(kind.cwe(), @tagName(kind));
+    s.securityAt(.{ .{ .what = if (write) "a store" else "a load", .address = site }, .{} });
 }
 
 /// A security-critical comparison's result, possibly inverted: one

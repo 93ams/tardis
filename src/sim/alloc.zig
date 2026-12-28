@@ -68,6 +68,11 @@ pub const Live = struct {
 /// can unwind a task's stack. Elsewhere only the allocator's caller.
 const unwind_stacks = builtin.os.tag == .linux and std.debug.sys_can_stack_trace;
 
+/// What the heap does itself, through `std`, is no access of the program's
+/// (`Sim.ownWork`).
+const Sim = @import("Sim.zig");
+const ownWork = Sim.ownWork;
+
 const Quarantined = struct { ptr: [*]u8, len: usize, alignment: Alignment };
 
 /// A bit for each process of each node.
@@ -162,6 +167,8 @@ pub const SutAllocator = struct {
     /// first changed one); before the heap is wiped.
     pub fn checkQuarantine(s: *SutAllocator) void {
         if (!s.filling()) return;
+        const own = ownWork();
+        defer own.end();
         for (s.quarantine[0..s.quarantine_len]) |q| {
             if (s.checkFill(q)) return;
         }
@@ -176,6 +183,8 @@ pub const SutAllocator = struct {
     }
 
     pub fn reset(s: *SutAllocator) void {
+        const own = ownWork();
+        defer own.end();
         _ = s.arena.reset(.retain_capacity);
         s.live.clearRetainingCapacity();
         s.track_lost = 0;
@@ -322,6 +331,8 @@ pub const SutAllocator = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
         const s: *SutAllocator = @ptrCast(@alignCast(ctx));
+        const own = ownWork();
+        defer own.end();
         if (s.shouldFail(len)) return null;
         const p = s.arena.allocator().rawAlloc(len + redzone_bytes, alignment, ret_addr) orelse return null;
         writeGuard(p, len);
@@ -331,11 +342,14 @@ pub const SutAllocator = struct {
         if (s.watch_mask != 0) s.updateWatches();
         if (s.tracking) s.trackAlloc(p, len, ret_addr);
         s.secAlloc(p[0..len]);
+        if (Sim.activeOrNull()) |sim| sim.weakForget(p[0..len]);
         return p;
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
         const s: *SutAllocator = @ptrCast(@alignCast(ctx));
+        const own = ownWork();
+        defer own.end();
         if (new_len > memory.len and s.live_bytes + (new_len - memory.len) > s.budget_bytes) return false;
         const block = memory.ptr[0 .. memory.len + redzone_bytes];
         if (!s.arena.allocator().rawResize(block, alignment, new_len + redzone_bytes, ret_addr)) return false;
@@ -345,6 +359,8 @@ pub const SutAllocator = struct {
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const s: *SutAllocator = @ptrCast(@alignCast(ctx));
+        const own = ownWork();
+        defer own.end();
         if (new_len > memory.len and s.live_bytes + (new_len - memory.len) > s.budget_bytes) return null;
         const block = memory.ptr[0 .. memory.len + redzone_bytes];
         const p = s.arena.allocator().rawRemap(block, alignment, new_len + redzone_bytes, ret_addr) orelse return null;
@@ -366,7 +382,10 @@ pub const SutAllocator = struct {
         // The dropped tail past the new guard: filled, not checked (the
         // arena may give it to the next allocation).
         if (new_len + redzone_bytes < memory.len and s.filling()) @memset(memory[new_len + redzone_bytes ..], freed_fill);
-        if (new_len > memory.len) s.secAlloc(memory.ptr[memory.len..new_len]);
+        if (new_len > memory.len) {
+            s.secAlloc(memory.ptr[memory.len..new_len]);
+            if (Sim.activeOrNull()) |sim| sim.weakForget(memory.ptr[memory.len..new_len]);
+        }
         writeGuard(memory.ptr, new_len);
         // The guard now stands inside what was just dropped: an empty
         // allocation at the new end says where.
@@ -375,6 +394,8 @@ pub const SutAllocator = struct {
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void {
         const s: *SutAllocator = @ptrCast(@alignCast(ctx));
+        const own = ownWork();
+        defer own.end();
         std.debug.assert(s.live_count > 0);
         s.secFree(memory);
         if (s.filling()) @memset(memory, freed_fill);

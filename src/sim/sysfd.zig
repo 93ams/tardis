@@ -18,8 +18,8 @@
 //!   page together fill it before it holds 64 KiB. A write of up to 4096
 //!   bytes is all or nothing; a larger one may be short when
 //!   non-blocking. A read of an empty pipe with no writer
-//!   returns 0; a write with no reader fails with `EPIPE` (no `SIGPIPE`:
-//!   signals are not modelled).
+//!   returns 0; a write with no reader fails with `EPIPE` and
+//!   raises `SIGPIPE` (`syssignal.zig`).
 //! - `eventfd`, `eventfd2` (`EFD_SEMAPHORE`, `EFD_NONBLOCK`,
 //!   `EFD_CLOEXEC`).
 //! - `timerfd_create` (`CLOCK_REALTIME`, `CLOCK_MONOTONIC`,
@@ -54,9 +54,8 @@
 //!   `SO_TYPE`, `SO_DOMAIN`, `SO_SNDBUF`, `SO_RCVBUF`. An end closed
 //!   with bytes unread gives the other `ECONNRESET`, once, as Linux's
 //!   (revision 198). Divergences: a `writev` or `sendmsg` of more than 4096 bytes waits
-//!   up to `SO_SNDTIMEO` for each buffer, where Linux's waits once; no
-//!   `SIGPIPE` is
-//!   raised; and a task that writes more than 64 KiB before anyone reads
+//!   up to `SO_SNDTIMEO` for each buffer, where Linux's waits once; and
+//!   a task that writes more than 64 KiB before anyone reads
 //!   waits here where on Linux it would wait only past about 208 KiB.
 //! - `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`,
 //!   `epoll_pwait`, `epoll_pwait2`, over sockets, pipes, pairs, eventfds
@@ -165,6 +164,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const sysemu = @import("sysemu.zig");
+const syssignal = @import("syssignal.zig");
 const sysnet = @import("sysnet.zig");
 const vfs_mod = @import("../model/vfs.zig");
 const syscalls = @import("syscalls.zig");
@@ -186,7 +186,7 @@ const pipe_atomic_bytes = 4096;
 /// (fresh, bound or listening). Connected, it is a `pair`.
 /// `text`: one of the `/proc` files the simulation answers (revision 160),
 /// opened for reading (`openText`).
-const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text };
+const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text, signalfd };
 
 const Slot = struct {
     kind: Kind = .free,
@@ -195,7 +195,7 @@ const Slot = struct {
     nonblock: bool = false,
     /// `EFD_SEMAPHORE`: a read takes 1.
     semaphore: bool = false,
-    /// Index into `pipes`, `counters` or `epolls`. For one of a pair of
+    /// Index into `pipes`, `counters`, `epolls` or `signal_sets`. For one of a pair of
     /// sockets, the pipe it reads.
     object: u8 = 0,
     /// For one of a pair of sockets: the pipe it writes.
@@ -501,7 +501,7 @@ const Counter = struct {
 };
 
 /// A timerfd's timer, and how many descriptors it has.
-const Timer = struct {
+pub const Timer = struct {
     holders: u8 = 0,
     /// The next expiry, as a time on the timer's clock (what
     /// `clock_gettime` of it gives, drift and steps included); null while
@@ -525,7 +525,7 @@ const Timer = struct {
     }
 
     /// Counts the expiries up to its clock's `now`, and returns `now`.
-    fn settle(t: *Timer, s: *Sim) i128 {
+    pub fn settle(t: *Timer, s: *Sim) i128 {
         const now = t.clockNow(s);
         const next = t.next orelse return now;
         if (now < next) return now;
@@ -548,7 +548,7 @@ const Timer = struct {
     /// When it next expires, in the simulator's time: its clock runs at
     /// its node's pace (`Sim.globalDelta`, as a sleep's does). Null while
     /// disarmed. Its clock reads `clock_now` now.
-    fn due(t: *const Timer, s: *Sim, clock_now: i128) ?u64 {
+    pub fn due(t: *const Timer, s: *Sim, clock_now: i128) ?u64 {
         const next = t.next orelse return null;
         return s.now_ns +| s.globalDelta(next - clock_now);
     }
@@ -584,6 +584,15 @@ threadlocal var slots: [slots_max]Slot = @splat(.{});
 threadlocal var pipes: [pipes_max]Pipe = @splat(.{});
 threadlocal var counters: [slots_max]Counter = @splat(.{});
 threadlocal var timers: [slots_max]Timer = @splat(.{});
+/// A signalfd's signals, and how many descriptors it has.
+const SignalSet = struct { holders: u8 = 0, mask: u64 = 0 };
+threadlocal var signal_sets: [slots_max]SignalSet = @splat(.{});
+threadlocal var signal_sets_used: u32 = 0;
+
+/// Whether there is a descriptor signals are read from.
+pub fn signalfds() bool {
+    return signal_sets_used > 0;
+}
 threadlocal var unixes: [unix_max]UnixSock = @splat(.{});
 /// Names handed out by `bind` with no name asked for.
 threadlocal var autobinds: u32 = 0;
@@ -765,6 +774,11 @@ fn release(index: usize) void {
             }
         },
         .text => texts[slot.object].holders -= 1,
+        .signalfd => {
+            const x = &signal_sets[slot.object];
+            x.holders -= 1;
+            if (x.holders == 0) signal_sets_used -= 1;
+        },
     }
     slot.* = .{};
     forget(fdOf(index));
@@ -846,6 +860,13 @@ fn wait(s: *Sim, deadline: ?u64) bool {
 
 pub const Direction = enum { recv, send };
 
+/// Whether a pair's or a Unix-domain socket's reads or writes end by
+/// themselves after a time.
+pub fn hasTimeout(fd: i32, direction: Direction) bool {
+    const slot = slotOf(fd) orelse return false;
+    return (if (direction == .recv) slot.recv_timeout else slot.send_timeout) != null;
+}
+
 /// The timeout a `setsockopt` or `getsockopt` names, if it names one:
 /// `SO_RCVTIMEO` or `SO_SNDTIMEO`, by the old numbers or the 64-bit ones
 /// (the same `struct timeval` on x86_64).
@@ -905,9 +926,10 @@ pub fn deadlineOf(s: *const Sim, timeout: ?u64) ?u64 {
 
 /// The simulator's time when `ns` have passed on the current node's
 /// clock, which runs at its own pace under clock drift (`Sim.globalDelta`,
-/// as a sleep's): a timeout ends when the program's clock says it has.
+/// as a sleep's): a timeout ends when the program's clock says it has. A
+/// call made again after a signal has what was left.
 pub fn after(s: *const Sim, ns: u64) u64 {
-    return s.now_ns +| s.globalDelta(ns);
+    return syssignal.waitsUntil(s, s.now_ns +| s.globalDelta(ns));
 }
 
 /// The earlier of two deadlines, either of which may be none.
@@ -934,6 +956,8 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         283 => return timerfdCreate(s, @truncate(a[0]), @truncate(a[1])),
         213 => return if (@as(i32, @bitCast(@as(u32, @truncate(a[0])))) <= 0) fail(.INVAL) else epollCreate(s, 0),
         291 => return epollCreate(s, @truncate(a[0])),
+        282 => return signalfd(s, @bitCast(@as(u32, @truncate(a[0]))), a[1], a[2], 0),
+        289 => return signalfd(s, @bitCast(@as(u32, @truncate(a[0]))), a[1], a[2], @truncate(a[3])),
         53 => return socketpair(s, @truncate(a[0]), @truncate(a[1]), @truncate(a[2]), a[3]),
         else => {},
     }
@@ -950,7 +974,8 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     const slot = slotOf(fd) orelse return fail(.BADF);
     return switch (number) {
         233 => epollCtl(s, slot, @truncate(a[1]), @bitCast(@as(u32, @truncate(a[2]))), a[3]),
-        232, 281 => epollWait(s, slot, a[1], a[2], msDeadline(s, a[3])),
+        232 => epollWait(s, slot, a[1], a[2], msDeadline(s, a[3])),
+        281 => syssignal.under(s, a[4], a[5]) orelse epollWait(s, slot, a[1], a[2], msDeadline(s, a[3])),
         441 => blk: {
             var deadline: ?u64 = null;
             if (a[3] != 0) {
@@ -958,7 +983,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
                 if (ts[0] < 0 or ts[1] < 0 or ts[1] >= std.time.ns_per_s) break :blk fail(.INVAL);
                 deadline = after(s, @as(u64, @intCast(ts[0])) *| std.time.ns_per_s +| @as(u64, @intCast(ts[1])));
             }
-            break :blk epollWait(s, slot, a[1], a[2], deadline);
+            break :blk syssignal.under(s, a[4], a[5]) orelse epollWait(s, slot, a[1], a[2], deadline);
         },
         286 => timerfdSettime(s, slot, @truncate(a[1]), a[2], a[3]),
         287 => timerfdGettime(s, slot, a[1]),
@@ -981,7 +1006,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         8 => switch (slot.kind) {
             .text => textSeek(slot, @bitCast(a[1]), @truncate(a[2])),
             // Linux's `noop_llseek`: it stays at 0.
-            .eventfd, .timerfd, .epoll => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
+            .eventfd, .timerfd, .epoll, .signalfd => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
             else => fail(.SPIPE),
         },
         17 => if (slot.kind == .text) blk: {
@@ -1041,7 +1066,7 @@ fn flock(s: *Sim, slot: *Slot, op: u32) u64 {
     const kind = op & ~@as(u32, lock_nb);
     const inode: ?u32 = switch (slot.kind) {
         .pipe_read, .pipe_write => pipes[slot.object].serial,
-        .eventfd, .timerfd, .epoll => 0,
+        .eventfd, .timerfd, .epoll, .signalfd => 0,
         // A socket: no other open file shares its inode. A `/proc` file:
         // procfs's inode is shared by every open, not modelled.
         .pair, .unix, .text => null,
@@ -1441,7 +1466,12 @@ fn fifoWriteOf(s: *Sim, slot: *Slot, iov: []const Iovec) u64 {
         done = odd;
     }
     while (done < all) {
-        if (p.readers == 0) return partial(done, .PIPE);
+        if (p.readers == 0) {
+            // A pipe says so also when part was written (`EPIPE` alone is
+            // `sysemu.emulate`'s to raise).
+            if (done > 0) syssignal.brokenPipe(s);
+            return partial(done, .PIPE);
+        }
         if (p.pagesFull()) {
             // Linux wakes who watches the reading end even for a write that
             // found no room: an edge.
@@ -2209,7 +2239,7 @@ fn timerfdCreate(s: *Sim, clock: u32, flags: u32) ?u64 {
 }
 
 /// A `struct timespec`'s nanoseconds, or null for one Linux refuses.
-fn specNs(sec: i64, nsec: i64) ?u64 {
+pub fn specNs(sec: i64, nsec: i64) ?u64 {
     if (sec < 0 or nsec < 0 or nsec >= std.time.ns_per_s) return null;
     return @as(u64, @intCast(sec)) *| std.time.ns_per_s +| @as(u64, @intCast(nsec));
 }
@@ -2217,7 +2247,7 @@ fn specNs(sec: i64, nsec: i64) ?u64 {
 /// Writes a timer's `struct itimerspec`: its interval, and the time on
 /// its clock to its next expiry (0 while disarmed). Its clock reads
 /// `clock_now`, which `settle` gave.
-fn writeSpec(t: *const Timer, clock_now: i128, out_ptr: u64) void {
+pub fn writeSpec(t: *const Timer, clock_now: i128, out_ptr: u64) void {
     const left: u64 = if (t.next) |next| @intCast(@min(next - clock_now, std.math.maxInt(i64))) else 0;
     const out: *align(1) [4]i64 = @ptrFromInt(out_ptr);
     out.* = .{
@@ -2277,6 +2307,77 @@ fn timerRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
     return 8;
 }
 
+const signalfd_bytes = 128;
+
+/// `signalfd4`: a new descriptor, or (`fd` not -1) other signals for one.
+fn signalfd(s: *Sim, fd: i32, mask_ptr: u64, size: u64, flags: u32) ?u64 {
+    if (size != 8) return fail(.INVAL);
+    if (mask_ptr == 0) return fail(.FAULT);
+    if (flags & ~@as(u32, o_nonblock | o_cloexec) != 0) return fail(.INVAL);
+    const mask = @as(*align(1) const u64, @ptrFromInt(mask_ptr)).* & ~@as(u64, 1 << 8 | 1 << 18); // not KILL, not STOP
+    if (fd != -1) {
+        if (!isFd(fd)) return switch (sysemu.descriptorKind(s, fd)) {
+            .real => null,
+            .closed => fail(.BADF),
+            .file, .pollable => fail(.INVAL),
+        };
+        const slot = slotOf(fd) orelse return fail(.BADF);
+        if (slot.kind != .signalfd) return fail(.INVAL);
+        signal_sets[slot.object].mask = mask;
+        s.wakeNetwork();
+        return @as(u32, @bitCast(fd));
+    }
+    const index = for (&signal_sets, 0..) |*x, n| {
+        if (x.holders == 0) break n;
+    } else {
+        s.limitHit(.sys_descriptors, s.currentNode());
+        return fail(.MFILE);
+    };
+    const i = take(s, .signalfd) orelse return fail(.MFILE);
+    slots[i].object = @intCast(index);
+    slots[i].nonblock = flags & o_nonblock != 0;
+    signal_sets[index] = .{ .holders = 1, .mask = mask };
+    signal_sets_used += 1;
+    return @intCast(fdOf(i));
+}
+
+/// A read: each signal of the set that waits for the reader's thread or
+/// process, as a `struct signalfd_siginfo`; it waits for the first.
+fn signalRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
+    if (buf.len < signalfd_bytes) return fail(.INVAL);
+    const gen = slot.gen;
+    var done: usize = 0;
+    while (done + signalfd_bytes <= buf.len) {
+        const info = syssignal.takeFrom(s, signal_sets[slot.object].mask) orelse {
+            if (done > 0) break;
+            if (slot.nonblock) return fail(.AGAIN);
+            if (!wait(s, null)) return fail(.INTR);
+            if (slot.gen != gen) return fail(.BADF);
+            continue;
+        };
+        const out = buf[done..][0..signalfd_bytes];
+        @memset(out, 0);
+        std.mem.writeInt(i32, out[0..4], info.signo, .little);
+        std.mem.writeInt(i32, out[4..8], info.errno, .little);
+        std.mem.writeInt(i32, out[8..12], info.code, .little);
+        const value: u32 = @truncate(info.value);
+        if (info.code == -2) { // SI_TIMER
+            std.mem.writeInt(i32, out[24..28], info.pid, .little);
+            std.mem.writeInt(u32, out[32..36], info.uid, .little);
+        } else {
+            std.mem.writeInt(i32, out[12..16], info.pid, .little);
+            std.mem.writeInt(u32, out[16..20], info.uid, .little);
+        }
+        // How a child ended, or what was sent along.
+        if (info.signo == 17 and info.code > 0) std.mem.writeInt(u32, out[40..44], value, .little) else if (info.code < 0 and info.code != -6) {
+            std.mem.writeInt(u32, out[44..48], value, .little);
+            std.mem.writeInt(u64, out[48..56], info.value, .little);
+        }
+        done += signalfd_bytes;
+    }
+    return done;
+}
+
 /// When, in the simulator's time, the next armed timer of the run that
 /// is not yet due expires: a wait for readiness (`poll`, `epoll_wait`)
 /// wakes then.
@@ -2308,6 +2409,7 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
         .pair => pipeRead(s, slot, buf, .{ .dontwait = dontwait }),
         .eventfd => eventRead(s, slot, buf),
         .timerfd => timerRead(s, slot, buf),
+        .signalfd => signalRead(s, slot, buf),
         .unix => fail(.INVAL), // not connected
         .pipe_write => fail(.BADF),
         .epoll => fail(.INVAL),
@@ -2322,7 +2424,7 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
         .pair => pairWrite(s, slot, buf, dontwait),
         .eventfd => eventWrite(s, slot, buf),
         .pipe_read, .text => fail(.BADF),
-        .epoll, .timerfd => fail(.INVAL),
+        .epoll, .timerfd, .signalfd => fail(.INVAL),
         .unix => fail(.NOTCONN),
         .free => unreachable,
     };
@@ -2339,7 +2441,7 @@ const Iovec = extern struct { base: u64, len: u64 };
 fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: enum { read, write }, dontwait: bool) u64 {
     // What cannot be read or written at all says so before its vectors
     // are looked at.
-    if (slot.kind == .epoll or (slot.kind == .timerfd and direction == .write)) return fail(.INVAL);
+    if (slot.kind == .epoll or ((slot.kind == .timerfd or slot.kind == .signalfd) and direction == .write)) return fail(.INVAL);
     if (slot.kind == if (direction == .read) Kind.pipe_write else .pipe_read) return fail(.BADF);
     if (count > 1024) return fail(.INVAL);
     if (count > 0 and iov_ptr == 0) return fail(.FAULT);
@@ -2368,6 +2470,20 @@ fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: e
         var taken: ?*Rights = null;
         const rc = readVectors(s, slot, iov_ptr, count, .{ .dontwait = dontwait }, &taken);
         if (taken) |r| dropRights(s, r);
+        return rc;
+    }
+    if (direction == .read and slot.kind == .signalfd) {
+        var all: u64 = 0;
+        for (iov) |v| all +|= v.len;
+        var infos: [16 * signalfd_bytes]u8 = undefined;
+        const rc = read(s, slot, infos[0..@min(all, infos.len)], dontwait);
+        if (@as(i64, @bitCast(rc)) < 0) return rc;
+        var at: usize = 0;
+        for (iov) |v| {
+            const n = @min(v.len, rc - at);
+            if (n > 0) @memcpy(@as([*]u8, @ptrFromInt(v.base))[0..n], infos[at..][0..n]);
+            at += n;
+        }
         return rc;
     }
     // A counter's or a timer's 8 bytes go over the vectors as they come,
@@ -2454,6 +2570,7 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
         .unix => unixes[from.object].holders += 1,
         .epoll => epolls[from.object].holders += 1,
         .text => texts[from.object].holders += 1,
+        .signalfd => signal_sets[from.object].holders += 1,
     }
     return @intCast(fdOf(i));
 }
@@ -2609,6 +2726,9 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
         // the call a stray before asking.
         .epoll => m |= poll_nval,
         .text => m |= poll_in | rdnorm | poll_out | wrnorm, // a regular file's
+        .signalfd => if (syssignal.readable(s, signal_sets[slot.object].mask)) {
+            m |= poll_in;
+        },
     }
     return m;
 }
@@ -2742,6 +2862,11 @@ fn epollWait(s: *Sim, slot: *Slot, events_ptr: u64, max_events: u64, deadline: ?
         }
         if (n > 0) return n;
         if (deadline) |d| if (s.now_ns >= d) return 0;
+        // Past its time it does not look at signals, unlike `poll`.
+        if (syssignal.interrupts(s)) {
+            s.setSignaled();
+            return fail(.INTR);
+        }
         // Wake for the next network event too, a delivery due later, and
         // for the next timer to expire.
         var until = deadline;

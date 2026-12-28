@@ -39,6 +39,15 @@ pub const RunQueue = struct {
         q.count -= 1;
     }
 
+    /// The first task after `id`, going round: another one if there is.
+    pub fn after(q: *const RunQueue, id: TaskId) TaskId {
+        var i: usize = id;
+        while (true) {
+            i = if (i + 1 == q.words.len * 64) 0 else i + 1;
+            if (q.words[i / 64] >> @intCast(i % 64) & 1 == 1) return @intCast(i);
+        }
+    }
+
     /// Returns the `rank`-th member in ascending id order.
     pub fn pickNth(q: *const RunQueue, rank: u64) TaskId {
         assert(rank < q.count);

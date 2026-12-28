@@ -3515,7 +3515,8 @@ fn reviewedDescriptors(env: *Env) !void {
     const all: u64 = ~@as(u64, 0);
     _ = try ok(sys(.rt_sigprocmask, 2, @intFromPtr(&all), 0, 8));
     _ = try ok(sys(.rt_sigprocmask, 2, 0, @intFromPtr(&old), 8));
-    try testing.expectEqual(all, old);
+    // `KILL` and `STOP` cannot be blocked.
+    try testing.expectEqual(all & ~@as(u64, 1 << 8 | 1 << 18), old);
     const none: u64 = 0;
     _ = try ok(sys(.rt_sigprocmask, 2, @intFromPtr(&none), 0, 8));
 }
@@ -3779,8 +3780,7 @@ fn reportsItsNumber(tid: *std.atomic.Value(i32)) void {
     sleepsMs(50);
 }
 
-/// A signal to another simulated thread is not emulated: the run fails,
-/// and the signal is not dropped in silence.
+/// Another simulated thread is there to be signaled.
 fn threadSignalsAnother(env: *Env) !void {
     _ = env;
     var tid: std.atomic.Value(i32) = .init(0);
@@ -3790,7 +3790,7 @@ fn threadSignalsAnother(env: *Env) !void {
     const sender = try std.Thread.spawn(.{}, signalsAnother, .{ &tid, &result });
     sender.join();
     target.join();
-    try testing.expectEqual(errOf(.NOSYS), result);
+    try testing.expectEqual(@as(isize, 0), result);
 }
 
 fn raisesInThread(signal: usize, result: *isize) void {
@@ -3799,14 +3799,25 @@ fn raisesInThread(signal: usize, result: *isize) void {
     result.* = sys(.tgkill, pid, tid, signal, 0);
 }
 
-fn neverRuns(_: i32) callconv(.c) void {}
+var usr1_ran: u32 = 0;
+
+fn countsUsr1(_: i32) callconv(.c) void {
+    usr1_ran += 1;
+}
+
+fn returnsFromHandler() callconv(.naked) noreturn {
+    asm volatile (
+        \\ movl $15, %%eax
+        \\ syscall
+    );
+}
 
 const sigusr1 = 10;
 
 /// Sets what SIGUSR1 does, as the kernel's `struct sigaction` has it: 0
 /// the default, 1 ignored, else a handler.
 fn setUsr1(handler: usize) !void {
-    const action = [4]usize{ handler, 0, 0, 0 };
+    const action = [4]usize{ handler, 0x04000000, @intFromPtr(&returnsFromHandler), 0 }; // SA_RESTORER
     _ = try ok(sys(.rt_sigaction, sigusr1, @intFromPtr(&action), 0, @sizeOf(usize)));
 }
 
@@ -3822,17 +3833,18 @@ fn threadRaisesIgnored(env: *Env) !void {
     try testing.expectEqual(@as(isize, 0), result);
 }
 
-/// A thread raises a signal the program catches: its handler would run
-/// outside the simulation, so the signal is not raised and the run fails
-/// (until revision 105 it ran there, and nothing said so).
+/// A thread raises a signal the program catches: its handler has run when
+/// the call returns (`syssignal_test.zig` has the rest).
 fn threadRaisesCaught(env: *Env) !void {
     _ = env;
-    try setUsr1(@intFromPtr(&neverRuns));
+    usr1_ran = 0;
+    try setUsr1(@intFromPtr(&countsUsr1));
     defer setUsr1(0) catch {};
     var result: isize = -1;
     const t = try std.Thread.spawn(.{}, raisesInThread, .{ sigusr1, &result });
     t.join();
-    try testing.expectEqual(errOf(.NOSYS), result);
+    try testing.expectEqual(@as(isize, 0), result);
+    try testing.expectEqual(1, usr1_ran);
 }
 
 fn threadSelfSignal(env: *Env) !void {
@@ -3853,12 +3865,12 @@ fn threadSelfSignal(env: *Env) !void {
     try testing.expectEqual(@as(isize, 0), first[3]);
 }
 
-test "system-call mode: a thread's signal to itself reaches the thread it runs on" {
+test "system-call mode: a thread signals itself and others" {
     if (!supported or !tardis.syscallModeAvailable() or !tardis.syscallThreadsAvailable()) return error.SkipZigTest;
     try tardis.check(gpa, threadSelfSignal, .{ .iterations = 20, .mode = .syscalls });
-    try testing.expectError(error.StraySyscall, tardis.check(gpa, threadSignalsAnother, .{ .iterations = 1, .mode = .syscalls, .report = false }));
+    try tardis.check(gpa, threadSignalsAnother, .{ .iterations = 5, .mode = .syscalls });
     try tardis.check(gpa, threadRaisesIgnored, .{ .iterations = 5, .mode = .syscalls });
-    try testing.expectError(error.StraySyscall, tardis.check(gpa, threadRaisesCaught, .{ .iterations = 1, .mode = .syscalls, .report = false }));
+    try tardis.check(gpa, threadRaisesCaught, .{ .iterations = 5, .mode = .syscalls });
 }
 
 fn threadCrash(env: *Env) !void {
@@ -3920,7 +3932,7 @@ fn signalsElsewhere(_: *Env) !void {
     };
 }
 
-test "system-call mode: a signal to this process or the calling thread reaches the kernel, as a crash's abort needs; one aimed elsewhere is a stray" {
+test "system-call mode: a signal to this process or the calling thread is sent; one aimed elsewhere finds nobody, and is a stray where calls are only trapped" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
     // std's `raise`, and musl's, signal the thread with `tkill`, glibc's
     // with `tgkill`: `abort` after a panic or a stack overflow inside a
@@ -3931,12 +3943,11 @@ test "system-call mode: a signal to this process or the calling thread reaches t
     // every process the user has: the code under test cannot reach them.
     for (std.enums.values(Elsewhere)) |e| {
         signal_target = e;
-        tardis.check(gpa, signalsElsewhere, .{ .iterations = 1, .mode = .syscalls, .report = false }) catch |err| {
-            try testing.expectEqual(error.StraySyscall, err);
-            continue;
-        };
-        std.debug.print("not a stray: {t}\n", .{e});
-        return error.TestUnexpectedResult;
+        try tardis.check(gpa, signalsElsewhere, .{ .iterations = 1, .mode = .syscalls });
+        try testing.expectEqual(switch (e) {
+            .kill_group, .kill_itself_with_a_signal => 0,
+            else => errOf(.SRCH),
+        }, @as(isize, @bitCast(signal_result)));
     }
     // Trapped only, with no emulator: strays are made there, but not
     // these. The run fails, and the signal is not sent.
@@ -5420,7 +5431,7 @@ fn pselectsUnderMask(env: *Env) !void {
     const mask: u64 = 0;
     const data: [2]u64 = .{ @intFromPtr(&mask), 8 };
     var ts: [2]i64 = .{ 0, 1000 };
-    _ = sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), @intFromPtr(&data));
+    try testing.expectEqual(@as(isize, 0), sys6(.pselect6, 0, 0, 0, 0, @intFromPtr(&ts), @intFromPtr(&data)));
 }
 
 /// A set the program sized for more than `FD_SETSIZE`: Linux looks no
@@ -5440,11 +5451,12 @@ test "system-call mode: a select past the process's table does not look past it"
     try tardis.check(gpa, selectsPastSetSize, .{ .iterations = 1, .mode = .syscalls });
 }
 
-test "system-call mode: a select on the test's standard input, waiting forever on nothing, or under a signal mask is still a stray call" {
+test "system-call mode: a select on the test's standard input is still a stray call; one that waits for a signal alone waits" {
     if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
-    inline for (.{ selectsDescriptor, selectsForever, pselectsUnderMask }) |body| {
-        try testing.expectError(error.StraySyscall, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
+    inline for (.{ selectsDescriptor, selectsForever }, .{ error.StraySyscall, error.Deadlock }) |body, err| {
+        try testing.expectError(err, tardis.check(gpa, body, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
     }
+    try tardis.check(gpa, pselectsUnderMask, .{ .iterations = 1, .mode = .syscalls });
 }
 
 // --- slow links and slow nodes (revision 210) ---------------------------------------

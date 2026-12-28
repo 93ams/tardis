@@ -87,6 +87,8 @@ pub const peer = @import("check/peer.zig");
 const oracle = @import("check/oracle.zig");
 const forkserver = @import("sim/forkserver.zig");
 const syscalls = @import("sim/syscalls.zig");
+const sysstep = @import("sim/sysstep.zig");
+const syssignal = @import("sim/syssignal.zig");
 const tsc = @import("sim/tsc.zig");
 const vdso = @import("sim/vdso.zig");
 const sysemu = @import("sim/sysemu.zig");
@@ -160,6 +162,7 @@ pub const net = @import("model/net.zig");
 /// Atomics that the simulator schedules around, with store buffers for
 /// weak orderings (`sim/atomic.zig`).
 pub const atomic = @import("sim/atomic.zig");
+const signal_mod = @import("sim/signal.zig");
 /// Locks with scheduling points, and `sync.point` (`sim/sync.zig`,
 /// revision 187). Experimental (docs/stability.md).
 pub const sync = @import("sim/sync.zig");
@@ -214,8 +217,13 @@ pub const DrawClass = decide.DrawClass;
 pub const Generator = fuzz.Generator;
 pub const NodeId = net.NodeId;
 
-/// A process `Env.spawnProcess` started: its node, and its number there
-/// (from 1; the node's own process is 0). Experimental (docs/stability.md).
+/// A signal, by Linux's names and numbers (`Env.signalProcess`).
+/// Experimental (docs/stability.md).
+pub const Signal = signal_mod.Signal;
+
+/// A process: its node, and its number there. From 1 for one
+/// `Env.spawnProcess` started; the node's own is 0; a program
+/// `std.process.spawn` started has one of its own (`Env.processOf`). Experimental (docs/stability.md).
 pub const ProcessId = struct {
     node: NodeId,
     number: u8,
@@ -390,8 +398,9 @@ pub const Calls = struct {
     /// simulation answers itself never reaches the rule (`getuid`,
     /// `getpid` and the like), nor does one a run makes without leaving
     /// the simulation, which still goes to the kernel (memory: `brk`,
-    /// `mprotect`, `munmap`, `madvise`, an anonymous `mmap`; signals:
-    /// `rt_sigaction`; `exit_group`, `prctl`): the rule is then never
+    /// `mprotect`, `munmap`, `madvise`, an anonymous `mmap`;
+    /// `exit_group`, `prctl`), nor the signal calls (`rt_sigaction` and
+    /// the like, `sim/syssignal.zig`): the rule is then never
     /// used, and nothing says so. Nor do the harness's own calls. For a
     /// call a rule answers, the real kernel is never asked. A later answer
     /// for a number replaces the earlier one. Not portable: a panic
@@ -796,6 +805,33 @@ pub const Options = struct {
     /// its threads are simulated tasks, one running at a time, whatever
     /// the count. Experimental (docs/stability.md).
     processors: u8 = 1,
+    /// Probability that a thread of the code under test (system-call mode)
+    /// is stopped between two instructions, decided each time it goes on
+    /// after a system call and after such a stop. What another thread does
+    /// then falls in the middle of what this one did to shared memory: a
+    /// critical section without its lock, a lock-free structure that is
+    /// not. Off (0), a thread runs from one system call to the next alone.
+    /// The body, and tasks of `env`, are never stopped so. Slow: each
+    /// instruction before a stop costs about a microsecond. A replay stops
+    /// at the same instruction as long as the program runs the same ones: a
+    /// library that keeps something from run to run (an allocator's cache)
+    /// may need `prime`. Join every thread, also when the body fails: one
+    /// stopped inside a lock of the process (`std.testing.allocator`'s) and
+    /// then left keeps it for ever. `exhaustive` and `verify` do not. Experimental
+    /// (docs/stability.md).
+    thread_preempt_ppm: Ppm = 0,
+    /// The most instructions before such a stop; how many is drawn, few as
+    /// often as many (each power of two as likely as the next).
+    thread_preempt_instructions: u32 = 10_000,
+    /// The memory model of `tardis.atomic.Value`: `.tso`, x86's, or
+    /// `.c11`, what C11's orderings allow and x86 does not show (ARM does):
+    /// a flag stored with `.release` and read with `.monotonic` no longer
+    /// says that what was stored before it is seen. Use the types of
+    /// `tardis.sync` with it: an uncontended `std.Io.Mutex`, `Event` or
+    /// `Queue` is not seen by the simulator, and would seem to order
+    /// nothing. Experimental
+    /// (docs/stability.md).
+    atomics: atomic.Model = .tso,
     /// Run the body once before any run that counts, and throw that run
     /// away: its result, its trace and whatever it prints. For code with
     /// state it sets up once in the life of the process and cannot reset
@@ -1182,6 +1218,9 @@ fn simConfig(o: Options) Sim.Config {
         .trap_syscalls = o.mode == .syscalls or (o.trap_syscalls orelse trapSyscallsFromEnv()),
         .emulate_syscalls = o.mode == .syscalls,
         .processors = o.processors,
+        .thread_preempt_ppm = o.thread_preempt_ppm,
+        .thread_preempt_instructions = o.thread_preempt_instructions,
+        .atomics = o.atomics,
         .prime = o.prime,
         .virtual_tsc = o.virtual_tsc,
         .poison_freed = o.poison_freed,
@@ -1263,6 +1302,42 @@ pub const Process = struct {
     /// signal (`.{ .signal = .KILL }` on POSIX), stopped, or unknown. The
     /// parent's `wait` returns it and the returned code is not seen.
     term: ?std.process.Child.Term = null,
+    /// What its parent handed it beside the streams
+    /// (`SpawnOptions.inherit_files`, `inherit_dirs`): the parent's own
+    /// open files, with one position for both, as on Linux. Its exit lets
+    /// go of them. At most 16 together (`error.SystemResources`).
+    inherited_files: []const std.Io.File = &.{},
+    inherited_dirs: []const std.Io.Dir = &.{},
+
+    /// From now on `signal` is noted instead of ending the program:
+    /// `waitSignal` or `takeSignal` give it. Revision 218. Experimental
+    /// (docs/stability.md).
+    pub fn catchSignal(p: *const Process, signal: Signal) void {
+        _ = p;
+        signal_mod.catches(Sim.active(), signal);
+    }
+
+    /// From now on `signal` does nothing to the program. Experimental
+    /// (docs/stability.md).
+    pub fn ignoreSignal(p: *const Process, signal: Signal) void {
+        _ = p;
+        signal_mod.ignores(Sim.active(), signal);
+    }
+
+    /// Waits for a signal the program catches. For a program that works
+    /// while it waits, a task of its own does this and tells the others.
+    /// Experimental (docs/stability.md).
+    pub fn waitSignal(p: *const Process) std.Io.Cancelable!Signal {
+        _ = p;
+        return signal_mod.wait(Sim.active());
+    }
+
+    /// A signal the program caught and has not been given yet, or null.
+    /// Experimental (docs/stability.md).
+    pub fn takeSignal(p: *const Process) ?Signal {
+        _ = p;
+        return signal_mod.take(Sim.active());
+    }
 
     /// The value of the environment variable `name`, compared as written.
     pub fn getEnv(p: *const Process, name: []const u8) ?[]const u8 {
@@ -1857,8 +1932,8 @@ pub const Env = struct {
     /// task returns, it exits: what it left open is closed, its locks with
     /// it, and files, directories, sockets and pipe ends opened through
     /// `env.io` too, in any mode, wherever their handles were kept. A task
-    /// it starts with `spawnOn` on another node, or a program
-    /// it runs, belongs to that node's own process. Up to 15 per node in a
+    /// it starts with `spawnOn` on another node belongs to that node's own
+    /// process, and a program it runs is one of its own. Up to 15 per node in a
     /// run (`error.TooManyProcesses`); ids are not reused.
     /// Experimental (docs/stability.md).
     pub fn spawnProcess(env: *Env, node: NodeId, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !ProcessId {
@@ -1905,6 +1980,53 @@ pub const Env = struct {
         env.sim.killProcess(process.node, process.number);
     }
 
+    /// Sends `signal` to `process`, as `kill(2)` does (revision 218). Unless
+    /// the process catches it (`catchSignal`, `Process.catchSignal`) or
+    /// ignores it, most end it, as `killProcess` does and with the same
+    /// left behind; `.STOP` and `.TSTP` stop it where it is until a
+    /// `.CONT`: its clock runs on, its connections stay, it answers
+    /// nothing, as a program that is paged out or being debugged. Sent to
+    /// a node's own process (number 0), one that nothing there catches is
+    /// a crash of that node's programs (`crashNode` with
+    /// `.process_crash`); to the body's own it is a panic. False if there
+    /// is no such process any more. Experimental (docs/stability.md).
+    pub fn signalProcess(env: *Env, process: ProcessId, signal: Signal) bool {
+        return signal_mod.send(env.sim, process.node, process.number, signal);
+    }
+
+    /// The process a `std.process.spawn` started, to signal or to kill it;
+    /// null once it was waited for, or its node crashed. Experimental
+    /// (docs/stability.md).
+    pub fn processOf(env: *Env, child: *const std.process.Child) ?ProcessId {
+        const p = env.sim.processOf(child) orelse return null;
+        return .{ .node = p.node, .number = p.proc };
+    }
+
+    /// As `Process.catchSignal`, for the process of the calling task: one
+    /// `spawnProcess` started, or a node's own, which all that `spawnOn`
+    /// runs there share. Experimental (docs/stability.md).
+    pub fn catchSignal(env: *Env, signal: Signal) void {
+        signal_mod.catches(env.sim, signal);
+    }
+
+    /// As `Process.ignoreSignal`, for the process of the calling task.
+    /// Experimental (docs/stability.md).
+    pub fn ignoreSignal(env: *Env, signal: Signal) void {
+        signal_mod.ignores(env.sim, signal);
+    }
+
+    /// As `Process.waitSignal`, for the process of the calling task.
+    /// Experimental (docs/stability.md).
+    pub fn waitSignal(env: *Env) std.Io.Cancelable!Signal {
+        return signal_mod.wait(env.sim);
+    }
+
+    /// As `Process.takeSignal`, for the process of the calling task.
+    /// Experimental (docs/stability.md).
+    pub fn takeSignal(env: *Env) ?Signal {
+        return signal_mod.take(env.sim);
+    }
+
     /// Whether `process` is alive: a task or thread of it still running, or
     /// its exit still to close what it had open.
     pub fn processAlive(env: *const Env, process: ProcessId) bool {
@@ -1945,6 +2067,13 @@ pub const Env = struct {
                     .stdout = view.stdout,
                     .stderr = view.stderr,
                 };
+                var files: [Sim.proc_given_max]std.Io.File = undefined;
+                var dirs: [Sim.proc_given_max]std.Io.Dir = undefined;
+                for (view.given[0..view.given_files], files[0..view.given_files]) |v, *f| f.* = Sim.fileOf(v);
+                const dir_count = view.given.len - view.given_files;
+                for (view.given[view.given_files..], dirs[0..dir_count]) |v, *d| d.* = .{ .handle = Sim.fileOf(v).handle };
+                p.inherited_files = files[0..view.given_files];
+                p.inherited_dirs = dirs[0..dir_count];
                 var failed: ?anyerror = null;
                 const code: u8 = function(&p) catch |err| blk: {
                     failed = err;
@@ -2261,7 +2390,7 @@ fn nemesisExtra(env: *Env, n: Nemesis, what: Nemesis.Extra) !void {
                 const p: ProcessId = .{ .node = @intCast(node), .number = @intCast(number) };
                 if (len == alive.len or !env.processAlive(p)) continue;
                 // It could not be replaced.
-                if (if (n.process_killed != null) s.procs_next[node] >= Sim.procs_per_node else !canStartAgain(s, @intCast(node), 1)) continue;
+                if (if (n.process_killed != null) s.procs_next[node] >= Sim.procs_started_max else !canStartAgain(s, @intCast(node), 1)) continue;
                 alive[len] = p;
                 len += 1;
             };
@@ -2294,11 +2423,13 @@ fn crashRecovery(env: *Env, n: Nemesis, node: NodeId) !void {
 /// a service on `node` `times` times more: half of the processes a node may
 /// start are left to the test, for its own upgrades.
 fn canStartAgain(s: *const Sim, node: NodeId, times: u8) bool {
-    return s.services == null or s.procs_next[node] + times <= Sim.procs_per_node / 2 + 1;
+    return s.services == null or s.procs_next[node] + times <= Sim.procs_started_max / 2 + 1;
 }
 
 /// After the nemesis crashed `node`: the test's own way, or its cluster's.
 fn startAgain(env: *Env, n: Nemesis, node: NodeId) !void {
+    const with = env.sim.withBody();
+    defer with.end();
     if (n.restart) |r| try r(env, node) else if (env.sim.services) |c| try c.f(c.ctx, node, null);
 }
 
@@ -2667,6 +2798,10 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     // What ran since its last draw, before the end's checks run.
     if (s.edge_watch) |w| w.end(@intCast(s.domain_log.?.len));
     const stray = if (trapping) syscalls.end() else null;
+    if (syscalls.supported and emulator != null) {
+        sysstep.reset();
+        syssignal.restoreActions();
+    }
     const vdso_lifted = vdso_trapped and vdso.end();
     if (virtual_counter) _ = tsc.end();
     s.endRunChecks();
@@ -2701,7 +2836,11 @@ fn runOnce(s: *Sim, comptime body: fn (*Env) anyerror!void, seed: u64, persona: 
     } else |_| {}
     if (result) |_| {
         if (leak_check) result = expectNoLeaksExcluding(s, r.control);
-    } else |_| {}
+    } else |err| if (err == error.SecurityViolation and s.config.report) for (&s.security_places) |*place| {
+        if (place.address == 0) continue;
+        std.debug.print("tardis: {s}, at:\n", .{place.what});
+        std.debug.dumpStackTrace(&.{ .return_addresses = @as(*[1]usize, &place.address), .skipped = .none });
+    };
     const hash = s.trace.hash;
     // Fold the outcome in so a different error is a different trace.
     const outcome_word: u64 = if (result) |_| 0 else |err| @intFromError(err);
@@ -5798,6 +5937,8 @@ fn exhaustiveSim(gpa: Allocator, options: Options) !*Sim {
     // What is enumerated is the random schedule's choice at each point;
     // priorities drawn from a million values would all be benign.
     config.schedule = .random;
+    // After how many instructions a thread stops is not enumerated either.
+    config.thread_preempt_ppm = 0;
     const s = try Sim.create(gpa, config);
     applySetup(s, options);
     s.config.report = false;
@@ -6733,6 +6874,7 @@ test {
     _ = @import("tests/liveness_test.zig");
     _ = @import("tests/pct_test.zig");
     _ = @import("tests/weak_test.zig");
+    _ = @import("tests/c11_test.zig");
     _ = @import("tests/syscall_test.zig");
     _ = @import("tests/sysmode_test.zig");
     _ = @import("tests/sysnet_diff_test.zig");
@@ -6744,6 +6886,8 @@ test {
     _ = @import("tests/corpus_test.zig");
     _ = @import("tests/diff_net_test.zig");
     _ = @import("tests/process_test.zig");
+    _ = @import("tests/signal_test.zig");
+    _ = @import("tests/syssignal_test.zig");
     _ = @import("tests/kill_test.zig");
     _ = @import("tests/open_lock_test.zig");
     _ = @import("tests/disk_damage_test.zig");
@@ -6786,6 +6930,8 @@ test {
     _ = @import("tests/link_shape_test.zig");
     _ = @import("tests/cluster_test.zig");
     _ = @import("tests/ip6_test.zig");
+    _ = @import("tests/sysstep_test.zig");
+    _ = @import("sim/x86mem.zig");
     _ = @import("tests/sysnet_diff6_test.zig");
     _ = @import("tests/parallel_test.zig");
     _ = @import("tests/fork_test.zig");

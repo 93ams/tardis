@@ -38,6 +38,9 @@ const builtin = @import("builtin");
 pub const supported = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
 const linux = std.os.linux;
+const Sim = @import("Sim.zig");
+const sysstep = @import("sysstep.zig");
+const syssignal = @import("syssignal.zig");
 
 const allow: u8 = 0;
 const block: u8 = 1;
@@ -203,17 +206,18 @@ const Reg = enum(usize) { r8 = 0, r9 = 1, r10 = 2, rdi = 8, rsi = 9, rdx = 12, r
 /// The harness's own calls that system-call mode offers to the emulator
 /// first. A futex is the code under test's lock, and a real wait would
 /// stop every fiber (`sysemu.futex`). A signal mask is a task's, and one
-/// given to the kernel could block the trap itself. With threads
-/// (`systhread.zig`): a thread's exit, its number, its alternate stack and
-/// the unmapping of its own stack, and a signal it sends itself.
+/// given to the kernel could block the trap itself; its handlers and what
+/// it sends are the simulation's too (`syssignal.zig`). With threads
+/// (`systhread.zig`): a thread's exit, its number and the unmapping of its
+/// own stack.
 fn emulatorFirst(number: u64) bool {
     return switch (number) {
-        202, 14 => true,
+        202, 13, 14, 62, 131, 200, 234 => true,
         // On a standard descriptor: the program may have closed it or put
         // another in its place (`sysemu.zig`, numbers). The emulator
         // leaves it alone otherwise, and it is the test's own output.
         1, 20, 5, 16, 262 => true,
-        60, 186, 131, 11, 200, 234 => thread_calls,
+        60, 186, 11 => thread_calls,
         39 => process_calls,
         else => false,
     };
@@ -221,9 +225,15 @@ fn emulatorFirst(number: u64) bool {
 
 fn onSigsys(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
     selector = allow;
+    sysstep.called();
     const gregs: [*]u64 = @ptrFromInt(@intFromPtr(context.?) + gregs_offset);
     const number = gregs[@backingInt(Reg.rax)];
     const a = gregs[@backingInt(Reg.rdi)];
+    if (number == 15 and emulator != null) if (Sim.activeOrNull()) |s| if (syssignal.sigreturn(s, gregs)) {
+        if (thread_calls) sysstep.goesOn(s, gregs);
+        @atomicStore(u8, &selector, block, .seq_cst);
+        return;
+    };
     // A file mapping is not the allocator's `mmap`: with the emulator on,
     // every descriptor number a run has is the simulation's (`sysemu.zig`,
     // numbers), and the kernel has no such file.
@@ -245,6 +255,10 @@ fn onSigsys(_: i32, _: ?*anyopaque, context: ?*anyopaque) callconv(.c) void {
             const answer = emulate(number, &args);
             if (answer) |value| if (value != refused) {
                 gregs[@backingInt(Reg.rax)] = value;
+                if (Sim.activeOrNull()) |s| {
+                    syssignal.returns(s, gregs, .{ .number = number, .a = &args });
+                    if (thread_calls) sysstep.goesOn(s, gregs);
+                }
                 @atomicStore(u8, &selector, block, .seq_cst);
                 return;
             };
@@ -430,12 +444,17 @@ pub fn rawUntrapped(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64)
 /// emulated call and so never switches fibers: the selector is the fiber's
 /// again before another task runs. `inner` must outlive it.
 ///
+/// It is also the simulator's own work (`Sim.ownWork`), in a program built
+/// for the race detector on every system: the allocator's lock, taken for
+/// something the simulator keeps, would order the tasks in whose calls it
+/// did so, and hide their races.
+///
 /// Locks the code under test itself shares across workers (an allocator
 /// it uses directly, such as `std.testing.allocator`, or a C library's)
 /// are the code's: their futex calls are emulated, and with several
 /// workers they can hang the same way (revision 165's limit).
 pub fn untrappedAllocator(inner: *const std.mem.Allocator) std.mem.Allocator {
-    if (!supported) return inner.*;
+    if (!supported and !@hasDecl(@import("root"), "tardis_std_instrumented")) return inner.*;
     return .{ .ptr = @constCast(inner), .vtable = &untrapped_vtable };
 }
 
@@ -453,31 +472,43 @@ const Untrapped = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
+    const At = struct {
+        saved: u8,
+        own: Sim.OwnWork,
+
+        fn leave(at: At) void {
+            at.own.end();
+            if (supported) @atomicStore(u8, &selector, at.saved, .seq_cst);
+        }
+    };
+
+    fn enter() At {
+        const saved = if (supported) selector else 0;
+        if (supported) @atomicStore(u8, &selector, allow, .seq_cst);
+        return .{ .saved = saved, .own = Sim.ownWork() };
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
-        const saved = selector;
-        @atomicStore(u8, &selector, allow, .seq_cst);
-        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        const at = enter();
+        defer at.leave();
         return of(ctx).rawAlloc(len, alignment, ra);
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {
-        const saved = selector;
-        @atomicStore(u8, &selector, allow, .seq_cst);
-        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        const at = enter();
+        defer at.leave();
         return of(ctx).rawResize(memory, alignment, new_len, ra);
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const saved = selector;
-        @atomicStore(u8, &selector, allow, .seq_cst);
-        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        const at = enter();
+        defer at.leave();
         return of(ctx).rawRemap(memory, alignment, new_len, ra);
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
-        const saved = selector;
-        @atomicStore(u8, &selector, allow, .seq_cst);
-        defer @atomicStore(u8, &selector, saved, .seq_cst);
+        const at = enter();
+        defer at.leave();
         of(ctx).rawFree(memory, alignment, ra);
     }
 };
@@ -649,6 +680,7 @@ pub fn enterUser(entry: *const anyopaque) noreturn {
     asm volatile (
         \\ movq 120(%%rdi), %%rsp
         \\ pushq 128(%%rdi)
+        \\ pushq 136(%%rdi)
         \\ movq 0(%%rdi), %%r8
         \\ movq 8(%%rdi), %%r9
         \\ movq 16(%%rdi), %%r10
@@ -662,9 +694,45 @@ pub fn enterUser(entry: *const anyopaque) noreturn {
         \\ movq 96(%%rdi), %%rdx
         \\ movq 64(%%rdi), %%rdi
         \\ xorl %%eax, %%eax
+        \\ popfq
         \\ retq
         :
         : [entry] "{rdi}" (entry),
+    );
+    unreachable;
+}
+
+/// Calls `f(context)` on the stack that ends at `top`, for good.
+pub fn fromStack(f: *const fn (context: *anyopaque) callconv(.c) noreturn, context: *anyopaque, top: usize) noreturn {
+    if (!supported) unreachable;
+    asm volatile (
+        \\ movq %%rax, %%rsp
+        \\ xorl %%ebp, %%ebp
+        \\ callq *%%rcx
+        :
+        : [top] "{rax}" (top),
+          [f] "{rcx}" (f),
+          [context] "{rdi}" (context),
+    );
+    unreachable;
+}
+
+/// Leaves a signal handler for good: the thread goes on with what
+/// `context` (a `struct ucontext`) holds, as the code under test, on the
+/// thread pointer `fs` if it is not 0.
+pub fn resumeFrom(context: *const anyopaque, fs: usize) noreturn {
+    if (!supported) unreachable;
+    const code = base_code.load(.acquire);
+    @atomicStore(u8, &selector, block, .seq_cst);
+    // No thread-local state from here on, nor a call of the kernel but the
+    // one the trap lets through.
+    if (fs != 0) writeBase(code, write_fs, fs);
+    asm volatile (
+        \\ movq %%rax, %%rsp
+        \\ jmpq *%%rcx
+        :
+        : [context] "{rax}" (context),
+          [restorer] "{rcx}" (&restorer),
     );
     unreachable;
 }
@@ -744,6 +812,7 @@ pub fn end() ?Stray {
 /// caller is the code under test of a system-call-mode run; otherwise
 /// (the harness, another thread) from the kernel.
 pub fn answerFromVdso(number: u64, args: *const [6]u64) u64 {
+    sysstep.called();
     const saved = selector;
     @atomicStore(u8, &selector, allow, .seq_cst);
     defer @atomicStore(u8, &selector, saved, .seq_cst);
@@ -789,6 +858,18 @@ pub inline fn untrap() u8 {
 
 pub inline fn selectorRestore(value: u8) void {
     if (supported) @atomicStore(u8, &selector, value, .seq_cst);
+}
+
+/// The real thread's own thread pointer.
+pub fn homeBase() usize {
+    return fs_home;
+}
+
+/// Whether the running fiber is in the code under test of a system-call
+/// mode run: a signal that comes now did not interrupt the simulator's
+/// handler.
+pub inline fn inProgram() bool {
+    return supported and active and emulator != null and selector == block;
 }
 
 /// Whether a fiber parked with this selector is inside an emulated

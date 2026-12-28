@@ -148,9 +148,11 @@ the owner of a recursive mutex are per thread, as on a real machine. Two
 `tardis.syscallThreadsAvailable()` is false. What to know:
 
 - A thread may make system calls. It may not use `env.io` or `env.dir`.
-- Threads switch only at system calls. One that waits for another by
-  spinning on memory, with no system call in the loop, hangs the run, and
-  nothing reports it.
+- Between two system calls a thread runs alone, unless
+  `Options.thread_preempt_ppm` is set: then the seed stops threads between
+  two instructions too, and a library's own data races can show. One that
+  waits for another by spinning on memory lets the others run
+  ([threads.md](threads.md)).
 - A thread's calls are answered on the thread's own stack. If the library
   makes threads with small stacks (musl's default is 128 KiB), give them
   more.

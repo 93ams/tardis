@@ -54,6 +54,7 @@
 //!   loses an earlier one, which checking keys apart would accept.
 
 const std = @import("std");
+const Sim = @import("../sim/Sim.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const decide = @import("../sim/decide.zig");
@@ -207,6 +208,8 @@ pub fn History(comptime M: type) type {
         /// operation id. A `crash` of `node` while the operation is pending
         /// cuts it off. Revision 193. Experimental (docs/stability.md).
         pub fn invokeOn(h: *Self, node: u32, client: u32, input: M.Input) !usize {
+            const own = Sim.ownWork();
+            defer own.end();
             try h.ops.ensureUnusedCapacity(h.gpa, 1);
             h.clock += 1;
             const id = h.ops.items.len;
@@ -218,6 +221,8 @@ pub fn History(comptime M: type) type {
 
         /// Records that operation `id` completed with `output`.
         pub fn ok(h: *Self, id: usize, output: M.Output) void {
+            const own = Sim.ownWork();
+            defer own.end();
             const op = &h.ops.items[id];
             assert(op.status == .pending);
             h.clock += 1;
@@ -234,6 +239,8 @@ pub fn History(comptime M: type) type {
         /// as a failed `write` or `fsync` (the data may still reach the
         /// disk) or a timeout, is not this: leave such an operation pending.
         pub fn failed(h: *Self, id: usize) void {
+            const own = Sim.ownWork();
+            defer own.end();
             const op = &h.ops.items[id];
             assert(op.status == .pending);
             op.ret_ns = h.stamp(.failed, id, 0);
@@ -249,6 +256,8 @@ pub fn History(comptime M: type) type {
         /// of its node then cuts it off. Revision 193.
         /// Experimental (docs/stability.md).
         pub fn indefinite(h: *Self, id: usize) void {
+            const own = Sim.ownWork();
+            defer own.end();
             const op = &h.ops.items[id];
             assert(op.status == .pending);
             h.clock += 1;
@@ -266,6 +275,8 @@ pub fn History(comptime M: type) type {
         /// Revision 193. Experimental (docs/stability.md).
         pub fn crash(h: *Self, node: u32) !void {
             if (comptime !@hasDecl(M, "crash")) @compileError("lin: History.crash needs a model with fn crash(state: State, node: u32, i: u32) ?State");
+            const own = Sim.ownWork();
+            defer own.end();
             try h.crashes.ensureUnusedCapacity(h.gpa, 1);
             h.clock += 1;
             const ns = h.stamp(.crash, h.crashes.items.len, node);

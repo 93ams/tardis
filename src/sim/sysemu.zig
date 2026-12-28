@@ -132,6 +132,7 @@ const sysnet = @import("sysnet.zig");
 const sysfd = @import("sysfd.zig");
 const syscalls = @import("syscalls.zig");
 const systhread = @import("systhread.zig");
+const syssignal = @import("syssignal.zig");
 
 /// Set in every simulated descriptor.
 pub const fd_bit: u32 = 0x4000_0000;
@@ -610,7 +611,7 @@ fn descriptorArgs(number: u64) u8 {
     return switch (number) {
         0, 1, 3, 5, 8, 16, 17, 18, 19, 20, 32, 72, 73, 74, 75, 77, 91, 93, 217, 295, 296 => 0b1,
         42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288, 299, 307 => 0b1,
-        232, 281, 441, 286, 287 => 0b1,
+        232, 281, 441, 286, 287, 282, 289 => 0b1,
         233 => 0b101, // epoll_ctl
         257, 262, 263, 258, 267, 269, 439, 332, 260, 268, 452 => 0b1, // relative to a directory
         264, 316, 265 => 0b101, // renameat, renameat2, linkat
@@ -664,7 +665,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             .unknown => {
                 // A number below zero is no descriptor (`AT_FDCWD` is a
                 // directory to be relative to, and -1 a mapping's "none").
-                if (i == 0 and n < 0 and !relative(number)) return fail(.BADF);
+                if (i == 0 and n < 0 and !relative(number) and number != 282 and number != 289) return fail(.BADF);
             },
         }
     }
@@ -690,6 +691,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     // is looked at before its number, as Linux's `dup` does.
     const makes: u2 = switch (number) {
         2, 85, 257, 41, 43, 288, 284, 290, 283, 213, 291 => 1,
+        282, 289 => if (fdOf(a[0]) == -1) 1 else 0,
         32 => if (first_look == .internal) 1 else 0,
         72 => if (dupfd and first_look == .internal) 1 else 0,
         22, 293, 53 => 2,
@@ -716,6 +718,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     };
     if (@as(i64, @bitCast(rc)) < 0) return rc;
     return switch (number) {
+        282, 289 => if (fdOf(a[0]) == -1) give(s, @bitCast(@as(u32, @truncate(rc))), 0) else a[0],
         2, 85, 257, 41, 43, 288, 32, 284, 290, 283, 213, 291 => give(s, @bitCast(@as(u32, @truncate(rc))), 0),
         72 => if (dupfd) give(s, @bitCast(@as(u32, @truncate(rc))), @intCast(a[2])) else rc,
         22, 293 => givePair(s, a[0], rc),
@@ -838,12 +841,12 @@ fn pollDeadline(s: *Sim, timeout_ms: u64) ?u64 {
     return sysfd.after(s, @as(u64, @intCast(ms)) * std.time.ns_per_ms);
 }
 
-fn ppoll(s: *Sim, fds_ptr: u64, nfds: u64, ts_ptr: u64) ?u64 {
-    if (ts_ptr == 0) return poll(s, fds_ptr, nfds, null);
+fn ppoll(s: *Sim, fds_ptr: u64, nfds: u64, ts_ptr: u64, mask_ptr: u64, mask_bytes: u64) ?u64 {
+    if (ts_ptr == 0) return syssignal.under(s, mask_ptr, mask_bytes) orelse poll(s, fds_ptr, nfds, null);
     const ts: *align(1) const [2]i64 = @ptrFromInt(ts_ptr);
     if (ts[0] < 0 or ts[1] < 0 or ts[1] >= std.time.ns_per_s) return fail(.INVAL);
     const ns = @as(u64, @intCast(ts[0])) *| std.time.ns_per_s +| @as(u64, @intCast(ts[1]));
-    return poll(s, fds_ptr, nfds, sysfd.after(s, ns));
+    return syssignal.under(s, mask_ptr, mask_bytes) orelse poll(s, fds_ptr, nfds, sysfd.after(s, ns));
 }
 
 /// `poll` over simulated descriptors: sockets (`sysnet.pollMask`) and
@@ -868,6 +871,10 @@ fn poll(s: *Sim, fds_ptr: u64, nfds: u64, deadline: ?u64) ?u64 {
             if (p.revents != 0) ready += 1;
         }
         if (ready > 0) return ready;
+        if (syssignal.interrupts(s)) {
+            s.setSignaled();
+            return fail(.INTR);
+        }
         if (deadline) |d| if (s.now_ns >= d) return 0;
         // Wake for the next network event too, a delivery due later, and
         // for the next timer to expire.
@@ -876,6 +883,19 @@ fn poll(s: *Sim, fds_ptr: u64, nfds: u64, deadline: ?u64) ?u64 {
         if (sysfd.nextTimerAfter(s)) |t| until = if (until) |d| @min(d, t) else t;
         s.waitNetwork(until) catch return fail(.INTR);
     }
+}
+
+/// Whether call `number` on the program's descriptor `raw` ends by itself
+/// after a time (`SO_RCVTIMEO`, `SO_SNDTIMEO`): one a signal interrupts is
+/// then not made again.
+pub fn hasTimeout(s: *Sim, number: u64, raw: i32) bool {
+    const direction: sysfd.Direction = switch (number) {
+        1, 20, 42, 44, 46, 307 => .send,
+        else => .recv,
+    };
+    const fd = internalOf(s, raw);
+    if (sysnet.isSocketFd(fd)) return sysnet.hasTimeout(fd, direction);
+    return sysfd.isFd(fd) and sysfd.hasTimeout(fd, direction);
 }
 
 /// What a descriptor number is, for the calls that take a set of them
@@ -914,6 +934,7 @@ pub fn resetRun() void {
     sysnet.reset();
     sysfd.reset();
     systhread.reset();
+    syssignal.reset();
     dups = @splat(.{});
     orphans = @splat(.{});
     ranges = @splat(.{});
@@ -991,9 +1012,17 @@ pub fn emulate(number: u64, a: *const [6]u64) ?u64 {
     // What the call opens is the descriptor table's (`Sim.opener`). The
     // task is the same one after the call, or the call does not return.
     const depth = s.emulating();
+    if (depth.* == 0) syssignal.callBegins(s);
     depth.* += 1;
     defer depth.* -= 1;
-    return numbered(s, number, a);
+    const rc = numbered(s, number, a);
+    if (rc == fail(.PIPE) and switch (number) {
+        1, 18, 20, 40, 296 => true,
+        44, 307 => a[3] & msg_nosignal == 0, // sendto, sendmmsg
+        46 => a[2] & msg_nosignal == 0, // sendmsg
+        else => false,
+    }) syssignal.brokenPipe(s);
+    return rc;
 }
 
 /// A call whose descriptors are the simulator's own: `numbered` has put
@@ -1018,12 +1047,13 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     if (number == 39) return getpid(s);
     // Threads, and what a thread asks of the kernel (`systhread.zig`).
     switch (number) {
-        56, 435, 334, 273, 24, 14, 60, 186, 218, 131, 11, 200, 234 => return systhread.emulate(s, number, a),
+        56, 435, 334, 273, 24, 60, 186, 218, 11 => return systhread.emulate(s, number, a),
         else => {},
     }
-    // Pipes, eventfds, timerfds and epoll sets (`sysfd.zig`).
+    if (syssignal.handles(number)) return syssignal.emulate(s, number, a);
+    // Pipes, eventfds, timerfds, signalfds and epoll sets (`sysfd.zig`).
     switch (number) {
-        22, 293, 284, 290, 213, 291, 232, 233, 281, 441, 283, 286, 287 => return sysfd.emulate(s, number, a),
+        282, 289, 22, 293, 284, 290, 213, 291, 232, 233, 281, 441, 283, 286, 287 => return sysfd.emulate(s, number, a),
         else => {},
     }
     // Only a call whose first argument is a descriptor: in another, it is
@@ -1059,7 +1089,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         9 => mapFile(s, a),
         26 => msync(s, a[0], a[1], @truncate(a[2])),
         7 => poll(s, a[0], a[1], pollDeadline(s, a[2])),
-        271 => ppoll(s, a[0], a[1], a[2]),
+        271 => ppoll(s, a[0], a[1], a[2], a[3], a[4]),
         2 => open(s, at_fdcwd, a[0], @truncate(a[1]), @truncate(a[2])),
         85 => open(s, at_fdcwd, a[0], o_creat | o_wronly | o_trunc, @truncate(a[1])), // creat
         257 => open(s, fd, a[1], @truncate(a[2]), @truncate(a[3])),
@@ -1154,6 +1184,7 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
 // --- several messages ------------------------------------------------------------
 
 const msg_dontwait = 0x40;
+const msg_nosignal = 0x4000;
 const msg_waitforone = 0x10000;
 const clock_monotonic = 1;
 /// `UIO_MAXIOV`: the most messages one call takes.
@@ -2374,12 +2405,13 @@ fn posixProc(value: u32) ?u8 {
 }
 
 /// The pid of process `proc` of `node`: the test process's own for a
-/// node's own process (as `getpid` there says), and from `pid_base` for
-/// the others.
+/// node's own process (as `getpid` there says), what its parent has for a
+/// program `std.process.spawn` started, and from `pid_base` for the others.
 pub fn pidOf(node: u16, proc: u8) i32 {
-    if (!syscalls.supported) return pid_base + @as(i32, node) * Sim.procs_per_node + proc;
+    if (proc >= Sim.procs_started_max) return Sim.active().programPid(proc);
+    if (!syscalls.supported) return pid_base + @as(i32, node) * Sim.procs_started_max + proc;
     if (proc == 0) return @intCast(@as(u32, @truncate(syscalls.raw6(39, 0, 0, 0, 0, 0, 0))));
-    return pid_base + @as(i32, node) * Sim.procs_per_node + proc;
+    return pid_base + @as(i32, node) * Sim.procs_started_max + proc;
 }
 pub const pid_base: i32 = 0x2000_0000;
 
@@ -3386,6 +3418,7 @@ fn lockPi(s: *Sim, word: *u32, try_only: bool, clock: Io.Clock, deadline: ?i128)
         }
         switch (s.futexWaitSyscall(word, marked, timeout)) {
             .woken => {},
+            .signaled => if (@atomicLoad(u32, word, .seq_cst) & futex_tid_mask != @as(u32, @bitCast(tid))) return fail(.INTR),
             .timed_out => if (@atomicLoad(u32, word, .seq_cst) & futex_tid_mask != @as(u32, @bitCast(tid))) return fail(.TIMEDOUT),
         }
     }
@@ -3520,6 +3553,7 @@ fn futexWait(s: *Sim, ptr: *const u32, val: u32, clock: Io.Clock, deadline: ?i12
     return switch (s.futexWaitSyscall(ptr, val, timeout)) {
         .woken => 0,
         .timed_out => fail(.TIMEDOUT),
+        .signaled => fail(.INTR),
     };
 }
 
@@ -3606,8 +3640,10 @@ fn sleep(s: *Sim, clock_id: u32, flags: u32, req_ptr: u64, rem_ptr: u64) u64 {
         .{ .deadline = .{ .raw = .{ .nanoseconds = ns }, .clock = clock } }
     else
         .{ .duration = .{ .raw = .{ .nanoseconds = ns }, .clock = clock } };
-    timeout.sleep(s.io()) catch {
-        if (!absolute and rem_ptr != 0) @as(*align(1) Timespec, @ptrFromInt(rem_ptr)).* = .{ .sec = 0, .nsec = 0 };
+    const begun = syssignal.waitsSince(s, nowNs(s, .awake));
+    s.sleepSyscall(timeout) catch {
+        const left = @max(0, ns - (nowNs(s, .awake) - begun));
+        if (!absolute and rem_ptr != 0) @as(*align(1) Timespec, @ptrFromInt(rem_ptr)).* = .{ .sec = @intCast(@divFloor(left, std.time.ns_per_s)), .nsec = @intCast(@mod(left, std.time.ns_per_s)) };
         return fail(.INTR);
     };
     return 0;
@@ -3638,15 +3674,14 @@ const fd_setsize = 1024;
 ///   to, unless the time asked was none (`poll_select_finish`).
 /// Stray: a standard descriptor that is still the test's (`select` on
 /// standard input), an epoll set in a set (as in `poll`, also one a number
-/// becomes while the call waits), no timeout with no descriptor (a wait
-/// for a signal), and `pselect6` with a signal mask to wait under.
+/// becomes while the call waits).
 fn selectSleep(s: *Sim, nfds: u64, sets: [3]u64, timeout_ptr: u64, comptime unit: enum { timeval, timespec }, sigmask_ptr: u64) ?u64 {
     const n: i32 = @bitCast(@as(u32, @truncate(nfds)));
     if (n < 0) return fail(.INVAL);
+    var under: [2]u64 = @splat(0);
     if (sigmask_ptr != 0) {
         // `{ const sigset_t *ss; size_t ss_len; }`: a mask, or none.
-        const data: *align(1) const [2]u64 = @ptrFromInt(sigmask_ptr);
-        if (data[0] != 0) return null;
+        under = @as(*align(1) const [2]u64, @ptrFromInt(sigmask_ptr)).*;
     }
     const bits: usize = @min(@as(usize, @intCast(n)), maxFds(s));
     const longs = (bits + 63) / 64;
@@ -3686,8 +3721,13 @@ fn selectSleep(s: *Sim, nfds: u64, sets: [3]u64, timeout_ptr: u64, comptime unit
             .internal => |x| if (sysfd.isEpoll(resolve(s, x))) return null,
         }
     };
+    if (syssignal.under(s, under[0], under[1])) |e| return e;
     if (!any) {
-        const wait_ns = ns orelse return null;
+        const wait_ns = ns orelse {
+            // For a signal alone.
+            syssignal.waitForOne(s);
+            return fail(.INTR);
+        };
         const timeout: Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = @min(wait_ns, std.math.maxInt(i64)) }, .clock = .awake } };
         timeout.sleep(s.io()) catch {
             left.write(s, unit);
@@ -3713,6 +3753,11 @@ fn selectSleep(s: *Sim, nfds: u64, sets: [3]u64, timeout_ptr: u64, comptime unit
                 got[k][i / 64] |= bit;
                 count += 1;
             };
+        }
+        if (count == 0 and syssignal.interrupts(s)) {
+            s.setSignaled();
+            left.write(s, unit);
+            return fail(.INTR);
         }
         const over = if (deadline) |d| s.now_ns >= d else false;
         if (count > 0 or over) {

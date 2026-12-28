@@ -52,8 +52,8 @@
 //!
 //! As Linux: a blocking stream `send`, `writev` or `sendmsg` sends everything; a
 //! write after this end's `shutdown(SHUT_WR)`, or after a reset was
-//! reported once, fails with `EPIPE` (and raises no `SIGPIPE`: signals
-//! are not modelled); `shutdown` of a listening socket wakes its
+//! reported once, fails with `EPIPE` and raises `SIGPIPE` unless told
+//! `MSG_NOSIGNAL`; `shutdown` of a listening socket wakes its
 //! `accept`; a connected datagram socket receives only from its peer.
 //!
 //! Non-blocking sockets (`SOCK_NONBLOCK`, `accept4`'s flag, `O_NONBLOCK`
@@ -153,6 +153,7 @@ const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const net_mod = @import("../model/net.zig");
 const sysfd = @import("sysfd.zig");
+const syssignal = @import("syssignal.zig");
 const sysemu = @import("sysemu.zig");
 
 const E = linux.E;
@@ -176,6 +177,12 @@ const Kind = enum {
 };
 
 const Mode = enum { stream, dgram };
+
+/// Whether a socket's reads or writes end by themselves after a time.
+pub fn hasTimeout(fd: i32, direction: sysfd.Direction) bool {
+    const slot = slotOf(fd) orelse return false;
+    return (if (direction == .recv) slot.recv_timeout else slot.send_timeout) != null;
+}
 
 const Slot = struct {
     kind: Kind = .free,
@@ -791,7 +798,7 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             // So has one over a link slower than the options have it: the
             // call would take that long.
             if (nonblock and (!wayOpen(s, address) or slowWay(s, address))) {
-                if (inBackground(s, slot, address)) return fail(.INPROGRESS);
+                if (inBackground(s, slot, address, s.now_ns, false, null)) return fail(.INPROGRESS);
             }
             // Non-blocking with the way open: the attempt is given no time
             // to wait for a way cut meanwhile (the call yields as it
@@ -806,13 +813,21 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             else
                 io.vtable.netConnectIp(io.userdata, &address, .{ .mode = .stream, .timeout = attempt_timeout });
             if (nonblock and slot.gen == gen and s.now_ns == started) if (result) |_| {} else |err| {
-                if (err == error.Timeout and !wayOpen(s, address) and inBackground(s, slot, address)) return fail(.INPROGRESS);
+                if (err == error.Timeout and !wayOpen(s, address) and inBackground(s, slot, address, s.now_ns, false, null)) return fail(.INPROGRESS);
             };
             // Closed (by another task, or a crash) while it connected: the
             // connection belongs to no descriptor.
             if (slot.gen != gen) {
                 if (result) |sock| io.vtable.netClose(io.userdata, &.{sock}) else |_| {}
                 return fail(.BADF);
+            }
+            // A signal ends the call, not the attempt: made again, the
+            // call waits for its end.
+            if (result) |_| {} else |err| if (err == error.Canceled and s.lastCancelWasSignal() and !nonblock) {
+                s.fdSettled();
+                const made = s.takeHalfMade();
+                if (inBackground(s, slot, address, started, true, made)) return fail(.INTR);
+                if (made) |m| io.vtable.netClose(io.userdata, &.{m.socket});
             }
             return settle(s, slot, address, result, nonblock, sndtimeo_at);
         },
@@ -922,27 +937,33 @@ fn slowWay(s: *Sim, address: ionet.IpAddress) bool {
 }
 
 /// A non-blocking `connect` going on in a task of its own.
-const Connector = struct { index: u16, gen: u32, attempt: u32, address: ionet.IpAddress, deadline: u64 };
+const Connector = struct { index: u16, gen: u32, attempt: u32, address: ionet.IpAddress, deadline: u64, again: bool = false, made: ?Sim.HalfMade = null };
 
 threadlocal var attempts: u32 = 0;
 
 /// Starts the attempt in a task of its own on this node: false if no task
 /// can be had (the call then makes it, as before).
-fn inBackground(s: *Sim, slot: *Slot, address: ionet.IpAddress) bool {
+/// `call`: the attempt is one a call has begun and a signal ended, perhaps
+/// with the connection half made.
+fn inBackground(s: *Sim, slot: *Slot, address: ionet.IpAddress, begun: u64, call: bool, made: ?Sim.HalfMade) bool {
     attempts +%= 1;
     const ctx: Connector = .{
         .index = @intCast((@intFromPtr(slot) - @intFromPtr(&slots)) / @sizeOf(Slot)),
         .gen = slot.gen,
         .attempt = attempts,
         .address = address,
-        .deadline = s.now_ns +| s.config.net.connect_timeout_ns,
+        .deadline = begun +| s.config.net.connect_timeout_ns,
+        .again = call,
+        .made = made,
     };
     slot.connecting = true;
     slot.attempt = attempts;
-    _ = s.spawnDaemon(s.currentNode(), connector, std.mem.asBytes(&ctx), .of(Connector)) catch {
+    const id = s.spawnDaemon(s.currentNode(), connector, std.mem.asBytes(&ctx), .of(Connector)) catch {
         slot.connecting = false;
         return false;
     };
+    // The kernel's, and no thread a signal could be for.
+    syssignal.allMasked(id);
     return true;
 }
 
@@ -967,6 +988,18 @@ fn connector(context: *const anyopaque) void {
     const s = Sim.activeOrNull() orelse return;
     s.fdHold(true);
     defer s.fdHold(false);
+    if (c.made) |made| {
+        const by = @min(made.at, c.deadline);
+        while (s.now_ns < by and ownSlot(c) != null) s.waitNetwork(by) catch break;
+        const in_time = made.at <= c.deadline;
+        if (in_time) s.madeWhole(made.socket.handle);
+        return complete(s, c, if (in_time) made.socket else blk: {
+            s.io().vtable.netClose(s.io().userdata, &.{made.socket});
+            break :blk error.Timeout;
+        });
+    }
+    // The rules have seen the call.
+    if (c.again) s.rulesQuiet().* += 1;
     while (true) {
         _ = ownSlot(c) orelse return;
         if (wayOpen(s, c.address)) break;
@@ -982,6 +1015,12 @@ fn connector(context: *const anyopaque) void {
         s.connectFrom(slot.handle, c.address, timeLeft(s, c), false)
     else
         io.vtable.netConnectIp(io.userdata, &c.address, .{ .mode = .stream, .timeout = timeLeft(s, c) });
+    complete(s, c, result);
+}
+
+/// The attempt is over.
+fn complete(s: *Sim, c: *const Connector, result: ionet.IpAddress.ConnectError!ionet.Socket) void {
+    const io = s.io();
     if (ownSlot(c) == null) {
         if (result) |sock| {
             io.vtable.netClose(io.userdata, &.{sock});

@@ -246,11 +246,47 @@ A time limit on a child is put on its output, not on its `wait`: a
 canceled `wait` lets go of the child, as std's own does, and the child
 can then no longer be killed.
 
-Not modelled: signals other than `kill` (which cancels the program at its
-next cancelation point, so a program that never reaches one is waited
-for), `SpawnOptions.exe`, user and group ids, inherited files and
-directories, resource usage statistics, and, for the security layer,
-taint carried through a pipe.
+**Signals, and what a program leaves** (revision 218, experimental). A
+program is a process of its own:
+
+- When it returns, its other tasks end and what it left open is closed: its
+  files, their locks, its sockets, its ends of pipes.
+- `child.kill(io)` sends `TERM`, as std's does, and waits. A program that
+  said nothing ends where it is: no `defer` of it runs. One that called
+  `p.catchSignal(.TERM)` gets it from `p.waitSignal()` (in a task of its own,
+  if it works meanwhile) or `p.takeSignal()`, and ends when it returns; if it
+  never does, the parent waits for ever, which is a deadlock here as it is a
+  hang outside. So a test sees whether a program asked to end writes down
+  what it has:
+
+  ```zig
+  fn counter(p: *tardis.Process) anyerror!u8 {
+      p.catchSignal(.TERM);
+      var n: u32 = 0;
+      var work = try p.io.concurrent(count, .{ p.io, &n });
+      _ = try p.waitSignal();
+      work.cancel(p.io);
+      // writes n down
+      return 0;
+  }
+  ```
+
+- `env.signalProcess(env.processOf(&child).?, sig)` sends any signal, also to
+  what `env.spawnProcess` started and to a node's own process
+  (`.{ .node = n, .number = 0 }`: what `spawnOn` runs there; those catch one
+  with `env.catchSignal`). `.STOP` stops a process where it is and `.CONT`
+  lets it go on, while the clock runs: how a program behaves that was paused
+  past its lease.
+- `SpawnOptions.inherit_files` and `inherit_dirs` are `p.inherited_files` and
+  `p.inherited_dirs`: the parent's open files, one position for both. A
+  stream left at `.inherit` is the spawning program's own; the test itself
+  has none to pass on. `start_suspended` waits for a `.CONT`.
+
+Not modelled: a handler that breaks into the program, except in system-call
+mode, where `sigaction` works as on Linux (docs/threads.md);
+`SpawnOptions.exe`, user and group ids, resource usage statistics, and,
+for the security layer, taint carried through a pipe. A program can use a
+handle of its parent's that it was not given, if it is told its value.
 
 ## 3. The oracles
 
@@ -1813,7 +1849,8 @@ simulation.
 - **Shared memory between tasks.** Tasks switch only at `std.Io` calls,
   so plain memory shared between them never changes under a task that
   makes no call. `tardis.atomic.Value(T)` is a drop-in for
-  `std.atomic.Value` whose operations are scheduling points.
+  `std.atomic.Value` whose operations are scheduling points; with
+  `Options.atomics = .c11` its orderings mean what C11 says they do.
 - **`std.Io` operations the simulator does not model.** Such a call gets
   an error and never reaches the real system. `env.refusedCalls()` lists
   them, and a failure report names them.

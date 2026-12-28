@@ -30,6 +30,7 @@
 //! write, or two of its reads disagreeing) and garbage reads.
 
 const std = @import("std");
+const Sim = @import("../sim/Sim.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -87,6 +88,8 @@ pub const History = struct {
 
     /// Records a finished transaction (ops and read results are copied).
     pub fn finish(h: *History, start: u64, status: Status, ops: []const Op) !void {
+        const own = Sim.ownWork();
+        defer own.end();
         const a = h.arena.allocator();
         const copy = try a.alloc(Op, ops.len);
         for (ops, copy) |op, *c| {

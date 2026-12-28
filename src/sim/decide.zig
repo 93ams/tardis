@@ -267,6 +267,12 @@ pub const DrawClass = enum(u8) {
     /// `disk_lost_ppm`, `disk_misplaced_ppm`, `disk_flip_ppm`,
     /// `read_flip_ppm`.
     disk_damage,
+    /// `Options.atomics = .c11`: a load reads a store before the last one,
+    /// a store takes its place before the last one, a weak compare and
+    /// swap fails without a reason.
+    stale_load,
+    store_before,
+    spurious_exchange,
 
     fn of(kind: DomainKind, stream: Stream) DrawClass {
         return switch (kind) {

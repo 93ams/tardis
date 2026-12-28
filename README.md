@@ -181,7 +181,10 @@ port)` for multi-node tests, and `injectIoErrorAfter` for a targeted fault.
 Shared memory between tasks is not simulated, except through
 `tardis.atomic.Value(T)`: a drop-in for `std.atomic.Value` whose operations
 are scheduling points, and whose stores with an ordering weaker than
-`.seq_cst` can be missed by other tasks for a while, as on x86.
+`.seq_cst` can be missed by other tasks for a while, as on x86. With
+`Options.atomics = .c11` they may be seen in any order C11 allows, as on ARM:
+a `.monotonic` where `.release` or `.acquire` is needed is then found
+([docs/threads.md](docs/threads.md)).
 
 Two other entry points:
 
@@ -231,8 +234,10 @@ becomes a simulated task with its own stack and thread pointer, scheduled
 by the seed: two `pthread`s may share one SQLite connection. It needs a
 processor and kernel with FSGSBASE (2012, Linux 5.9);
 `tardis.syscallThreadsAvailable()` says. A thread may make system calls
-and may not use `env.io`. Threads switch only at system calls, so one that
-spins on memory waiting for another hangs the run.
+and may not use `env.io`. Between two system calls it runs alone, unless
+`Options.thread_preempt_ppm` has threads stopped between two instructions,
+where data races and broken lock-free code show; one that spins on memory
+waiting for another lets the others run.
 
 A C library's locks work across tasks too: its `futex` waits block the
 task, not the thread. But tasks made with `env.io.concurrent` share the
@@ -298,7 +303,9 @@ after the system headers and export its functions from the Zig test with
 `comptime { sec.exportC(); }`. The header's comment lists what it wraps.
 
 Shadow memory finds a bad heap access where it happens, not when its
-bytes leave. Build the code under test as an object with
+bytes leave. The short way is `addRaceTest` in `build.zig`, which takes
+the module of an ordinary test ([`docs/security.md`](docs/security.md),
+"Instrumented code"). By hand: build the code under test as an object with
 `sanitize_thread = true` (and `use_llvm = true`), link it into a test
 that is built without it (also with `use_llvm`), export the runtime with
 `comptime { sec.exportSanitizer(); }`, and set `.shadow_memory = true`.

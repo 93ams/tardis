@@ -15,7 +15,11 @@
 //! replayed and shrunk); under any other `Io` they are the plain locks.
 //! The signatures are std's, so changing the type of a field is the whole
 //! change. `std.Io.Condition.wait` takes a `*std.Io.Mutex`: pass
-//! `&m.inner`.
+//! `&m.inner`, or use `Condition`.
+//!
+//! `Event`, `Condition`, `Semaphore` and `Queue` (revision 217) are std's
+//! with the same points: their uncontended paths are as silent, and with
+//! `Options.atomics = .c11` a silent one seems to order nothing.
 
 const std = @import("std");
 const Io = std.Io;
@@ -52,7 +56,10 @@ pub const Mutex = struct {
 
     /// As std's, this takes no `Io`, so it is no scheduling point.
     pub fn tryLock(m: *Mutex) bool {
-        return m.inner.tryLock();
+        const got = m.inner.tryLock();
+        // The other locks are scheduling points, and order what tasks see.
+        if (got) if (Sim.activeOrNull()) |s| s.weakFence();
+        return got;
     }
 
     pub fn lock(m: *Mutex, io: Io) Io.Cancelable!void {
@@ -124,3 +131,203 @@ pub const RwLock = struct {
         point(io);
     }
 };
+
+/// `std.Io.Event` with a scheduling point before a wait and around `set`.
+pub const Event = struct {
+    inner: Io.Event = .unset,
+
+    pub const unset: Event = .{};
+    pub const WaitTimeoutError = Io.Event.WaitTimeoutError;
+
+    /// As std's, this takes no `Io`, so it is no scheduling point.
+    pub fn isSet(e: *const Event) bool {
+        if (Sim.activeOrNull()) |s| s.weakFence();
+        return e.inner.isSet();
+    }
+
+    pub fn wait(e: *Event, io: Io) Io.Cancelable!void {
+        point(io);
+        return e.inner.wait(io);
+    }
+
+    pub fn waitUncancelable(e: *Event, io: Io) void {
+        point(io);
+        e.inner.waitUncancelable(io);
+    }
+
+    pub fn waitTimeout(e: *Event, io: Io, timeout: Io.Timeout) WaitTimeoutError!void {
+        point(io);
+        return e.inner.waitTimeout(io, timeout);
+    }
+
+    pub fn set(e: *Event, io: Io) void {
+        point(io);
+        e.inner.set(io);
+        point(io);
+    }
+
+    pub fn reset(e: *Event) void {
+        e.inner.reset();
+    }
+};
+
+/// `std.Io.Condition` for a `Mutex` of this file.
+pub const Condition = struct {
+    inner: Io.Condition = .init,
+
+    pub const init: Condition = .{};
+    pub const WaitTimeoutError = Io.Condition.WaitTimeoutError;
+
+    /// The lock is given back, and it is a scheduling point as `unlock` is.
+    pub fn wait(c: *Condition, io: Io, m: *Mutex) Io.Cancelable!void {
+        point(io);
+        return c.inner.wait(io, &m.inner);
+    }
+
+    pub fn waitUncancelable(c: *Condition, io: Io, m: *Mutex) void {
+        point(io);
+        c.inner.waitUncancelable(io, &m.inner);
+    }
+
+    pub fn waitTimeout(c: *Condition, io: Io, m: *Mutex, timeout: Io.Timeout) WaitTimeoutError!void {
+        point(io);
+        return c.inner.waitTimeout(io, &m.inner, timeout);
+    }
+
+    pub fn signal(c: *Condition, io: Io) void {
+        point(io);
+        c.inner.signal(io);
+    }
+
+    pub fn broadcast(c: *Condition, io: Io) void {
+        point(io);
+        c.inner.broadcast(io);
+    }
+};
+
+/// `std.Io.Semaphore` with a scheduling point before a wait and around
+/// `post`.
+pub const Semaphore = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    /// It is OK to initialize this field to any value.
+    permits: usize = 0,
+
+    pub const WaitTimeoutError = Io.Semaphore.WaitTimeoutError;
+
+    pub fn wait(s: *Semaphore, io: Io) Io.Cancelable!void {
+        s.waitTimeout(io, .none) catch |err| switch (err) {
+            error.Timeout => unreachable,
+            error.Canceled => |e| return e,
+        };
+    }
+
+    pub fn waitTimeout(s: *Semaphore, io: Io, timeout: Io.Timeout) WaitTimeoutError!void {
+        point(io);
+        const deadline = timeout.toDeadline(io);
+        try s.mutex.lock(io);
+        defer s.mutex.unlock(io);
+        while (s.permits == 0) try s.cond.waitTimeout(io, &s.mutex, deadline);
+        s.permits -= 1;
+        if (s.permits > 0) s.cond.signal(io);
+    }
+
+    pub fn waitUncancelable(s: *Semaphore, io: Io) void {
+        point(io);
+        s.mutex.lockUncancelable(io);
+        defer s.mutex.unlock(io);
+        while (s.permits == 0) s.cond.waitUncancelable(io, &s.mutex);
+        s.permits -= 1;
+        if (s.permits > 0) s.cond.signal(io);
+    }
+
+    pub fn post(s: *Semaphore, io: Io) void {
+        point(io);
+        {
+            s.mutex.lockUncancelable(io);
+            defer s.mutex.unlock(io);
+            s.permits += 1;
+            s.cond.signal(io);
+        }
+        point(io);
+    }
+};
+
+/// `std.Io.Queue` with a scheduling point before and after each operation.
+pub fn Queue(comptime Elem: type) type {
+    return struct {
+        inner: Inner,
+
+        const Self = @This();
+        const Inner = Io.Queue(Elem);
+        const Error = Io.QueueClosedError || Io.Cancelable;
+
+        pub fn init(buffer: []Elem) Self {
+            return .{ .inner = .init(buffer) };
+        }
+
+        pub fn close(q: *Self, io: Io) void {
+            point(io);
+            q.inner.close(io);
+            point(io);
+        }
+
+        pub fn put(q: *Self, io: Io, elements: []const Elem, min: usize) Error!usize {
+            point(io);
+            defer point(io);
+            return q.inner.put(io, elements, min);
+        }
+
+        pub fn putAll(q: *Self, io: Io, elements: []const Elem) Error!void {
+            point(io);
+            defer point(io);
+            return q.inner.putAll(io, elements);
+        }
+
+        pub fn putUncancelable(q: *Self, io: Io, elements: []const Elem, min: usize) Io.QueueClosedError!usize {
+            point(io);
+            defer point(io);
+            return q.inner.putUncancelable(io, elements, min);
+        }
+
+        pub fn putOne(q: *Self, io: Io, item: Elem) Error!void {
+            point(io);
+            defer point(io);
+            return q.inner.putOne(io, item);
+        }
+
+        pub fn putOneUncancelable(q: *Self, io: Io, item: Elem) Io.QueueClosedError!void {
+            point(io);
+            defer point(io);
+            return q.inner.putOneUncancelable(io, item);
+        }
+
+        pub fn get(q: *Self, io: Io, buffer: []Elem, min: usize) Error!usize {
+            point(io);
+            defer point(io);
+            return q.inner.get(io, buffer, min);
+        }
+
+        pub fn getUncancelable(q: *Self, io: Io, buffer: []Elem, min: usize) Io.QueueClosedError!usize {
+            point(io);
+            defer point(io);
+            return q.inner.getUncancelable(io, buffer, min);
+        }
+
+        pub fn getOne(q: *Self, io: Io) Error!Elem {
+            point(io);
+            defer point(io);
+            return q.inner.getOne(io);
+        }
+
+        pub fn getOneUncancelable(q: *Self, io: Io) Io.QueueClosedError!Elem {
+            point(io);
+            defer point(io);
+            return q.inner.getOneUncancelable(io);
+        }
+
+        pub fn capacity(q: *const Self) usize {
+            return q.inner.capacity();
+        }
+    };
+}

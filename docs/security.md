@@ -448,19 +448,78 @@ coverage tracing and `comptime { sec.exportCoverage(); }`, the
 constant-time assertions also compare that C's control flow and division
 widths (`src/sec/tests/ctrace_test.zig`).
 
-### Instrumented objects (experimental)
+### Instrumented code (experimental)
 
 Zig does not instrument loads and stores, so the detectors above work at
 allocation, at free and at the I/O boundary. To check each access, build
-the code under test as a separate object with the thread sanitizer's
-callbacks and link it into the test. Three options then apply to that
-object:
+the code with the thread sanitizer's callbacks, which TARDIS answers in
+place of the sanitizer. Three options then apply to that code:
 
 | Option | Finds | CWE |
 |---|---|---|
 | `shadow_memory` | a store or load past the end of an allocation, or a use after free, at the access | 787, 125, 416 |
 | `data_races` | two tasks of one node touching one address, at least one with a store, with nothing ordering them | 362 |
 | `atomic_lock_order` | two `std.Io.Mutex` taken in both orders | 833 |
+
+**A whole test** (revision 216). Give `addRaceTest` the module you give
+`addTest`. Loads and stores are looked at in it and in every module it
+imports, the standard library included, except TARDIS and modules with
+`sanitize_thread = false`:
+
+```zig
+const races = @import("tardis").addRaceTest(b, .{ .root_module = tests_module });
+test_step.dependOn(&b.addRunArtifact(races).step);
+```
+
+```zig
+comptime {
+    sec.exportSanitizer();
+}
+
+test "the cache has no races" {
+    try tardis.check(std.testing.allocator, body, sec.withSecurity(.{ .data_races = true }));
+}
+```
+
+The report names both accesses:
+
+```text
+tardis: a load, by one task, at:
+src/store.zig:8:10: 0x7ff7302ef25f in get
+        c.hits += 1;
+         ^
+tardis: a store, by another before it, at:
+src/store.zig:8:16: 0x7ff7302ef288 in get
+        c.hits += 1;
+               ^
+```
+
+It is a second build of the test, linked with libc and made by LLVM, so
+it takes longer to build. The module itself is not changed and can be a
+plain test's too. Looked at are memory from `env.allocator`, the tasks'
+stacks and globals. Memory from another allocator (the one given to
+`check`) is not: use `env.allocator` for what tasks share.
+
+What orders two tasks is a spawn, an await, a wake, a lock, a message
+through a file or a socket, a crash or a kill, and an atomic as far as its
+ordering says: what is handed over by a flag stored or loaded with
+`.monotonic` is a race. Limits:
+
+- Of each eight bytes the last few accesses are remembered, and of a copy
+  or a fill the first 4 KiB are looked at: a race may be missed. One
+  reported is real, but for the next point.
+- `@atomicRmw` with `.Max` or `.Min` (`fetchMax`, `fetchMin`) orders
+  nothing, since the compiler does not report it: what such an operation
+  alone hands over is reported although it is no race.
+- A run with more than 128 tasks at once, or more than 4,096 atomics and
+  futures, is not looked at from there on, and says so once.
+- A program with atomics of 16 bytes does not link.
+- What the test's modules link (C, objects, libraries) is linked too, and
+  C is looked at as well, except on Windows, which clang has no sanitizer
+  for. There, a library named only in Zig (`extern "user32"`) also needs
+  `linkSystemLibrary`.
+
+**An object of its own**, when only part of the code is to be looked at:
 
 In `build.zig`:
 
