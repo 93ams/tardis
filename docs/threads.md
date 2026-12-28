@@ -355,6 +355,107 @@ and timers run in virtual time.
   outside the simulation. `sigaction` tells each process of its own.
 - `ITIMER_VIRTUAL` and `ITIMER_PROF` are stray calls.
 
+## Processes
+
+In system-call mode code under test starts programs as it does on Linux:
+with `fork` or `vfork` and `execve`, through a C library's `posix_spawn`,
+`system` or `popen`, or `std.process.spawn` of a `std.Io.Threaded`. The
+program is the function the test registered under the last part of the
+path (`Env.registerProgram`); a name nobody registered is `ENOENT`. For
+`system` and `popen` that name is `sh`, called with `-c` and the text,
+which glibc's `popen` puts `--` before: take the last argument.
+
+- The program begins with the descriptors that are not close-on-exec.
+  `p.stdin`, `p.stdout` and `p.stderr` are its 0, 1 and 2, wherever those
+  lead by then. Signals its starter ignores stay ignored, handlers do
+  not stay, and its mask is its starter's.
+- `wait4` and `waitid` wait for a child, by number, by process group, or
+  any; a child's end sends `SIGCHLD`. One whose parent ignores `SIGCHLD`
+  leaves nothing to wait for (`std.process.Child.wait` of such a one that
+  has ended already says `.unknown`).
+- `setpgid`, `setsid`, `getppid` and a `kill` of a group are Linux's.
+  `chdir` is a program's own: `Dir.cwd()` of `std.Io` stays the root in
+  every one of them, but a path in a system call starts from it.
+- `exit_group` ends a program or a child. In a process that a test
+  started otherwise it is what it was.
+
+A forked child runs before it calls `execve`, but not as it does on
+Linux, since the simulation is one real process:
+
+- **Its parent waits** until the child calls `execve` or ends. One that
+  does neither, a server that forks a worker for each connection say,
+  holds its parent for good; the run ends as a deadlock, or goes on
+  without the parent.
+- **The heap and the globals are shared.** What the child changes there
+  its parent finds changed. The stack of the thread that forked is the
+  child's own copy, as it is on Linux (after `vfork` it is not, there
+  either).
+- With a C library linked, `fork` is a stray call while the program has
+  other threads: the child's copy of the library would take the parent's
+  threads for gone. `vfork` and `posix_spawn` work there.
+- **A child ends with its parent**, or with the thread that made it, or
+  when its parent calls `execve`. On Linux it would go on alone.
+- A child must not return out of the test's body or of the function its
+  task began with; it is ended there, and the run fails.
+- At most 16 programs and children at once: past that `EAGAIN`. A
+  program has at most 32 arguments of 2 KiB together, and 256 variables
+  of 32 KiB; more is `E2BIG`.
+- A program started with `std.process.spawn` through `env.io` has the
+  streams it was given at `p.stdin`, `p.stdout` and `p.stderr`. System
+  calls on its numbers 0, 1 and 2 are the test's own; a program started
+  with `execve` has the same at both.
+- `execve` is for a program's first task or a child. In a process that is
+  no program, a test's own or one of `Env.spawnProcess`, and in another
+  thread of a program, it is a stray call, as are `fexecve`, namespaces and
+  `ptrace`; `clone3` is `ENOSYS`, as before.
+
+## io_uring
+
+In system-call mode `io_uring_setup`, `io_uring_enter` and
+`io_uring_register` work (revision 221), for `std.os.linux.IoUring`,
+liburing or a program's own rings. The queues are real shared memory; what
+the requests do, they do to the simulated files, sockets, pipes and clock.
+
+- **Requests complete in any order** the links and `IOSQE_IO_DRAIN` allow,
+  chosen by the seed, and none is complete when `io_uring_enter` returns
+  unless it was asked to wait. On Linux a request that need not wait has
+  mostly completed by then; a program that counts on it is wrong, and
+  fails here.
+- **A `write` and an `fsync` submitted together and not linked** can go in
+  either order, so a crash may lose a write whose `fsync` was reported.
+  With `IOSQE_IO_LINK` it cannot.
+- **Operations**: reads and writes of all kinds, `FSYNC`, `FTRUNCATE`,
+  `POLL_ADD`, `POLL_REMOVE`, timeouts and linked timeouts, `ASYNC_CANCEL`,
+  `SOCKET`, `BIND`, `LISTEN`, `ACCEPT`, `CONNECT`, `SHUTDOWN`, `SEND`, `RECV`,
+  `SENDMSG`, `RECVMSG` and the zero-copy sends, `OPENAT`, `OPENAT2`, `CLOSE`,
+  `STATX`, `UNLINKAT`, `RENAMEAT`, `LINKAT`, `MKDIRAT`, `EPOLL_CTL`,
+  `MSG_RING`, `URING_CMD` on sockets,
+  `FUTEX_WAIT`, `FUTEX_WAKE`, `WAITID` and `NOP`; multishot accept,
+  receive, poll and timeout; provided buffers and buffer rings; registered
+  files, buffers and eventfds; `SQPOLL`, `SINGLE_ISSUER`, `DEFER_TASKRUN`.
+- **Not there**, a stray call: `SYMLINKAT`, `SYNC_FILE_RANGE`, `FALLOCATE`,
+  `FADVISE`, `MADVISE`, `SPLICE`, `TEE`, extended attributes,
+  `READ_MULTISHOT`, `FUTEX_WAITV`, `FIXED_FD_INSTALL`; personalities,
+  restrictions, registered ring descriptors, resource tags, and buffer
+  rings in the kernel's memory; `POLL_ADD` on an epoll descriptor; the
+  flags of `preadv2` and `pwritev2` (`RWF_*`); a forked child's use of its
+  parent's ring. `IOPOLL`, `NO_MMAP`, `REGISTERED_FD_ONLY` and flags Linux
+  added after 6.11 are `EINVAL`.
+- **A thread that ends** leaves its timeouts running; what else it submitted
+  ends with `ECANCELED` once it could go on, as on Linux.
+- Which of two requests that become ready at one instant is served first,
+  and which run in a kernel thread, Linux decides by its own timing; here
+  the seed does.
+- At most 16 rings, 1,024 requests that are not complete and 4,096
+  completions without room, over the run. `Options.limits` does not
+  change these; a run that reaches one says so.
+- A request that is being done has a task of `Options.limits.tasks_max` (64).
+  Half of them at most are used for that and the other requests wait their
+  turn, but each `FUTEX_WAIT` and `WAITID` has one as long as it waits: with
+  more than some sixty at once, raise the limit.
+- `std.Io.Uring`, std's event loop, does not compile in the Zig this was
+  written with, so it has not been run here.
+
 ## What catches an escape
 
 On Linux x86_64, with kernel 5.11 or later, the stray-system-call trap.
@@ -409,7 +510,7 @@ What it catches:
 - Starting a thread or a process. `clone`, `clone3`, `fork` and `vfork`
   are not made at all (the other stray calls are made and counted; in
   system-call mode no stray call is made, and these get `ENOSYS` like
-  the rest): the caller gets "try again" (`EAGAIN`), which
+  the rest, but for what is emulated there): the caller gets "try again" (`EAGAIN`), which
   `std.Thread.spawn` returns as `error.ThreadQuotaExceeded` without libc,
   and the run fails with `error.StraySyscall` and a line saying how many
   calls were refused. A thread

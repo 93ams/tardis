@@ -128,11 +128,14 @@ const Io = std.Io;
 const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const vfs_mod = @import("../model/vfs.zig");
+const pipe_mod = @import("../model/pipe.zig");
 const sysnet = @import("sysnet.zig");
 const sysfd = @import("sysfd.zig");
 const syscalls = @import("syscalls.zig");
 const systhread = @import("systhread.zig");
+const sysuring = @import("sysuring.zig");
 const syssignal = @import("syssignal.zig");
+const sysproc = @import("sysproc.zig");
 
 /// Set in every simulated descriptor.
 pub const fd_bit: u32 = 0x4000_0000;
@@ -360,7 +363,8 @@ fn hostPath(path: []const u8) bool {
 /// The directory a path is relative to.
 fn dirOf(s: *Sim, dirfd: i32, path: []const u8) DirOf {
     if (hostPath(path)) return .foreign;
-    if (dirfd == at_fdcwd or (path.len > 0 and path[0] == '/')) return .{ .dir = Sim.rootDir() };
+    if (path.len > 0 and path[0] == '/') return .{ .dir = Sim.rootDir() };
+    if (dirfd == at_fdcwd) return .{ .dir = .{ .handle = @bitCast(s.programDir() orelse vfs_mod.root_handle_value) } };
     if (!simulated(dirfd)) return .foreign;
     if (dirfd == root_fd) return .{ .dir = Sim.rootDir() };
     if (handleOf(s, dirfd) == null) return .closed;
@@ -400,6 +404,8 @@ const Number = struct {
     gen: u32 = 0,
     /// Given, then closed: `EBADF`, and free to be given again.
     closed: bool = false,
+    /// Closed by `execve` (`O_CLOEXEC`, `FD_CLOEXEC`).
+    cloexec: bool = false,
     internal: i32 = 0,
 };
 
@@ -409,11 +415,15 @@ const Table = struct {
     /// have grown (`maxFds`).
     high: u32 = 0,
     entries: [numbers_max]Number = @splat(.{}),
+    /// Which of 0, 1 and 2, where nothing else was put there, are
+    /// close-on-exec.
+    std_cloexec: [3]bool = @splat(false),
 
     fn newRun(t: *Table) void {
         t.gen +%= 1;
         if (t.gen == 0) t.gen = 1;
         t.high = 0;
+        t.std_cloexec = @splat(false);
     }
 
     /// The node crashed: its process is gone. What it had open is closed
@@ -470,7 +480,14 @@ fn lookup(s: *Sim, n: i32) Lookup {
 /// a panic's message and the simulator's own notes are written from
 /// inside a run, by the same `write` a program makes. A program that
 /// closes it or puts another descriptor in its place is a stray.
+///
+/// In a process of its own (`fork`) it is that process's to give away,
+/// what the simulator itself would say there included.
 const stderr_number = 2;
+
+fn stderrKept(s: *Sim) bool {
+    return s.currentProc() == 0;
+}
 
 /// The simulator's descriptor for a number the program gave: a closed
 /// one is `dead_fd` (never open), and one the run never gave stays as it
@@ -488,6 +505,7 @@ fn setNumber(s: *Sim, n: usize, entry: Number) void {
     var e = entry;
     e.gen = t.gen;
     t.entries[n] = e;
+    if (n <= 2) t.std_cloexec[n] = false;
     if (!e.closed and n > t.high) t.high = @intCast(n);
 }
 
@@ -505,13 +523,213 @@ pub fn passDescriptor(s: *Sim, n: i32) Passed {
     return .{ .fd = @bitCast(@as(u32, @truncate(rc))) };
 }
 
+/// A call that makes a descriptor, which is given no number: the
+/// simulator's own, for a ring's table. A directory in `a` is the
+/// program's number.
+pub fn unnumbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
+    var b = a.*;
+    if (number == 257) b[0] = @as(u32, @bitCast(internalOf(s, fdOf(a[0]))));
+    return inner(s, number, &b);
+}
+
+pub fn closeInternal(s: *Sim, internal: i32) void {
+    _ = inner(s, 3, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 });
+}
+
+/// `sysfd.activityOf`, of any descriptor.
+pub fn activityOf(fd: i32) u64 {
+    return sysfd.activityOf(fd);
+}
+
 /// ... given a number when it is received (null: none free, `EMFILE`,
 /// or the test's limit of open files reached),
-pub fn receiveDescriptor(s: *Sim, internal: i32) ?u32 {
+pub fn receiveDescriptor(s: *Sim, internal: i32, cloexec: bool) ?u32 {
     s.vfs.openFilesFree(1) catch return null;
     const n = freeNumber(s, 0) orelse return null;
-    setNumber(s, n, .{ .internal = internal });
+    setNumber(s, n, .{ .internal = internal, .cloexec = cloexec });
     return @intCast(n);
+}
+
+/// Process `proc` of `node` begins with the numbers of `from`, each for
+/// the same open file: one descriptor of the simulator's, which is closed
+/// with the last process that has a number for it.
+pub fn forked(s: *Sim, node: u16, from: u8, proc: u8) void {
+    const base = @as(usize, node) * Sim.procs_per_node;
+    const mine = tables[base + from] orelse return;
+    if (tables[base + proc] == null) {
+        const t = std.heap.page_allocator.create(Table) catch @panic("tardis: out of memory");
+        t.* = .{};
+        tables[base + proc] = t;
+    }
+    tables[base + proc].?.* = mine.*;
+    _ = s;
+}
+
+/// The running task's process runs another program: its close-on-exec
+/// numbers are closed, and its standard streams are what it has at 0, 1
+/// and 2, where that is no longer what it began with.
+pub fn execed(s: *Sim, stdio: *[3]u32) void {
+    if (!syscalls.supported) return;
+    const t = tableOf(s, false) orelse return;
+    for (0..@as(usize, t.high) + 1) |n| {
+        const e = t.entries[n];
+        if (e.gen == t.gen and !e.closed and e.cloexec) _ = closeNumber(s, @intCast(n), .{ .internal = e.internal });
+    }
+    for (t.std_cloexec, 0..) |yes, n| if (yes) setNumber(s, n, .{ .closed = true });
+    for (stdio, 0..) |*v, n| switch (lookup(s, @intCast(n))) {
+        .internal => v.* = pipe_mod.number_base + @as(u32, @intCast(n)),
+        .closed => v.* = pipe_mod.closed_value,
+        .unknown => {},
+    };
+}
+
+/// The limits a process has, by Linux's defaults; none can be set.
+fn limitOf(pid: i32, resource: u32, new: u64, old: u64) ?u64 {
+    if (pid != 0 or new != 0) return null;
+    if (resource >= 16) return fail(.INVAL);
+    const none = std.math.maxInt(u64);
+    if (old != 0) @as(*align(1) [2]u64, @ptrFromInt(old)).* = switch (resource) {
+        3 => .{ 8 << 20, none }, // RLIMIT_STACK
+        4 => .{ 0, none }, // RLIMIT_CORE
+        7 => .{ numbers_max, numbers_max }, // RLIMIT_NOFILE
+        else => .{ none, none },
+    };
+    return 0;
+}
+
+/// Whether standard descriptor `n`, one nothing was put in place of, is
+/// close-on-exec; from now on, if `set` says so.
+fn stdFlag(s: *Sim, n: usize, set: ?bool) u64 {
+    const t = tableOf(s, set != null) orelse return if (set == null) 0 else fail(.NOMEM);
+    if (set) |x| {
+        t.std_cloexec[n] = x;
+        return 0;
+    }
+    return @intFromBool(t.std_cloexec[n]);
+}
+
+/// The file that number `n` of the running task's process leads to.
+pub fn inodeOfNumber(s: *Sim, n: u8) ?vfs_mod.InodeId {
+    if (!syscalls.supported) return null;
+    const h = switch (lookup(s, n)) {
+        .internal => |x| handleOf(s, resolve(s, x)) orelse return null,
+        else => return null,
+    };
+    return h.inode;
+}
+
+/// Process `proc` of `node`, which is about to begin, has at `to` what the
+/// running task's has at `n`.
+pub fn handNumber(s: *Sim, n: u8, node: u16, proc: u8, to: usize) bool {
+    if (!syscalls.supported) return false;
+    const internal = switch (lookup(s, n)) {
+        .internal => |x| x,
+        else => return false,
+    };
+    const slot = &tables[@as(usize, node) * Sim.procs_per_node + proc];
+    if (slot.* == null) {
+        slot.* = std.heap.page_allocator.create(Table) catch return false;
+        slot.*.?.* = .{};
+    }
+    const t = slot.*.?;
+    t.entries[to] = .{ .gen = t.gen, .internal = internal };
+    t.high = @max(t.high, @as(u32, @intCast(to)));
+    return true;
+}
+
+/// Whether another process of the running task's node has a number for
+/// `internal` too.
+fn sharedNumber(s: *Sim, internal: i32) bool {
+    // A request of a ring keeps it open.
+    if (sysuring.holds(s.currentNode(), internal)) return true;
+    if (Sim.programOf(s.currentProc()) == null and !s.hasPrograms()) return false;
+    const base = @as(usize, s.currentNode()) * Sim.procs_per_node;
+    for (tables[base..][0..Sim.procs_per_node], 0..) |slot, proc| {
+        if (proc == s.currentProc()) continue;
+        const t = slot orelse continue;
+        for (t.entries[0 .. @as(usize, t.high) + 1]) |*e| {
+            if (e.gen == t.gen and !e.closed and e.internal == internal) return true;
+        }
+    }
+    return false;
+}
+
+/// The running task's process closes its number for a descriptor others
+/// have too: its POSIX locks on the file go all the same.
+fn letGo(s: *Sim, internal: i32) void {
+    const fd = resolve(s, internal);
+    if (!simulated(fd) or fd == root_fd or fd == random_fd) return;
+    const h = handleOf(s, fd) orelse return;
+    if (dropPosixLocks(s.currentNode(), posixOwner(s.currentProc()), h.inode)) s.wakeNetwork();
+    for (&waiters) |*w| if (w.used and w.node == s.currentNode() and w.proc == s.currentProc() and w.number == internal) {
+        w.number_closed = true;
+    };
+}
+
+/// What `std.Io` does with a standard stream of a program `execve`
+/// started: the system call on its number.
+/// Null while it would wait, which is `std.Io`'s to do.
+pub fn readStream(s: *Sim, n: u8, data: []const []u8) !?usize {
+    if (!syscalls.supported) return error.Unexpected;
+    for (data) |d| {
+        if (d.len == 0) continue;
+        const got = try streamCall(s, 0, n, @intFromPtr(d.ptr), d.len) orelse return null;
+        return if (got == 0) error.EndOfStream else got;
+    }
+    return 0;
+}
+
+pub fn writeStream(s: *Sim, n: u8, header: []const u8, data: []const []const u8, splat: usize) !?usize {
+    if (!syscalls.supported) return error.Unexpected;
+    if (header.len != 0) return streamCall(s, 1, n, @intFromPtr(header.ptr), header.len);
+    for (data, 0..) |d, i| {
+        if (d.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+        return streamCall(s, 1, n, @intFromPtr(d.ptr), d.len);
+    }
+    return 0;
+}
+
+fn streamCall(s: *Sim, number: u64, n: u8, ptr: u64, len: usize) !?usize {
+    const own = switch (lookup(s, n)) {
+        .internal => |x| sysfd.nonblocking(x) or sysnet.nonblocking(x),
+        else => false,
+    };
+    const rc = blk: {
+        const was = s.neverWait(true);
+        defer _ = s.neverWait(was);
+        break :blk emulate(number, &.{ n, ptr, len, 0, 0, 0 }) orelse return error.Unexpected;
+    };
+    if (@as(i64, @bitCast(rc)) >= 0 and rc != syscalls.refused) return rc;
+    return switch (@as(E, @fromBackingInt(@intCast(-@as(i64, @bitCast(rc)))))) {
+        .PIPE => error.BrokenPipe,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .AGAIN => if (own) error.WouldBlock else null,
+        .INTR => null,
+        .NOSPC => error.NoSpaceLeft,
+        .IO => error.InputOutput,
+        .BADF => if (number == 0) error.NotOpenForReading else error.NotOpenForWriting,
+        else => error.Unexpected,
+    };
+}
+
+pub fn closeStream(s: *Sim, n: u8) void {
+    if (!syscalls.supported) return;
+    _ = closeNumber(s, n, lookup(s, n));
+}
+
+/// `fchdir` of a program: null in any other process.
+pub fn changeDirTo(s: *Sim, n: u64) ?u64 {
+    if (Sim.programOf(s.currentProc()) == null) return null;
+    s.yieldPoint();
+    const fd = switch (lookup(s, fdOf(n))) {
+        .internal => |x| resolve(s, x),
+        .closed => return fail(.BADF),
+        .unknown => return fail(.NOTDIR),
+    };
+    if (fd == root_fd) return s.changeDirTo(vfs_mod.root_inode);
+    if (!simulated(fd)) return fail(.NOTDIR);
+    const h = handleOf(s, fd) orelse return fail(if (fd == random_fd) .NOTDIR else .BADF);
+    return s.changeDirTo(h.inode) orelse fail(.NOTDIR);
 }
 
 /// Whether a number of one of `node`'s processes names `internal`: a
@@ -595,12 +813,12 @@ fn freeNumber(s: *Sim, min: usize) ?usize {
 /// Gives `internal` the lowest free number from `min` up. `numbered`
 /// has made sure of one before the call; with none (a table that could
 /// not be made) it is closed again and the call fails with `EMFILE`.
-fn give(s: *Sim, internal: i32, min: usize) u64 {
+fn give(s: *Sim, internal: i32, min: usize, cloexec: bool) u64 {
     const n = freeNumber(s, min) orelse {
         _ = inner(s, 3, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 });
         return fail(.MFILE);
     };
-    setNumber(s, n, .{ .internal = internal });
+    setNumber(s, n, .{ .internal = internal, .cloexec = cloexec });
     return n;
 }
 
@@ -613,6 +831,7 @@ fn descriptorArgs(number: u64) u8 {
         42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288, 299, 307 => 0b1,
         232, 281, 441, 286, 287, 282, 289 => 0b1,
         233 => 0b101, // epoll_ctl
+        426, 427 => 0b1, // io_uring_enter, io_uring_register
         257, 262, 263, 258, 267, 269, 439, 332, 260, 268, 452 => 0b1, // relative to a directory
         264, 316, 265 => 0b101, // renameat, renameat2, linkat
         9 => 0b10000, // mmap
@@ -679,6 +898,14 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         .unknown => if (fdOf(a[2]) < 0 or fdOf(a[2]) > 2) return fail(.BADF),
     };
     const dupfd = number == 72 and (cmd == 0 or cmd == 1030);
+    // The flag of a standard descriptor of a program's own.
+    if (first_look == .unknown and first >= 0 and first <= 2 and Sim.programOf(s.currentProc()) != null) {
+        const set: ?bool = if (number == 72 and cmd == 2) a[2] & 1 != 0 else if (number == 16 and (cmd == 0x5451 or cmd == 0x5450)) cmd == 0x5451 else null;
+        if (set != null or number == 72 and cmd == 1) {
+            s.yieldPoint();
+            return stdFlag(s, @intCast(first), set);
+        }
+    }
     switch (number) {
         3 => return closeNumber(s, first, first_look),
         72 => if (dupfd and first_look == .internal and a[2] >= numbers_max) return fail(.INVAL), // F_DUPFD's minimum
@@ -690,7 +917,7 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
     // connection queued, an `open` creates nothing). A duplicate's source
     // is looked at before its number, as Linux's `dup` does.
     const makes: u2 = switch (number) {
-        2, 85, 257, 41, 43, 288, 284, 290, 283, 213, 291 => 1,
+        2, 85, 257, 41, 43, 288, 284, 290, 283, 213, 291, 425 => 1,
         282, 289 => if (fdOf(a[0]) == -1) 1 else 0,
         32 => if (first_look == .internal) 1 else 0,
         72 => if (dupfd and first_look == .internal) 1 else 0,
@@ -710,6 +937,11 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         // never `EMFILE`.)
         if (number == 32 or number == 72) s.vfs.openFilesFree(1) catch return fail(.MFILE);
     }
+    if (number == 16 and first_look == .internal and (cmd == 0x5451 or cmd == 0x5450)) { // FIOCLEX, FIONCLEX
+        s.yieldPoint();
+        tableOf(s, false).?.entries[@intCast(first)].cloexec = cmd == 0x5451;
+        return 0;
+    }
     const rc = inner(s, number, &b) orelse {
         // On a standard descriptor the program put another in place of:
         // not the test's to answer.
@@ -717,24 +949,42 @@ fn numbered(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         return null;
     };
     if (@as(i64, @bitCast(rc)) < 0) return rc;
+    // Each call's flag is `O_CLOEXEC`'s bit.
+    const asked: u64 = switch (number) {
+        2, 41, 53, 283, 290, 293 => a[1],
+        257 => a[2],
+        288, 289 => a[3],
+        291 => a[0],
+        425 => o_cloexec, // always
+        72 => if (cmd == 1030) o_cloexec else 0,
+        else => 0,
+    };
+    const cloexec = asked & o_cloexec != 0;
     return switch (number) {
-        282, 289 => if (fdOf(a[0]) == -1) give(s, @bitCast(@as(u32, @truncate(rc))), 0) else a[0],
-        2, 85, 257, 41, 43, 288, 32, 284, 290, 283, 213, 291 => give(s, @bitCast(@as(u32, @truncate(rc))), 0),
-        72 => if (dupfd) give(s, @bitCast(@as(u32, @truncate(rc))), @intCast(a[2])) else rc,
-        22, 293 => givePair(s, a[0], rc),
-        53 => givePair(s, a[3], rc),
+        282, 289 => if (fdOf(a[0]) == -1) give(s, @bitCast(@as(u32, @truncate(rc))), 0, cloexec) else a[0],
+        2, 85, 257, 41, 43, 288, 32, 284, 290, 283, 213, 291, 425 => give(s, @bitCast(@as(u32, @truncate(rc))), 0, cloexec),
+        72 => if (dupfd)
+            give(s, @bitCast(@as(u32, @truncate(rc))), @intCast(a[2]), cloexec)
+        else if (first_look == .internal and (cmd == 1 or cmd == 2)) blk: { // F_GETFD, F_SETFD
+            const e = &tableOf(s, false).?.entries[@intCast(first)];
+            if (cmd == 1) break :blk @intFromBool(e.cloexec);
+            e.cloexec = a[2] & 1 != 0;
+            break :blk 0;
+        } else rc,
+        22, 293 => givePair(s, a[0], rc, cloexec),
+        53 => givePair(s, a[3], rc, cloexec),
         else => rc,
     };
 }
 
 /// A pipe's or a pair's two descriptors, written where `out_ptr` says:
 /// each given a number in its place.
-fn givePair(s: *Sim, out_ptr: u64, rc: u64) u64 {
+fn givePair(s: *Sim, out_ptr: u64, rc: u64, cloexec: bool) u64 {
     // `numbered` found room for both first; this cannot fail.
     const out: *align(1) [2]i32 = @ptrFromInt(out_ptr);
     const internal = out.*;
-    const one = give(s, internal[0], 0);
-    const two = give(s, internal[1], 0);
+    const one = give(s, internal[0], 0, cloexec);
+    const two = give(s, internal[1], 0, cloexec);
     out.* = .{ @intCast(one), @intCast(two) };
     return rc;
 }
@@ -748,15 +998,29 @@ fn closeNumber(s: *Sim, n: i32, look: Lookup) ?u64 {
         .closed => return fail(.BADF),
         .unknown => {
             if (n < 0 or n > 2) return inner(s, 3, &.{ @as(u32, @bitCast(n)), 0, 0, 0, 0, 0 });
-            if (n == stderr_number) return null;
+            if (n == stderr_number and stderrKept(s)) return null;
             _ = tableOf(s, true) orelse return fail(.NOMEM);
             setNumber(s, @intCast(n), .{ .closed = true });
             return 0;
         },
         .internal => |x| {
-            const rc = inner(s, 3, &.{ @as(u32, @bitCast(x)), 0, 0, 0, 0, 0 }) orelse return null;
-            if (rc != fail(.BADF)) setNumber(s, @intCast(n), .{ .closed = true });
-            return rc;
+            if (sharedNumber(s, x)) {
+                s.yieldPoint();
+                // Not if the others closed theirs meanwhile.
+                if (sharedNumber(s, x)) {
+                    letGo(s, x);
+                    setNumber(s, @intCast(n), .{ .closed = true });
+                    return 0;
+                }
+            }
+            // The number is free first, as Linux's: a `fork` meanwhile is of
+            // a process that no longer has it.
+            const was = tableOf(s, false).?.entries[@intCast(n)];
+            setNumber(s, @intCast(n), .{ .closed = true });
+            return inner(s, 3, &.{ @as(u32, @bitCast(x)), 0, 0, 0, 0, 0 }) orelse {
+                if (lookup(s, n) == .closed) setNumber(s, @intCast(n), was);
+                return null;
+            };
         },
     }
 }
@@ -783,7 +1047,7 @@ fn dup2(s: *Sim, old_arg: u64, new_arg: u64, flags: u32, three: bool) ?u64 {
         };
     }
     if (new >= numbers_max) return fail(.BADF);
-    if (new == stderr_number) return null;
+    if (new == stderr_number and stderrKept(s)) return null;
     // A free number at the test's limit of open files: Linux's is past
     // `RLIMIT_NOFILE` then, every one below it taken, and `EBADF`.
     if (lookup(s, @intCast(new)) != .internal) s.vfs.openFilesFree(1) catch return fail(.BADF);
@@ -794,16 +1058,20 @@ fn dup2(s: *Sim, old_arg: u64, new_arg: u64, flags: u32, three: bool) ?u64 {
     };
     const d = inner(s, 32, &.{ @as(u32, @bitCast(internal)), 0, 0, 0, 0, 0 }) orelse return null;
     if (@as(i64, @bitCast(d)) < 0) return d;
-    // The number taken is closed first, silently, as Linux's.
-    switch (lookup(s, @intCast(new))) {
-        .internal => |x| _ = inner(s, 3, &.{ @as(u32, @bitCast(x)), 0, 0, 0, 0, 0 }),
-        else => {},
-    }
     _ = tableOf(s, true) orelse {
         _ = inner(s, 3, &.{ d, 0, 0, 0, 0, 0 });
         return fail(.NOMEM);
     };
-    setNumber(s, new, .{ .internal = @bitCast(@as(u32, @truncate(d))) });
+    const taken = lookup(s, @intCast(new));
+    setNumber(s, new, .{ .internal = @bitCast(@as(u32, @truncate(d))), .cloexec = flags & o_cloexec != 0 });
+    // What had the number is closed, silently, as Linux's: after the
+    // other is in its place, which is one step.
+    switch (taken) {
+        .internal => |x| if (sharedNumber(s, x)) letGo(s, x) else {
+            _ = inner(s, 3, &.{ @as(u32, @bitCast(x)), 0, 0, 0, 0, 0 });
+        },
+        else => {},
+    }
     return new;
 }
 
@@ -812,15 +1080,22 @@ const close_range_cloexec = 4;
 
 /// `close_range`: every open number from `first` to `last`. As Linux's:
 /// `EINVAL` for another flag or a range that ends before it begins;
-/// `CLOSE_RANGE_CLOEXEC` only marks them, which changes nothing here
-/// (there is no `exec`); standard input or output in the range that is
+/// `CLOSE_RANGE_CLOEXEC` only marks them; standard input or output in the range that is
 /// still the test's is closed for the program, as `close` closes it; a
 /// range over standard error is a stray (`stderr_number`).
 fn closeRange(s: *Sim, first: u32, last: u32, flags: u32) ?u64 {
     if (flags & ~@as(u32, close_range_unshare | close_range_cloexec) != 0) return fail(.INVAL);
     if (first > last) return fail(.INVAL);
-    if (flags & close_range_cloexec != 0) return 0;
-    if (first <= stderr_number and last >= stderr_number) return null;
+    if (flags & close_range_cloexec != 0) {
+        if (first >= numbers_max) return 0;
+        if (first <= 2) for (first..@min(last, 2) + 1) |n| {
+            if (lookup(s, @intCast(n)) == .unknown) _ = stdFlag(s, @intCast(n), true);
+        };
+        const t = tableOf(s, false) orelse return 0;
+        for (first..@as(usize, @min(last, numbers_max - 1)) + 1) |n| t.entries[n].cloexec = true;
+        return 0;
+    }
+    if (first <= stderr_number and last >= stderr_number and stderrKept(s)) return null;
     if (first >= numbers_max) return 0;
     const end = @min(last, numbers_max - 1);
     var n = first;
@@ -935,6 +1210,7 @@ pub fn resetRun() void {
     sysfd.reset();
     systhread.reset();
     syssignal.reset();
+    sysproc.reset();
     dups = @splat(.{});
     orphans = @splat(.{});
     ranges = @splat(.{});
@@ -1050,6 +1326,8 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         56, 435, 334, 273, 24, 60, 186, 218, 11 => return systhread.emulate(s, number, a),
         else => {},
     }
+    if (number >= 425 and number <= 427) return sysuring.emulate(s, number, a);
+    if (sysproc.handles(number)) return sysproc.emulate(s, number, a);
     if (syssignal.handles(number)) return syssignal.emulate(s, number, a);
     // Pipes, eventfds, timerfds, signalfds and epoll sets (`sysfd.zig`).
     switch (number) {
@@ -1161,8 +1439,10 @@ fn inner(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         94 => changePath(s, at_fdcwd, a[0], at_symlink_nofollow, .{ .owner = .{ @truncate(a[1]), @truncate(a[2]) } }), // lchown
         260 => changePath(s, fd, a[1], @truncate(a[4]), .{ .owner = .{ @truncate(a[2]), @truncate(a[3]) } }), // fchownat
         95 => umask(s, @truncate(a[0])),
-        79 => getcwd(a[0], a[1]),
+        79 => getcwd(s, a[0], a[1]),
         63 => uname(a[0]),
+        302 => limitOf(@bitCast(@as(u32, @truncate(a[0]))), @truncate(a[1]), a[2], a[3]), // prlimit64
+        97 => limitOf(0, @truncate(a[0]), 0, a[1]), // getrlimit
         102, 107 => s.currentUser().uid, // getuid, geteuid
         104, 108 => s.currentUser().gid, // getgid, getegid
         228 => clockGettime(s, @truncate(a[0]), a[1]),
@@ -1587,8 +1867,11 @@ fn lastIsLink(s: *Sim, dirfd: i32, path: []const u8) bool {
 }
 
 fn kindAt(s: *Sim, dirfd: i32, path: []const u8, follow: bool) ?vfs_mod.Kind {
-    const base: vfs_mod.InodeId = if (dirfd == at_fdcwd or dirfd == root_fd or (path.len > 0 and path[0] == '/'))
+    const own = if (dirfd == at_fdcwd) s.programDir() orelse vfs_mod.root_handle_value else vfs_mod.root_handle_value;
+    const base: vfs_mod.InodeId = if (dirfd == root_fd or (path.len > 0 and path[0] == '/'))
         vfs_mod.root_inode
+    else if (dirfd == at_fdcwd)
+        (if (own == vfs_mod.root_handle_value) vfs_mod.root_inode else (s.vfs.handle(own) catch return null).inode)
     else
         (handleOf(s, dirfd) orelse return null).inode;
     const ino = s.vfs.lookupEx(base, path, follow) catch return null;
@@ -2010,11 +2293,11 @@ const Mapping = struct { used: bool = false, backing: u8 = 0, addr: u64 = 0, len
 pub const mappings_max = 64;
 threadlocal var mappings: [mappings_max]Mapping = @splat(.{});
 
-fn real(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) u64 {
+pub fn real(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) u64 {
     return syscalls.rawUntrapped(number, a, b, c, d, e, f);
 }
 
-fn failed(rc: u64) bool {
+pub fn failed(rc: u64) bool {
     return @as(i64, @bitCast(rc)) < 0;
 }
 
@@ -2149,6 +2432,7 @@ pub fn beforeCrash(s: *Sim, node: ?u16, mode: Sim.CrashMode) void {
 /// `mmap` of a simulated file.
 fn mapFile(s: *Sim, a: *const [6]u64) ?u64 {
     const fd = resolve(s, fdOf(a[4]));
+    if (sysfd.ringOf(s, fd)) |index| return sysuring.map(index, a);
     if (!simulated(fd) or fd == random_fd) return null;
     if (fd == root_fd) return fail(.NODEV);
     const h = handleOf(s, fd) orelse return fail(.BADF);
@@ -2954,8 +3238,20 @@ fn descriptorPath(s: *Sim, fd: i32, buf: *[path_bytes_max]u8) DescriptorPath {
 }
 
 /// The working directory is the root of the node's filesystem.
-fn getcwd(buf_ptr: u64, len: u64) u64 {
+fn getcwd(s: *Sim, buf_ptr: u64, len: u64) u64 {
     if (buf_ptr == 0) return fail(.FAULT);
+    if (s.programDir()) |own| if (own != vfs_mod.root_handle_value) {
+        var text: [path_bytes_max]u8 = undefined;
+        const path = switch (descriptorPath(s, @bitCast(own | fd_bit), &text)) {
+            .path => |p| p,
+            else => return fail(.NOENT),
+        };
+        if (len < path.len + 1) return fail(.RANGE);
+        const out: [*]u8 = @ptrFromInt(buf_ptr);
+        @memcpy(out[0..path.len], path);
+        out[path.len] = 0;
+        return path.len + 1;
+    };
     if (len < 2) return fail(.RANGE);
     const buf: [*]u8 = @ptrFromInt(buf_ptr);
     buf[0] = '/';

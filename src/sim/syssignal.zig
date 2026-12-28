@@ -41,6 +41,7 @@ const Sim = @import("Sim.zig");
 const signal = @import("signal.zig");
 const syscalls = @import("syscalls.zig");
 const sysemu = @import("sysemu.zig");
+const sysproc = @import("sysproc.zig");
 const sysfd = @import("sysfd.zig");
 const sysstep = @import("sysstep.zig");
 const systhread = @import("systhread.zig");
@@ -118,6 +119,7 @@ const sa_onstack = 0x08000000;
 const sa_restart = 0x10000000;
 const sa_nodefer = 0x40000000;
 const sa_resethand = 0x80000000;
+const sa_nocldwait = 2;
 
 /// What a process has asked for.
 const Proc = struct {
@@ -358,6 +360,11 @@ pub fn asked(node: NodeId, proc: u8) bool {
 
 /// Program `child`, which process `proc` of `node` started, has ended.
 pub fn childEnded(s: *Sim, node: NodeId, proc: u8, child: u8, term: std.process.Child.Term) void {
+    _ = send(s, find(node, proc).?, null, childInfo(s, node, child, term), 0);
+}
+
+/// What `SIGCHLD` says of `child`, and `waitid`.
+pub fn childInfo(s: *Sim, node: NodeId, child: u8, term: std.process.Child.Term) Info {
     var info: Info = .{ .signo = sigchld, .pid = sysemu.pidOf(node, child), .uid = s.userOf(node, child).uid };
     info.code, info.value = switch (term) {
         .exited => |code| .{ 1, code }, // CLD_EXITED
@@ -365,7 +372,7 @@ pub fn childEnded(s: *Sim, node: NodeId, proc: u8, child: u8, term: std.process.
         .signal => |sig| .{ 2, @backingInt(sig) },
         else => .{ 1, 0 },
     };
-    _ = send(s, find(node, proc).?, null, info, 0);
+    return info;
 }
 
 /// `Env.signalProcess` to such a process.
@@ -523,7 +530,7 @@ const reg_flags = 17;
 const gregs_len = 23;
 
 /// The kernel's `struct ucontext`: what a signal frame holds of a thread.
-const Context = extern struct {
+pub const Context = extern struct {
     flags: u64,
     link: u64,
     stack: Alt,
@@ -560,7 +567,7 @@ fn floatBytes(at: u64) usize {
 fn restarts(s: *Sim, number: u64, a: *const [6]u64) bool {
     return switch (number) {
         34, 130, 128 => false, // pause, rt_sigsuspend, rt_sigtimedwait
-        7, 271, 23, 270, 232, 281, 441 => false, // poll, ppoll, select, pselect6, epoll_wait and its kin
+        7, 271, 23, 270, 232, 281, 441, 426 => false, // poll, ppoll, select, pselect6, epoll_wait and its kin, io_uring_enter
         35, 230 => false, // nanosleep, clock_nanosleep
         // futex: a wait with no limit, and always the lock of a mutex that
         // inherits priorities
@@ -715,7 +722,7 @@ const Hop = struct {
 };
 const handlers_max = pending_max;
 /// More than any processor's `XSAVE` area.
-const float_max = 32 * 1024;
+pub const float_max = 32 * 1024;
 /// Mapped when a thread's first handler runs, and kept.
 threadlocal var hop: ?*Hop = null;
 
@@ -724,15 +731,63 @@ fn begin(gregs: [*]u64) void {
     if (hop == null) hop = std.heap.page_allocator.create(Hop) catch @panic("tardis: out of memory");
     const h = hop.?;
     h.count = 0;
-    h.outer = contextOf(gregs).*;
+    h.float_len = copyContext(gregs, &h.outer, &h.float);
+}
+
+/// Copies what the thread at `gregs` goes on with; how long its
+/// floating-point state is.
+pub fn copyContext(gregs: [*]u64, outer: *Context, float: *align(64) [float_max]u8) usize {
+    outer.* = contextOf(gregs).*;
     // What it is stepped by is said anew at the end.
-    h.outer.gregs[reg_flags] &= ~trap_flag;
-    h.float_len = 0;
-    if (h.outer.fpstate == 0) return;
-    h.float_len = floatBytes(h.outer.fpstate);
-    if (h.float_len > float_max) @panic("tardis: a signal frame's floating-point state is larger than there is room for");
-    @memcpy(h.float[0..h.float_len], @as([*]const u8, @ptrFromInt(h.outer.fpstate))[0..h.float_len]);
-    h.outer.fpstate = @intFromPtr(&h.float);
+    outer.gregs[reg_flags] &= ~trap_flag;
+    if (outer.fpstate == 0) return 0;
+    const len = floatBytes(outer.fpstate);
+    if (len > float_max) @panic("tardis: a signal frame's floating-point state is larger than there is room for");
+    @memcpy(float[0..len], @as([*]const u8, @ptrFromInt(outer.fpstate))[0..len]);
+    outer.fpstate = @intFromPtr(float);
+    return len;
+}
+
+/// Process `proc` begins as the running task's does, its first task `id`
+/// too: handlers, ignored signals and mask (`fork`). It shares its
+/// parent's memory if `vm`, and has then no alternate stack.
+pub fn forked(s: *Sim, proc: u8, id: TaskId, vm: bool) void {
+    cloned(s, id);
+    if (!vm) if (threadOf(id)) |t| if (threadOf(s.current)) |me| {
+        t.alt = me.alt;
+    };
+    const from_index = find(s.currentNode(), s.currentProc()) orelse return;
+    const index = need(s, s.currentNode(), proc) orelse return;
+    procs.?[index].actions = procs.?[from_index].actions;
+}
+
+/// The running task's process runs another program: no handler is left, and
+/// no timer but `alarm`'s, which goes on.
+pub fn execed(s: *Sim) void {
+    if (threadOf(s.current)) |me| me.* = .{ .mask = me.mask };
+    const index = find(s.currentNode(), s.currentProc()) orelse return;
+    for (&procs.?[index].actions) |*a| if (a.handler > 1) {
+        a.* = .{};
+    };
+    var goes_on = false;
+    for (&timers) |*t| if (t.used and t.proc == index) {
+        if (t.id == null) goes_on = true else t.used = false;
+    };
+    // Who waited for it went with the process's other tasks.
+    if (goes_on and procs.?[index].runner == null) procs.?[index].runner = s.spawnRunner(runTimers, std.mem.asBytes(&index));
+}
+
+/// Whether the running task's stack pointer `sp` is on its alternate stack.
+pub fn onAltNow(s: *Sim, sp: u64) bool {
+    const me = threadOf(s.current) orelse return false;
+    return onAlt(me, sp);
+}
+
+/// Whether the process does not want to hear how its children ended.
+pub fn reaps(node: NodeId, proc: u8) bool {
+    const index = find(node, proc) orelse return false;
+    const action = procs.?[index].actions[sigchld];
+    return action.handler == 1 or action.flags & sa_nocldwait != 0;
 }
 
 const trap_flag: u64 = 0x100;
@@ -1107,30 +1162,37 @@ fn may(s: *Sim, node: NodeId, proc: u8) bool {
 
 fn kill(s: *Sim, pid: i32, number: u64) ?u64 {
     const sig: u32 = @truncate(number);
-    if (sig > 64) return fail(.INVAL);
+    // Looked at once a process is found, as Linux does.
+    const valid = sig <= 64;
     s.yieldPoint();
     const node = s.currentNode();
     const me = s.currentProc();
     if (pid > 0) {
         const proc = procOf(s, pid) orelse return fail(.SRCH);
+        if (!valid) return fail(.INVAL);
         // One session: `CONT` may always be sent.
         if (sig != sigcont and !may(s, node, proc)) return fail(.PERM);
         return if (sig == 0) 0 else to(s, node, proc, null, from(s, @intCast(sig), si_user));
     }
-    // A process group: the simulation has one to a node.
-    if (pid < -1 and pid != -sysemu.pidOf(node, 0)) return fail(.SRCH);
+    // A process group (`sysproc.zig`): a node has one unless a process
+    // says otherwise.
+    const group = if (pid == 0) sysproc.groupOf(node, me) else -pid;
+    const mine = pid == -1 or sysproc.groupOf(node, me) == group;
     var any = false;
     var allowed = false;
     for (0..Sim.procs_per_node) |i| {
         const proc: u8 = @intCast(i);
         // -1: every process but the caller. The caller, last.
-        if (proc == me or !s.processRuns(node, proc)) continue;
+        if (proc == me or !s.processIs(node, proc)) continue;
+        if (pid != -1 and sysproc.groupOf(node, proc) != group) continue;
         any = true;
+        if (!valid) continue;
         if (sig != sigcont and !may(s, node, proc)) continue;
         allowed = true;
         if (sig != 0) _ = to(s, node, proc, null, from(s, @intCast(sig), si_user));
     }
-    if (pid != -1) {
+    if (!valid) return fail(if (any or (pid != -1 and mine)) .INVAL else .SRCH);
+    if (pid != -1 and mine) {
         if (sig != 0) return to(s, node, me, null, from(s, @intCast(sig), si_user));
         return 0;
     }
@@ -1138,18 +1200,20 @@ fn kill(s: *Sim, pid: i32, number: u64) ?u64 {
 }
 
 /// The process of the running task's node whose number is `pid`.
-fn procOf(s: *Sim, pid: i32) ?u8 {
+pub fn procOf(s: *Sim, pid: i32) ?u8 {
     const node = s.currentNode();
     const me = s.currentProc();
     if (sysemu.pidOf(node, me) == pid) return me;
     for (0..Sim.procs_per_node) |i| {
         const proc: u8 = @intCast(i);
-        if (s.processRuns(node, proc) and sysemu.pidOf(node, proc) == pid) return proc;
+        if (s.processIs(node, proc) and sysemu.pidOf(node, proc) == pid) return proc;
     }
     return null;
 }
 
 fn to(s: *Sim, node: NodeId, proc: u8, task: ?TaskId, info: Info) ?u64 {
+    // One that has ended, and that nobody has waited for: it hears nothing.
+    if (!s.processRuns(node, proc)) return 0;
     const index = need(s, node, proc) orelse return null;
     return send(s, index, task, info, 0);
 }
@@ -1253,6 +1317,12 @@ pub fn under(s: *Sim, ptr: u64, size: u64) ?u64 {
 pub fn brokenPipe(s: *Sim) void {
     const index = find(s.currentNode(), s.currentProc()) orelse return;
     _ = send(s, index, s.current, from(s, sigpipe, si_user), 0);
+}
+
+/// The same for the process: a request of its ring made it.
+pub fn brokenPipeOf(s: *Sim) void {
+    const index = find(s.currentNode(), s.currentProc()) orelse return;
+    _ = send(s, index, null, from(s, sigpipe, si_user), 0);
 }
 
 // --- timers ---------------------------------------------------------------------

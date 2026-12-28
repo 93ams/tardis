@@ -42,7 +42,9 @@ const sysemu = @import("sysemu.zig");
 const sysnet = @import("sysnet.zig");
 const sysfd = @import("sysfd.zig");
 const systhread = @import("systhread.zig");
+const sysuring = @import("sysuring.zig");
 const syssignal = @import("syssignal.zig");
+const sysproc = @import("sysproc.zig");
 const tasktls = @import("tasktls.zig");
 const ionet = Io.net;
 
@@ -184,12 +186,12 @@ const State = enum(u8) { free, runnable, blocked, finished };
 pub const programs_max = 16;
 pub const program_name_bytes = 64;
 pub const procs_max = 16;
-const proc_args_max = 32;
-const proc_argv_bytes = 2048;
+pub const proc_args_max = 32;
+pub const proc_argv_bytes = 2048;
 /// A child's environment (`SpawnOptions.environ_map`): variables, and the
 /// bytes of their names and values together.
-pub const proc_env_max = 32;
-const proc_env_bytes = 2048;
+pub const proc_env_max = 256;
+pub const proc_env_bytes = 32 * 1024;
 /// Files and directories a child is given beside its standard streams.
 pub const proc_given_max = 16;
 /// The program registered under this name runs any command no other
@@ -208,9 +210,13 @@ pub const Program = struct {
 /// A spawned process: a task on its parent's node running a registered
 /// program, with its own copy of the arguments and the child's ends of
 /// its standard streams.
+const ProcEnv = struct { vars: [proc_env_max][2][]const u8, bytes: [proc_env_bytes]u8 };
+
 const Proc = struct {
     used: bool = false,
     generation: u16 = 0,
+    /// Which one it is of those the run started.
+    started: u64 = 0,
     task: TaskId = 0,
     node: NodeId = 0,
     /// The child's standard streams (handle values).
@@ -224,9 +230,9 @@ const Proc = struct {
     /// Its working directory: a handle of its own, closed when it exits
     /// (the root's value where it has none of its own).
     cwd: u32 = vfs_mod.root_handle_value,
-    envc: u8 = 0,
-    env: [proc_env_max][2][]const u8 = undefined,
-    env_bytes: [proc_env_bytes]u8 = undefined,
+    envc: u16 = 0,
+    /// In its place of `Sim.proc_envs`, if it has any.
+    env: [][2][]const u8 = &.{},
     /// The files, pipe ends and directories it was given beside its
     /// standard streams (`SpawnOptions.inherit_files`, `inherit_dirs`):
     /// the open files of its parent, on which it has its own hold.
@@ -274,6 +280,10 @@ pub const Block = union(enum) {
     /// A loop that waits for another task by reading memory
     /// (`sysstep.zig`), until one has run.
     spin,
+    /// For the child it forked to call `execve` or end (`sysproc.zig`).
+    forked: TaskId,
+    /// For a child of its process to end (`wait4`).
+    child,
 };
 
 const Start = union(enum) {
@@ -304,6 +314,9 @@ const Task = struct {
     /// Waits for its process's timers (`spawnRunner`): none of the
     /// process's own work, and gone with it.
     runner: bool = false,
+    /// Runs the requests of a process's `io_uring`, as the kernel would:
+    /// its calls never wait.
+    worker: bool = false,
     /// System-call mode: a signal ends the wait it is in, or ended it.
     signaled: enum { no, wakes, ended } = .no,
     /// A signal ends the wait it is in, though no cancel does.
@@ -323,6 +336,8 @@ const Task = struct {
     /// Above 0 inside one of this task's emulated system calls: what it
     /// opens belongs to a descriptor table (`opener`).
     emulating: u8 = 0,
+    /// Its system calls never wait: `EAGAIN` instead (`neverWait`).
+    no_wait: bool = false,
     /// Above 0 while this task's system call acts on a socket that has a
     /// descriptor already (`sysnet.zig`, revision 191): the simulated
     /// socket made for it is not one more (`descriptorsFree`).
@@ -690,7 +705,10 @@ pipes: pipe_mod.Pipes,
 programs: [programs_max]Program,
 program_names: [programs_max][program_name_bytes]u8,
 programs_len: u8,
+programs_started: u64 = 0,
 procs: [procs_max]Proc,
+/// The programs' environments, by slot: none until one has a variable.
+proc_envs: []ProcEnv = &.{},
 boot_count: u32,
 crash_count: u32,
 
@@ -783,6 +801,7 @@ pub fn create(given: Allocator, config: Config) !*Sim {
     s.pipes = .init(gpa);
     s.programs_len = 0;
     s.procs = @splat(.{});
+    s.proc_envs = &.{};
     s.daemon_error = null;
     s.limits_printed = 0;
     s.limits_reached = 0;
@@ -907,6 +926,7 @@ pub fn destroy(s: *Sim) void {
     edges.simDestroyed();
     const gpa = s.gpa;
     if (tls_sim == s) tls_sim = null;
+    if (tls_sim == null) sysuring.forget();
     gpa.free(s.free_ids);
     s.promises.deinit(gpa);
     gpa.free(s.runq_words);
@@ -924,6 +944,7 @@ pub fn destroy(s: *Sim) void {
     }
     s.warm.drop(gpa);
     gpa.free(s.hosts);
+    gpa.free(s.proc_envs);
     gpa.free(s.users);
     gpa.free(s.signals);
     s.pipes.deinit();
@@ -1203,6 +1224,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.prog = no_prog;
     t.reaper = false;
     t.runner = false;
+    t.worker = false;
     t.signaled = .no;
     t.signal_block = false;
     t.woke_by_signal = false;
@@ -1211,6 +1233,7 @@ fn resetTask(s: *Sim, id: TaskId) void {
     t.chaos = false;
     t.rules_quiet = 0;
     t.emulating = 0;
+    t.no_wait = false;
     t.fd_held = 0;
     t.fd_made = false;
     t.rule_draws = @splat(0);
@@ -1935,6 +1958,7 @@ fn switchToTask(s: *Sim, next: TaskId) void {
     s.decider.ctx = &s.tasks[next].keys;
     s.record(.switch_to, prev, next, 0, "");
     s.tasks[prev].in_call = syscalls.parkedInCall(selector);
+    if (syscalls.supported) sysproc.switching(s, prev, next);
     // From here on the named thread-locals are `next`'s.
     s.task_copies.swap(prev, next);
     fiber.switchTo(&s.tasks[prev].ctx, &s.tasks[next].ctx, s.boundsOf(next));
@@ -2679,6 +2703,7 @@ fn fiberMain() callconv(.c) noreturn {
 }
 
 fn finishCurrent(s: *Sim) noreturn {
+    if (syscalls.supported) sysproc.finishing(s);
     s.atomicFlush();
     const id = s.current;
     const t = &s.tasks[id];
@@ -2731,7 +2756,267 @@ fn wakeAwaiter(s: *Sim, id: TaskId) void {
 fn childEnded(s: *Sim, slot: u8) void {
     const p = &s.procs[slot];
     const code = s.tasks[p.task].result_buf[0];
+    // One whose parent does not want to know waits for nobody.
+    if (syscalls.supported and syssignal.reaps(p.node, p.parent)) p.orphan = true;
+    for (s.tasks, 0..) |*t, i| {
+        if (t.state == .blocked and t.block == .child and t.node == p.node and t.proc == p.parent) s.wake(@intCast(i));
+    }
     signal_mod.childEnded(s, p.node, p.parent, programProc(slot), p.term orelse .{ .exited = code });
+}
+
+// --- programs of system-call mode (`sysproc.zig`) ----------------------------
+
+/// A child of the running task's process, which begins with `start` (its
+/// context: the slot): what a program `std.process.spawn` starts has, all
+/// of it its parent's. Null: no room.
+pub fn forkProgram(s: *Sim, start: *const fn (context: *const anyopaque, result: *anyopaque) void) ?u8 {
+    const slot = for (s.procs, 0..) |p, i| {
+        if (!p.used) break i;
+    } else return null;
+    const node = s.currentNode();
+    const p = &s.procs[slot];
+    p.* = .{ .used = true, .started = s.nextStarted(), .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = @splat(pipe_mod.null_value), .parent = s.currentProc() };
+    const context: u8 = @intCast(slot);
+    if (s.currentProg()) |pp| {
+        for (pp.stdio, &p.stdio, &p.holds) |v, *own, *holds| {
+            const held = s.giveToChild(v) catch false;
+            own.* = if (held) v else pipe_mod.closed_value;
+            holds.* = held and !pipe_mod.Pipes.isPipeValue(v);
+        }
+        if (pp.cwd != vfs_mod.root_handle_value) if (s.vfs.handle(pp.cwd)) |h| {
+            p.cwd = s.vfs.openHandle(h.inode, true, false) catch vfs_mod.root_handle_value;
+        } else |_| {};
+        s.setProgramArgs(p, .{ .argv = pp.argv[0..pp.argc], .env = pp.env[0..pp.envc] });
+    }
+    const id = s.spawn(.{ .future = start }, std.mem.asBytes(&context), null, 1) orelse {
+        s.closeStreams(p);
+        s.procCloseCwd(p);
+        p.used = false;
+        return null;
+    };
+    p.task = id;
+    const t = &s.tasks[id];
+    t.prog = context;
+    t.prog_generation = p.generation;
+    // Nobody has to wait for it: what is left of it at the end is no leak.
+    t.daemon = true;
+    const proc = programProc(slot);
+    t.proc = proc;
+    if (s.users.len != 0) s.users[userSlot(node, proc)] = s.users[userSlot(node, s.currentProc())];
+    if (s.signals_used) s.signals[userSlot(node, proc)] = .{ .ignored = s.signals[userSlot(node, s.currentProc())].ignored };
+    sysemu.processStarted();
+    s.record(.spawn, id, 4, slot, "fork");
+    return context;
+}
+
+fn nextStarted(s: *Sim) u64 {
+    s.programs_started += 1;
+    return s.programs_started;
+}
+
+pub const ProgramArgs = struct { argv: []const []const u8, env: []const [2][]const u8 };
+
+/// `args` are not the program's own.
+fn setProgramArgs(s: *Sim, p: *Proc, args: ProgramArgs) void {
+    var at: usize = 0;
+    for (args.argv, 0..) |a, i| {
+        p.argv[i] = p.argv_bytes[at..][0..a.len];
+        @memcpy(p.argv_bytes[at..][0..a.len], a);
+        at += a.len;
+    }
+    p.argc = @intCast(args.argv.len);
+    at = 0;
+    p.envc = 0;
+    // Without the memory for it, it has none.
+    if (args.env.len != 0 and s.makeEnvs()) for (args.env) |kv| s.addVariable(p, &at, kv[0], kv[1]);
+}
+
+/// The program `execve` of `path` runs, once the security layer and the
+/// test's rules have seen it.
+pub fn programToRun(s: *Sim, path: []const u8, argv: []const []const u8) std.process.SpawnError!u8 {
+    s.secCapability(.process_spawn, argv);
+    if (s.rulesAtPath(std.process.SpawnError, .spawn, rootDir(), path)) |e| return e;
+    return s.findProgram(path) orelse error.FileNotFound;
+}
+
+/// The running task, the first of its program and at the top of its own
+/// stack, runs `program` from now on.
+pub fn runProgram(s: *Sim, program: u8, args: *const ProgramArgs) noreturn {
+    const t = &s.tasks[s.current];
+    const slot = t.prog;
+    const p = &s.procs[slot];
+    // Its other threads are gone.
+    if (s.dropTasksOf(p.node, programProc(slot))) s.memoryKept(p.node, programProc(slot));
+    s.endForked();
+    s.setProgramArgs(p, args.*);
+    sysemu.execed(s, &p.stdio);
+    syssignal.execed(s);
+    t.emulating = 0;
+    t.no_wait = false;
+    t.rules_quiet = 0;
+    t.fd_held = 0;
+    t.fd_made = false;
+    t.in_call = false;
+    t.start = .{ .future = s.programs[program].start };
+    s.record(.spawn, s.current, 4, slot, "exec");
+    fiberMain();
+}
+
+/// The running task, the first of its program and on its own stack, ends
+/// it.
+pub fn exitProgram(s: *Sim, code: u8) noreturn {
+    const t = &s.tasks[s.current];
+    t.emulating = 0;
+    t.no_wait = false;
+    s.procExited(t.prog, code, null, null);
+    t.result_buf[0] = code;
+    s.finishCurrent();
+}
+
+/// The running task waits for the child it forked, task `id`.
+pub fn waitForChild(s: *Sim, id: TaskId) void {
+    s.block(.{ .forked = id }, null, false);
+}
+
+pub fn waitsForChild(s: *const Sim, parent: TaskId, id: TaskId) bool {
+    const t = &s.tasks[parent];
+    return t.state == .blocked and t.block == .forked and t.block.forked == id;
+}
+
+pub fn childLetsGo(s: *Sim, parent: TaskId) void {
+    if (s.tasks[parent].state == .blocked and s.tasks[parent].block == .forked) {
+        s.touchGlobal();
+        s.wake(parent);
+    }
+}
+
+/// `wait4`: until a child of the process ends.
+pub fn waitForAnyChild(s: *Sim) Io.Cancelable!void {
+    try s.cancelPoint();
+    s.block(.child, null, true);
+    try s.cancelPoint();
+}
+
+pub fn taskOfProgram(s: *const Sim, slot: u8) TaskId {
+    return s.procs[slot].task;
+}
+
+pub fn procOfTask(s: *const Sim, id: TaskId) u8 {
+    return s.tasks[id].proc;
+}
+
+pub fn nodeOfTask(s: *const Sim, id: TaskId) NodeId {
+    return s.tasks[id].node;
+}
+
+pub fn pidOfTask(s: *const Sim, id: TaskId) i32 {
+    return sysemu.pidOf(s.tasks[id].node, s.tasks[id].proc);
+}
+
+/// Whether any program runs that `std.process.spawn` or `fork` started.
+pub fn hasPrograms(s: *const Sim) bool {
+    for (&s.procs) |*p| if (p.used) return true;
+    return false;
+}
+
+/// Whether the running task is the one its program began with.
+pub fn isFirstOfProgram(s: *Sim) bool {
+    const p = s.currentProg() orelse return false;
+    return p.task == s.current;
+}
+
+/// `getppid`: null in a node's own process.
+pub fn parentPid(s: *Sim) ?u64 {
+    const proc = s.currentProc();
+    if (proc == 0) return null;
+    const slot = programOf(proc) orelse return 1;
+    const p = &s.procs[slot];
+    return if (p.orphan) 1 else @intCast(sysemu.pidOf(p.node, p.parent));
+}
+
+/// Whether the program in `slot` is one the running task's process waits
+/// for.
+pub fn isChildProgram(s: *const Sim, slot: u8) bool {
+    const p = &s.procs[slot];
+    return p.used and !p.orphan and p.node == s.currentNode() and p.parent == s.currentProc();
+}
+
+pub fn programHasEnded(s: *const Sim, slot: u8) bool {
+    return s.tasks[s.procs[slot].task].state == .finished;
+}
+
+/// Whether the program in slot `a` was started before the one in `b`.
+pub fn startedBefore(s: *const Sim, a: u8, b: u8) bool {
+    return s.procs[a].started < s.procs[b].started;
+}
+
+pub fn programTerm(s: *const Sim, slot: u8) std.process.Child.Term {
+    const p = &s.procs[slot];
+    return p.term orelse .{ .exited = s.tasks[p.task].result_buf[0] };
+}
+
+pub fn reapProgram(s: *Sim, slot: u8) void {
+    const task = s.procs[slot].task;
+    const code = s.tasks[task].result_buf[0];
+    s.secSync(.acquire, s.current, seam.futureKey(task));
+    s.touchGlobal();
+    s.procReap(slot);
+    s.freeTask(task);
+    s.record(.finish, task, 4, code, "process");
+}
+
+/// The program's working directory, as a handle; null for a process that
+/// is none.
+pub fn programDir(s: *const Sim) ?u32 {
+    const slot = programOf(s.currentProc()) orelse return null;
+    return s.procs[slot].cwd;
+}
+
+/// `chdir` of a program: null in any other process.
+pub fn changeDir(s: *Sim, path: []const u8) ?u64 {
+    if (programOf(s.currentProc()) == null) return null;
+    s.yieldPoint();
+    const p = &s.procs[programOf(s.currentProc()).?];
+    const E = std.os.linux.E;
+    const to = s.vfs.lookup(s.dirInode(.{ .handle = toHandle(p.cwd) }) catch vfs_mod.root_inode, path) catch |err| {
+        return @bitCast(-@as(i64, @backingInt(sysemu.errnoOf(switch (err) {
+            error.InvalidHandle => error.FileNotFound,
+            else => err,
+        }))));
+    };
+    return s.changeDirTo(to) orelse @bitCast(-@as(i64, @backingInt(E.NOTDIR)));
+}
+
+/// Null: `to` is no directory.
+pub fn changeDirTo(s: *Sim, to: vfs_mod.InodeId) ?u64 {
+    const p = &s.procs[programOf(s.currentProc()).?];
+    if (s.vfs.inodes[to].kind != .dir) return null;
+    const next = if (to == vfs_mod.root_inode) vfs_mod.root_handle_value else s.vfs.openHandle(to, true, false) catch
+        return @bitCast(-@as(i64, @backingInt(std.os.linux.E.NFILE)));
+    s.procCloseCwd(p);
+    p.cwd = next;
+    return 0;
+}
+
+/// Where task `id`, which does not run, has its stack pointer.
+pub fn stackPointerOf(s: *const Sim, id: TaskId) u64 {
+    return if (@hasField(fiber.Context, "rsp")) s.tasks[id].ctx.rsp else unreachable;
+}
+
+/// The end of the task's own stack, aligned as a call wants it.
+pub fn stackTopOf(s: *const Sim, id: TaskId) u64 {
+    const stack = s.tasks[id].stack;
+    return std.mem.alignBackward(u64, @intFromPtr(stack.ptr) + stack.len - 64, 16);
+}
+
+/// The end of the task's stack that `sp` is on; null for a stack that is
+/// not the simulator's.
+pub fn stackAround(s: *const Sim, sp: u64) ?u64 {
+    for (s.tasks) |*t| {
+        const at = @intFromPtr(t.stack.ptr);
+        if (sp >= at and sp - at < t.stack.len) return at + t.stack.len;
+    }
+    return null;
 }
 
 fn wakeGroupWaiters(s: *Sim, g: *Io.Group) void {
@@ -2915,10 +3200,11 @@ fn dropTasks(s: *Sim, node: ?NodeId, spare: ?TaskId) void {
         if (t.state == .free) continue;
         if (node) |n| if (t.node != n or t.chaos) continue;
         // The timers of the body's process, which lives on.
-        if (t.runner and s.control != 0 and t.node == s.tasks[s.control].node and t.proc == s.tasks[s.control].proc) continue;
+        if (t.runner and !t.worker and s.control != 0 and t.node == s.tasks[s.control].node and t.proc == s.tasks[s.control].proc) continue;
         s.forgetAwaiter(@intCast(i));
         s.noteDropped(t);
         syssignal.ended(s, @intCast(i));
+        sysuring.taskEnded(@intCast(i));
         t.state = .free;
         s.runq.remove(@intCast(i));
     }
@@ -2982,6 +3268,7 @@ pub fn crashNodeSparing(s: *Sim, node: NodeId, mode: CrashMode, spare: ?TaskId) 
     sysnet.dropNode(node);
     sysfd.dropNode(node);
     systhread.dropNode(node);
+    if (syscalls.supported) sysproc.dropNode(s, node);
     s.forgetPrograms(node);
     // A task spared in the middle of a `connect`: the socket it made is
     // gone, and there is nothing to count once for it.
@@ -3408,6 +3695,11 @@ pub fn setUser(s: *Sim, user: vfs_mod.User) void {
     s.record(.note, user.uid, user.gid, user.umask, "user set");
 }
 
+/// Whether processes have users (`Options.permissions`).
+pub fn modelsUsers(s: *const Sim) bool {
+    return s.users.len != 0;
+}
+
 /// The user the calling task's process runs as.
 pub fn currentUser(s: *const Sim) vfs_mod.User {
     if (s.users.len == 0) return .{};
@@ -3484,12 +3776,12 @@ pub const procs_started_max = 16;
 pub const procs_per_node = procs_started_max + procs_max;
 
 /// The number of the program in `slot`.
-fn programProc(slot: usize) u8 {
+pub fn programProc(slot: usize) u8 {
     return @intCast(procs_started_max + slot);
 }
 
 /// The program process `proc` is, if it is one.
-fn programOf(proc: u8) ?u8 {
+pub fn programOf(proc: u8) ?u8 {
     return if (proc >= procs_started_max) proc - procs_started_max else null;
 }
 
@@ -3538,6 +3830,14 @@ pub fn processRuns(s: *const Sim, node: NodeId, proc: u8) bool {
         if (t.node == node and t.proc == proc) return true;
     }
     return false;
+}
+
+/// Whether process `proc` of `node` runs, or has ended and its parent has
+/// not waited for it yet.
+pub fn processIs(s: *const Sim, node: NodeId, proc: u8) bool {
+    if (s.processRuns(node, proc)) return true;
+    const p = &s.procs[programOf(proc) orelse return false];
+    return p.used and !p.orphan and p.node == node;
 }
 
 /// Whether process `proc` of `node` has a task besides `except` that has
@@ -3604,12 +3904,15 @@ pub fn endBySignal(s: *Sim, node: NodeId, proc: u8, term: std.process.Child.Term
     }
     const me = &s.tasks[s.current];
     const itself = me.node == node and me.proc == proc;
+    if (syscalls.supported) if (itself) sysproc.ending(s, term) else sysproc.endingOther(s, node, proc, term);
+    defer if (!itself and syscalls.supported) s.endForked();
     var dropped = false;
     if (programOf(proc)) |slot| {
         // Its first task stays as its end, for whoever waits.
         const p = &s.procs[slot];
         const t = &s.tasks[p.task];
         p.term = term;
+        if (syscalls.supported) sysproc.dropped(s, p.task);
         s.forgetAwaiter(p.task);
         s.noteDropped(t);
         systhread.dropTask(s, p.task);
@@ -3629,6 +3932,7 @@ pub fn endBySignal(s: *Sim, node: NodeId, proc: u8, term: std.process.Child.Term
     s.record(.note, node, proc, @intFromBool(dropped), "process killed");
     if (!dropped) return;
     s.startReaper(node, proc);
+    if (itself and syscalls.supported) s.endForked();
     if (!itself) return s.sawEnd(s.current, node);
     // The running task is one of it: it goes no further.
     const id = s.current;
@@ -3649,6 +3953,16 @@ pub fn endBySignal(s: *Sim, node: NodeId, proc: u8, term: std.process.Child.Term
     }
     s.reschedule();
     unreachable; // a dropped task is never resumed
+}
+
+/// Children whose parents are gone, and that stand where those stood, go
+/// too.
+fn endForked(s: *Sim) void {
+    while (sysproc.orphan(s)) |id| {
+        const t = &s.tasks[id];
+        if (id == s.current) continue;
+        s.endBySignal(t.node, t.proc, signal_mod.Signal.KILL.term());
+    }
 }
 
 /// The tasks of the process stop where they are.
@@ -3768,8 +4082,34 @@ pub fn spawnRunner(s: *Sim, start: *const fn (context: *const anyopaque) void, c
     return id;
 }
 
+/// A task for the requests of the running task's process's ring.
+pub fn spawnWorker(s: *Sim, start: *const fn (context: *const anyopaque) void, context: []const u8) ?TaskId {
+    const id = s.spawn(.{ .daemon = start }, context, null, 0) orelse return null;
+    const t = &s.tasks[id];
+    t.runner = true;
+    t.worker = true;
+    t.daemon = true;
+    // The kernel's, and no thread a signal could be for.
+    syssignal.allMasked(id);
+    return id;
+}
+
 pub fn wakeRunner(s: *Sim, id: TaskId) void {
     if (s.tasks[id].state == .blocked) s.wake(id);
+}
+
+/// The running task's emulated calls never wait from now on, or do; what
+/// was so before.
+pub fn neverWait(s: *Sim, yes: bool) bool {
+    const t = &s.tasks[s.current];
+    defer t.no_wait = yes;
+    return t.no_wait;
+}
+
+/// Whether what the running task calls says `EAGAIN` rather than wait.
+pub fn neverWaits(s: *const Sim) bool {
+    const t = &s.tasks[s.current];
+    return t.no_wait or t.worker;
 }
 
 /// `Task.emulating` of the running task (`sysemu.zig`).
@@ -3853,7 +4193,7 @@ fn procBit(node: NodeId, proc: u8) usize {
 /// of) is not leak-checked for the rest of the run
 /// (`SutAllocator.crash_kept`). A process that allocated nothing changes
 /// nothing.
-fn memoryKept(s: *Sim, node: NodeId, proc: u8) void {
+pub fn memoryKept(s: *Sim, node: NodeId, proc: u8) void {
     for (s.nodes) |*n| {
         if (n.heap.procs_allocated.isSet(procBit(node, proc))) n.heap.crash_kept = true;
     }
@@ -3876,6 +4216,8 @@ pub fn killProcess(s: *Sim, node: NodeId, proc: u8) void {
         if (s.processRuns(node, proc)) s.endBySignal(node, proc, signal_mod.Signal.KILL.term());
         return;
     }
+    if (syscalls.supported) sysproc.endingOther(s, node, proc, signal_mod.Signal.KILL.term());
+    defer if (syscalls.supported) s.endForked();
     const dropped = s.dropTasksOf(node, proc);
     if (dropped) s.memoryKept(node, proc);
     // One exit: a process killed again while its exit runs, or already
@@ -3883,6 +4225,15 @@ pub fn killProcess(s: *Sim, node: NodeId, proc: u8) void {
     if (dropped and !s.processHasOther(node, proc, 0)) s.startReaper(node, proc);
     s.record(.note, node, proc, @intFromBool(dropped), "process killed");
     s.sawEnd(s.current, node);
+}
+
+/// The tasks of `first`'s process are in no group any more whose memory is
+/// from `low` to `high`.
+pub fn leaveGroups(s: *Sim, first: TaskId, low: u64, high: u64) void {
+    const is = &s.tasks[first];
+    for (s.tasks) |*t| if (t.node == is.node and t.proc == is.proc) if (t.group) |g| {
+        if (@intFromPtr(g) >= low and @intFromPtr(g) < high) t.group = null;
+    };
 }
 
 /// `dropTasks` for the tasks of one process, with its threads, but its
@@ -3913,6 +4264,7 @@ fn dropTasksOf(s: *Sim, node: NodeId, proc: u8) bool {
         s.noteDropped(t);
         systhread.dropTask(s, @intCast(i));
         syssignal.ended(s, @intCast(i));
+        sysuring.taskEnded(@intCast(i));
         t.state = .free;
         s.runq.remove(@intCast(i));
     }
@@ -4234,6 +4586,10 @@ pub const Limit = enum(u5) {
     sys_threads,
     sys_thread_bases,
     sys_signal_processes,
+    sys_rings,
+    sys_ring_requests,
+    sys_ring_completions,
+    sys_ring_buffers,
 
     /// One of system-call mode's tables, whose size is fixed: a test
     /// cannot raise it. (The `Options.limits` variants are the first;
@@ -4251,7 +4607,7 @@ pub const Limit = enum(u5) {
     /// and what failing on it looks like.
     fn describe(l: Limit) struct { []const u8, []const u8 } {
         return switch (l) {
-            .tasks_max => .{ "tasks_max", "no task could be started (`io.concurrent`, a group's `concurrent` and `Env.spawnOn` fail with ConcurrencyUnavailable, starting a process with SystemResources; `io.async` runs the function in its caller)" },
+            .tasks_max => .{ "tasks_max", "no task could be started (`io.concurrent`, a group's `concurrent` and `Env.spawnOn` fail with ConcurrencyUnavailable, starting a process with SystemResources; `io.async` runs the function in its caller; a request of io_uring that waits in a futex or for a process has a task of its own, and none is left to do others)" },
             .heap_bytes_max => .{ "heap_bytes_max", "an allocation through `env.allocator` failed with OutOfMemory" },
             .vfs_pages_max => .{ "vfs.pages_max", "the disk is full: a write failed with NoSpaceLeft" },
             .vfs_file_pages_max => .{ "vfs.file_pages_max", "a file cannot grow past this many 4 KiB pages: a write or a truncate failed with FileTooBig" },
@@ -4274,6 +4630,10 @@ pub const Limit = enum(u5) {
             .sys_threads => .{ "threads the code started (`clone`)", "`clone` failed with EAGAIN (`pthread_create` with EAGAIN, Rust's `thread::spawn` panics)" },
             .sys_thread_bases => .{ "thread pointers of started threads, over every simulator of the process", "`clone` failed with EAGAIN" },
             .sys_signal_processes => .{ "processes that ask for signals, or their timers, by system call", "`sigaction`, `kill` or `sigaltstack` failed with ENOMEM, or a timer with EAGAIN" },
+            .sys_rings => .{ "`io_uring` instances", "`io_uring_setup` failed with ENOMEM" },
+            .sys_ring_requests => .{ "`io_uring` requests that are not complete", "`io_uring_enter` took fewer than were submitted" },
+            .sys_ring_completions => .{ "`io_uring` completions for which their ring has no room", "a completion was lost, and counted in the ring's `overflow`" },
+            .sys_ring_buffers => .{ "buffers, or groups of them, for the kernel to pick from in `io_uring`", "buffers could not be registered: ENOMEM" },
         };
     }
 
@@ -4302,6 +4662,10 @@ pub const Limit = enum(u5) {
             .sys_threads => systhread.threads_max,
             .sys_thread_bases => syscalls.thread_bases_max,
             .sys_signal_processes => syssignal.procs_max,
+            .sys_rings => sysuring.rings_max,
+            .sys_ring_requests => sysuring.requests_max,
+            .sys_ring_completions => sysuring.waiting_max,
+            .sys_ring_buffers => sysuring.buffers_max,
         };
     }
 };
@@ -6336,7 +6700,9 @@ fn fileStat(userdata: ?*anyopaque, file: File) File.StatError!File.Stat {
     try s.enter(E);
     if (isPipe(file)) {
         const v = handleValue(file.handle);
-        if (v != pipe_mod.null_value and s.pipes.decode(v) == null) return vfsError(E, error.InvalidHandle);
+        if (pipe_mod.numberOf(v)) |n| {
+            if (sysemu.inodeOfNumber(s, n)) |inode| return s.makeStat(inode);
+        } else if (v != pipe_mod.null_value and s.pipes.decode(v) == null) return vfsError(E, error.InvalidHandle);
         const t: Io.Timestamp = .{ .nanoseconds = @as(i96, s.config.epoch_offset_ns) + @as(i96, s.now_ns) };
         return .{
             .inode = intOrVoid(File.INode, 0),
@@ -6369,6 +6735,10 @@ fn fileClose(userdata: ?*anyopaque, files: []const File) void {
         // A program's own close of a standard stream: its exit has
         // nothing left to close there.
         if (programOf(s.currentProc())) |slot| closedOwn(&s.procs[slot], v);
+        if (pipe_mod.numberOf(v)) |n| {
+            sysemu.closeStream(s, n);
+            continue;
+        }
         if (pipe_mod.Pipes.isPipeValue(v)) {
             s.ownPipeClose(v);
             continue;
@@ -7845,6 +8215,7 @@ pub fn procExited(s: *Sim, slot: u8, code: u8, err: ?anyerror, term: ?std.proces
     // The process ends with its first task, whatever others do; what it
     // left open is closed as that one finishes (`finishCurrent`).
     if (s.dropTasksOf(p.node, programProc(slot))) s.memoryKept(p.node, programProc(slot));
+    if (syscalls.supported) s.endForked();
     s.closeStreams(p);
     s.procCloseCwd(p);
     p.term = term;
@@ -7994,6 +8365,7 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
         for (pp.env[0..pp.envc]) |kv| env_used += kv[0].len + kv[1].len;
     }
     if (env_count > proc_env_max or env_used > proc_env_bytes) return error.SystemResources;
+    if (env_count != 0 and !s.makeEnvs()) return error.SystemResources;
     const cwd_ino = s.spawnCwd(options.cwd) catch |err| return switch (err) {
         error.FileNotFound, error.InvalidHandle => error.FileNotFound,
         error.NotDir => error.NotDir,
@@ -8065,7 +8437,7 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     }
 
     // (`p` is not the spawning program's slot: that one is in use.)
-    p.* = .{ .used = true, .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .holds = holds, .cwd = cwd, .parent = s.currentProc() };
+    p.* = .{ .used = true, .started = s.nextStarted(), .generation = (p.generation +% 1) & 0x0FFF, .node = node, .stdio = child_end, .holds = holds, .cwd = cwd, .parent = s.currentProc() };
     var at: usize = 0;
     for (options.argv, 0..) |a, i| {
         @memcpy(p.argv_bytes[at..][0..a.len], a);
@@ -8077,13 +8449,11 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     if (options.environ_map) |map| {
         var it = map.iterator();
         while (it.next()) |kv| {
-            p.env[p.envc] = .{ procEnvCopy(p, &at, kv.key_ptr.*), procEnvCopy(p, &at, kv.value_ptr.*) };
-            p.envc += 1;
+            s.addVariable(p, &at, kv.key_ptr.*, kv.value_ptr.*);
         }
     } else if (parent_prog) |pp| {
         for (pp.env[0..pp.envc]) |kv| {
-            p.env[p.envc] = .{ procEnvCopy(p, &at, kv[0]), procEnvCopy(p, &at, kv[1]) };
-            p.envc += 1;
+            s.addVariable(p, &at, kv[0], kv[1]);
         }
     }
     s.giveFiles(p, options) catch |err| {
@@ -8104,6 +8474,9 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     p.task = id;
     s.tasks[id].prog = context;
     s.tasks[id].prog_generation = p.generation;
+    if (syscalls.supported) for (&p.stdio, 0..) |*v, i| if (pipe_mod.numberOf(v.*)) |n| {
+        v.* = if (sysemu.handNumber(s, n, node, programProc(slot), i)) pipe_mod.number_base + @as(u32, @intCast(i)) else pipe_mod.closed_value;
+    };
     // A process of its own: it outlives a parent `killProcess` kills, as on
     // Linux.
     const proc = programProc(slot);
@@ -8112,6 +8485,7 @@ fn processSpawnRaw(userdata: ?*anyopaque, options: std.process.SpawnOptions) std
     // What its parent ignores it ignores, as after an `exec`.
     if (s.signals_used) s.signals[userSlot(node, proc)] = .{ .ignored = s.signals[userSlot(node, s.currentProc())].ignored };
     syssignal.passOn(s, proc);
+    if (syscalls.supported) sysproc.started(s, proc);
     if (options.start_suspended) {
         s.signalsOf(node, proc).stopped = true;
         s.runq.remove(id);
@@ -8149,11 +8523,25 @@ fn giveFiles(s: *Sim, p: *Proc, options: std.process.SpawnOptions) error{SystemR
     }
 }
 
-fn procEnvCopy(p: *Proc, at: *usize, text: []const u8) []const u8 {
-    const out = p.env_bytes[at.*..][0..text.len];
-    @memcpy(out, text);
-    at.* += text.len;
-    return out;
+/// Room for the programs' environments; false without the memory.
+fn makeEnvs(s: *Sim) bool {
+    if (s.proc_envs.len == 0) s.proc_envs = s.gpa.alloc(ProcEnv, procs_max) catch return false;
+    return true;
+}
+
+/// One more variable of `p`'s; `at` is how much of its room is used.
+fn addVariable(s: *Sim, p: *Proc, at: *usize, name: []const u8, value: []const u8) void {
+    const own = &s.proc_envs[(@intFromPtr(p) - @intFromPtr(&s.procs)) / @sizeOf(Proc)];
+    var kv: [2][]const u8 = undefined;
+    for (&kv, [2][]const u8{ name, value }) |*to, text| {
+        const out = own.bytes[at.*..][0..text.len];
+        @memcpy(out, text);
+        at.* += text.len;
+        to.* = out;
+    }
+    own.vars[p.envc] = kv;
+    p.env = &own.vars;
+    p.envc += 1;
 }
 
 /// A spawn that failed lets go of the streams it had made or duplicated.
@@ -8233,6 +8621,7 @@ fn pipeRead(s: *Sim, op: Io.Operation.FileReadStreaming) ?Io.Operation.FileReadS
     var total: usize = 0;
     for (op.data) |d| total += d.len;
     if (v == pipe_mod.null_value) return if (total > 0) error.EndOfStream else 0;
+    if (pipe_mod.numberOf(v)) |n| return if (total == 0) 0 else (sysemu.readStream(s, n, op.data) catch |err| return fault.castError(E, err)) orelse return null;
     const r = s.pipes.decode(v) orelse return vfsError(E, error.InvalidHandle);
     if (r.end != .read) return vfsError(E, error.NotOpenForReading);
     switch (s.pipes.read(r.slot, op.data)) {
@@ -8259,6 +8648,7 @@ fn pipeWrite(s: *Sim, op: Io.Operation.FileWriteStreaming) ?Io.Operation.FileWri
         total += op.data[op.data.len - 1].len * op.splat;
     }
     if (v == pipe_mod.null_value) return total;
+    if (pipe_mod.numberOf(v)) |n| return if (total == 0) 0 else (sysemu.writeStream(s, n, op.header, op.data, op.splat) catch |err| return fault.castError(E, err)) orelse return null;
     const r = s.pipes.decode(v) orelse return vfsError(E, error.InvalidHandle);
     if (r.end != .write) return vfsError(E, error.NotOpenForWriting);
     if (total == 0) return 0;

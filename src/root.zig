@@ -1292,7 +1292,7 @@ pub const Process = struct {
     cwd: std.Io.Dir,
     /// Its environment, names and values (revision 187): the map the
     /// spawn gave (`SpawnOptions.environ_map`), else the spawning
-    /// program's own, else empty. At most 32 variables and 2048 bytes; a
+    /// program's own, else empty. At most 256 variables and 32 KiB; a
     /// spawn with more fails with `error.SystemResources`.
     environ: []const [2][]const u8,
     stdin: std.Io.File,
@@ -6888,6 +6888,10 @@ test {
     _ = @import("tests/process_test.zig");
     _ = @import("tests/signal_test.zig");
     _ = @import("tests/syssignal_test.zig");
+    _ = @import("tests/sysproc_test.zig");
+    _ = @import("tests/sysuring_test.zig");
+    _ = @import("tests/sysuring_use_test.zig");
+    _ = @import("tests/sysuring_edge_test.zig");
     _ = @import("tests/kill_test.zig");
     _ = @import("tests/open_lock_test.zig");
     _ = @import("tests/disk_damage_test.zig");

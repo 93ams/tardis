@@ -223,10 +223,11 @@ under a campaign:
   or a `Dir`), else the spawning program's own, else the root. It is a
   handle of the child's own, closed when it exits. `Dir.cwd()` stays the
   filesystem's root in every simulated task, so a program that honours
-  its working directory opens through `p.cwd`.
+  its working directory opens through `p.cwd`. A relative path in a
+  system call does start there (system-call mode, revision 220).
 - `p.environ` and `p.getEnv(name)` are its environment:
   `SpawnOptions.environ_map`, else the spawning program's own, else
-  empty (32 variables and 2048 bytes at most).
+  empty (256 variables and 32 KiB at most).
 - Setting `p.term` before returning ends the program another way than by
   an exit code (`.{ .signal = .KILL }` on POSIX, `.{ .unknown = code }`
   anywhere), which is what the parent's `wait` then returns.

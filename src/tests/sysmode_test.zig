@@ -1426,16 +1426,6 @@ test "system-call mode: datagrams and socket errors, by system calls" {
     try tardis.check(gpa, socketErrors, .{ .iterations = 20, .mode = .syscalls });
 }
 
-fn usesIoUring(env: *Env) !void {
-    _ = env;
-    _ = sys(.io_uring_setup, 8, 0, 0, 0); // io_uring: not emulated
-}
-
-test "system-call mode: io_uring is not emulated, and fails the run" {
-    if (!supported or !tardis.syscallModeAvailable()) return error.SkipZigTest;
-    try testing.expectError(error.StraySyscall, tardis.check(gpa, usesIoUring, .{ .iterations = 1, .mode = .syscalls, .report = false, .shrink = false }));
-}
-
 // --- non-blocking sockets and poll (revision 82) -----------------------------------
 
 const PollFd = extern struct { fd: i32, events: i16, revents: i16 };

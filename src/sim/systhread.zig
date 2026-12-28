@@ -45,8 +45,9 @@
 //! the stack it is running on, which is put off until it has left it. Its
 //! signals are `syssignal.zig`'s.
 //!
-//! Not emulated: `fork`, `vfork` and a `clone` that is not a thread
-//! (stray); thread-directed anything else (affinity, priorities, names).
+//! A `clone` that is not a thread is `sysproc.zig`'s.
+//!
+//! Not emulated: thread-directed anything else (affinity, priorities, names).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -54,7 +55,9 @@ const Sim = @import("Sim.zig");
 const syscalls = @import("syscalls.zig");
 const sysemu = @import("sysemu.zig");
 const sysstep = @import("sysstep.zig");
+const sysuring = @import("sysuring.zig");
 const syssignal = @import("syssignal.zig");
+const sysproc = @import("sysproc.zig");
 
 const E = linux.E;
 
@@ -162,6 +165,17 @@ fn threadOf(task: Sim.TaskId) ?*Thread {
     return null;
 }
 
+/// The end of the stack thread `id` was given.
+pub fn stackOf(id: Sim.TaskId) ?u64 {
+    const t = threadOf(id) orelse return null;
+    return t.entry.gregs[reg_rsp];
+}
+
+/// Whether a simulated thread is alive.
+pub fn any() bool {
+    return live != 0;
+}
+
 fn tidOf(t: *const Thread) i32 {
     return t.tid;
 }
@@ -239,12 +253,12 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
             s.yieldNow();
             break :blk 0;
         },
-        60 => exit(s),
-        186 => if (threadOf(s.current)) |t| @intCast(tidOf(t)) else null,
+        60 => exit(s, a),
+        186 => if (threadOf(s.current)) |t| @intCast(tidOf(t)) else sysproc.emulateThread(s, 186, a),
         218 => if (threadOf(s.current)) |t| blk: {
             t.clear_tid = a[0];
             break :blk @intCast(tidOf(t));
-        } else null,
+        } else sysproc.emulateThread(s, 218, a),
         11 => munmap(s, a[0], a[1]),
         else => null,
     };
@@ -260,9 +274,10 @@ const clone_child_settid = 0x1000000;
 fn clone(s: *Sim, a: *const [6]u64) ?u64 {
     const flags = a[0];
     const stack = a[1];
-    // A thread, with a stack and a thread pointer of its own. Anything
-    // else (`fork`, `vfork`, a new process) is not emulated.
+    // A thread, with a stack and a thread pointer of its own. A new
+    // process is `sysproc.zig`'s.
     const needed = clone_vm | clone_thread | clone_settls;
+    if (flags & clone_thread == 0) return sysproc.clone(s, a);
     if (flags & needed != needed or stack == 0) return null;
     if (!syscalls.homing()) return null;
     const frame = syscalls.frame() orelse return null;
@@ -317,9 +332,10 @@ fn start(context: *const anyopaque) void {
 }
 
 /// `exit` of a thread: its task ends. Of anything else: not ours.
-fn exit(s: *Sim) ?u64 {
-    const t = threadOf(s.current) orelse return null;
+fn exit(s: *Sim, a: *const [6]u64) ?u64 {
+    const t = threadOf(s.current) orelse return sysproc.emulateThread(s, 60, a);
     const clear = t.clear_tid;
+    sysuring.threadEnded(s, tidOf(t));
     // A PI lock it holds goes to its first waiter (`exit_pi_state_list`).
     sysemu.piThreadExit(s, tidOf(t));
     syscalls.unregisterThreadBase(t.entry.fs);

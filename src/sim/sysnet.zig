@@ -376,6 +376,10 @@ fn fail(e: E) u64 {
     return @bitCast(-@as(i64, @backingInt(e)));
 }
 
+pub fn nonblocking(fd: i32) bool {
+    return if (slotOf(fd)) |slot| slot.nonblock else false;
+}
+
 fn slotOf(fd: i32) ?*Slot {
     return &slots[indexOf(fd) orelse return null];
 }
@@ -695,7 +699,7 @@ fn accept(s: *Sim, slot: *Slot, addr_ptr: u64, len_ptr: u64, flags: u32) ?u64 {
     // Linux takes the new descriptor's number before it looks for a
     // connection: at the limit of open files `EMFILE` comes at once.
     s.vfs.openFilesFree(1) catch return fail(.MFILE);
-    if (slot.nonblock and !s.listenerReady(slot.handle)) return fail(.AGAIN);
+    if ((slot.nonblock or s.neverWaits()) and !s.listenerReady(slot.handle)) return fail(.AGAIN);
     if (sysfd.deadlineOf(s, slot.recv_timeout)) |d| if (waitReady(s, slot, d, listenerReady)) |e| return fail(e);
     // Taken before the wait for a connection (after one for
     // `SO_RCVTIMEO`): another task's `socket` must not take it.
@@ -752,7 +756,7 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             // An attempt going on: `EALREADY`, or a blocking call waits
             // for its end, as Linux's `inet_stream_connect`.
             if (slot.connecting) {
-                if (slot.nonblock or slot.send_timeout == 0) return fail(.ALREADY);
+                if (slot.nonblock or s.neverWaits() or slot.send_timeout == 0) return fail(.ALREADY);
                 // `SO_SNDTIMEO` out: still `EALREADY`.
                 if (waitConnecting(s, slot, sysfd.deadlineOf(s, slot.send_timeout))) |e| return fail(if (e == .AGAIN) .ALREADY else e);
                 if (slot.kind == .stream) return 0;
@@ -778,7 +782,7 @@ fn connect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) u64 {
             const gen = slot.gen;
             // An `SO_SNDTIMEO` of none at all (set with seconds below zero)
             // is a non-blocking attempt, as Linux's `sock_sndtimeo` makes it.
-            const nonblock = slot.nonblock or slot.send_timeout == 0;
+            const nonblock = slot.nonblock or s.neverWaits() or slot.send_timeout == 0;
             // `SO_SNDTIMEO` bounds a blocking attempt, where it would end
             // before the model's own connect timeout; a longer one leaves
             // that in charge.
@@ -1197,7 +1201,7 @@ fn receive(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u
 fn receiveUntil(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, from_ptr: u64, from_len_ptr: u64, truncated: ?*bool, deadline: ?u64) ?u64 {
     if (flags & ~@as(u32, msg_nosignal | msg_dontwait | msg_peek | msg_waitall) != 0) return null; // out-of-band
     const buf = userBytes(buf_ptr, len) orelse return fail(.FAULT);
-    const nonblock = slot.nonblock or flags & msg_dontwait != 0;
+    const nonblock = slot.nonblock or s.neverWaits() or flags & msg_dontwait != 0;
     const peek = flags & msg_peek != 0;
     // Wait for all: on a stream that may wait (Linux's datagrams ignore it).
     const all = flags & msg_waitall != 0 and !nonblock and slot.mode == .stream;
@@ -1372,7 +1376,7 @@ fn send(s: *Sim, slot: *Slot, buf_ptr: u64, len: u64, flags: u32, to_ptr: u64, t
     const more: u32 = if (slot.mode == .stream) msg_more else 0;
     if (flags & ~@as(u32, msg_nosignal | msg_dontwait | more) != 0) return null;
     const buf = userBytes(buf_ptr, len) orelse return fail(.FAULT);
-    const nonblock = slot.nonblock or flags & msg_dontwait != 0;
+    const nonblock = slot.nonblock or s.neverWaits() or flags & msg_dontwait != 0;
     const io = s.io();
     switch (slot.mode) {
         .stream => {
@@ -1576,7 +1580,7 @@ fn receiveVectors(s: *Sim, slot: *Slot, iov: []align(1) const Iovec, flags: u32,
     const one = first orelse return receive(s, slot, 0, 0, flags, from_ptr, from_len_ptr, truncated);
     // A stream's wait for all fills every vector, each in turn, under one
     // timeout; short only where `receive` would be.
-    if (slot.mode == .stream and pieces > 1 and flags & msg_waitall != 0 and !slot.nonblock and flags & msg_dontwait == 0) {
+    if (slot.mode == .stream and pieces > 1 and flags & msg_waitall != 0 and !slot.nonblock and !s.neverWaits() and flags & msg_dontwait == 0) {
         if (flags & msg_peek != 0) return null;
         const deadline = sysfd.deadlineOf(s, slot.recv_timeout);
         const gen = slot.gen;

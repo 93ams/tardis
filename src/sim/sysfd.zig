@@ -164,6 +164,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Sim = @import("Sim.zig");
 const sysemu = @import("sysemu.zig");
+const sysuring = @import("sysuring.zig");
 const syssignal = @import("syssignal.zig");
 const sysnet = @import("sysnet.zig");
 const vfs_mod = @import("../model/vfs.zig");
@@ -186,7 +187,7 @@ const pipe_atomic_bytes = 4096;
 /// (fresh, bound or listening). Connected, it is a `pair`.
 /// `text`: one of the `/proc` files the simulation answers (revision 160),
 /// opened for reading (`openText`).
-const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text, signalfd };
+const Kind = enum { free, pipe_read, pipe_write, pair, eventfd, epoll, timerfd, unix, text, signalfd, uring };
 
 const Slot = struct {
     kind: Kind = .free,
@@ -195,7 +196,7 @@ const Slot = struct {
     nonblock: bool = false,
     /// `EFD_SEMAPHORE`: a read takes 1.
     semaphore: bool = false,
-    /// Index into `pipes`, `counters`, `epolls` or `signal_sets`. For one of a pair of
+    /// Index into `pipes`, `counters`, `epolls` or `signal_sets`, or a ring's. For one of a pair of
     /// sockets, the pipe it reads.
     object: u8 = 0,
     /// For one of a pair of sockets: the pipe it writes.
@@ -611,8 +612,14 @@ pub fn networkChanged() void {
     net_changes +%= 1;
 }
 
+/// How often it did.
+pub fn changes() @TypeOf(net_changes) {
+    return net_changes;
+}
+
 /// A run begins: no descriptor is open.
 pub fn reset() void {
+    sysuring.reset();
     slots = @splat(.{});
     for (&pipes) |*p| p.* = .{};
     counters = @splat(.{});
@@ -629,6 +636,7 @@ pub fn reset() void {
 
 /// A node crashed (null: every node): its descriptors are gone.
 pub fn dropNode(node: ?u16) void {
+    sysuring.dropNode(node);
     for (&slots, 0..) |*slot, i| {
         if (slot.kind == .free) continue;
         if (node) |n| if (slot.node != n) continue;
@@ -690,6 +698,10 @@ pub fn isFd(fd: i32) bool {
 
 fn fail(e: E) u64 {
     return @bitCast(-@as(i64, @backingInt(e)));
+}
+
+pub fn nonblocking(fd: i32) bool {
+    return if (slotOf(fd)) |slot| slot.nonblock else false;
 }
 
 fn slotOf(fd: i32) ?*Slot {
@@ -779,6 +791,7 @@ fn release(index: usize) void {
             x.holders -= 1;
             if (x.holders == 0) signal_sets_used -= 1;
         },
+        .uring => sysuring.closed(slot.object),
     }
     slot.* = .{};
     forget(fdOf(index));
@@ -851,9 +864,14 @@ fn userBytes(ptr: u64, len: u64) ?[]u8 {
 
 /// Waits for anything to change, or until `deadline` (null: no limit).
 /// False if the wait was canceled.
-fn wait(s: *Sim, deadline: ?u64) bool {
+pub fn wait(s: *Sim, deadline: ?u64) bool {
     s.waitNetwork(deadline) catch return false;
     return true;
+}
+
+/// Whether a call on `slot` says `EAGAIN` where it would wait.
+fn noWait(s: *const Sim, slot: *const Slot) bool {
+    return slot.nonblock or s.neverWaits();
 }
 
 // --- a socket's timeouts ----------------------------------------------------------
@@ -997,8 +1015,10 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         19 => vectors(s, slot, a[1], a[2], .read, false),
         20 => vectors(s, slot, a[1], a[2], .write, false),
         3 => blk: {
+            const ring = slot.kind == .uring;
             release(@intCast(fd - fd_base));
             purgeRights(s);
+            if (ring) sysuring.settle(s);
             s.wakeNetwork();
             break :blk 0;
         },
@@ -1006,7 +1026,7 @@ pub fn emulate(s: *Sim, number: u64, a: *const [6]u64) ?u64 {
         8 => switch (slot.kind) {
             .text => textSeek(slot, @bitCast(a[1]), @truncate(a[2])),
             // Linux's `noop_llseek`: it stays at 0.
-            .eventfd, .timerfd, .epoll, .signalfd => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
+            .eventfd, .timerfd, .epoll, .signalfd, .uring => if (@as(u32, @truncate(a[2])) > 4) fail(.INVAL) else 0,
             else => fail(.SPIPE),
         },
         17 => if (slot.kind == .text) blk: {
@@ -1066,7 +1086,7 @@ fn flock(s: *Sim, slot: *Slot, op: u32) u64 {
     const kind = op & ~@as(u32, lock_nb);
     const inode: ?u32 = switch (slot.kind) {
         .pipe_read, .pipe_write => pipes[slot.object].serial,
-        .eventfd, .timerfd, .epoll, .signalfd => 0,
+        .eventfd, .timerfd, .epoll, .signalfd, .uring => 0,
         // A socket: no other open file shares its inode. A `/proc` file:
         // procfs's inode is shared by every open, not modelled.
         .pair, .unix, .text => null,
@@ -1185,7 +1205,7 @@ fn pipeRead(s: *Sim, slot: *Slot, buf: []u8, how: ReadHow) u64 {
         while (p.len == 0) {
             if (p.err != 0) return partial(done, takeError(index).?);
             if (p.writers == 0 or p.shut) return done;
-            if (slot.nonblock or how.dontwait) return partial(done, .AGAIN);
+            if (noWait(s, slot) or how.dontwait) return partial(done, .AGAIN);
             if (deadline) |d| if (s.now_ns >= d) return partial(done, .AGAIN);
             if (!wait(s, deadline)) return partial(done, .INTR);
             // Closed by another task while this one waited.
@@ -1264,6 +1284,8 @@ fn readRights(s: *Sim, msg: *align(1) const sysnet.Msghdr, held: *Rights) Taken 
             .fd => |fd| {
                 held.fds[held.count] = fd;
                 held.count += 1;
+                // Not a ring's, as Linux has it.
+                if (isRing(fd)) return .{ .err = .INVAL };
             },
             .err => |e| return .{ .err = e },
             .stray => return .stray,
@@ -1355,7 +1377,7 @@ fn giveRights(s: *Sim, r: *Rights, msg: *align(1) sysnet.Msghdr) void {
     // The message keeps them until each has its number: what is still in
     // it does not count against the limit asked for the next.
     while (given < r.count and given < room) : (given += 1) {
-        const n = sysemu.receiveDescriptor(s, r.fds[given]) orelse break;
+        const n = sysemu.receiveDescriptor(s, r.fds[given], msg.flags & sysnet.msg_cmsg_cloexec != 0) orelse break;
         @as(*align(1) i32, @ptrFromInt(msg.control + cmsghdr_bytes + 4 * @as(u64, given))).* = @intCast(n);
     }
     const left = r.count - given;
@@ -1482,7 +1504,7 @@ fn fifoWriteOf(s: *Sim, slot: *Slot, iov: []const Iovec) u64 {
                 touchedPipe(slot.object);
                 s.wakeNetwork();
             }
-            if (slot.nonblock) return partial(done, .AGAIN);
+            if (noWait(s, slot)) return partial(done, .AGAIN);
             if (!wait(s, null)) return partial(done, .INTR);
             if (slot.gen != gen) return partial(done, .BADF);
             continue;
@@ -1561,7 +1583,7 @@ fn pairWriteWith(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool, attach: 
         if (p.readers == 0 or p.shut) return if (done > 0) done else fail(.PIPE);
         const room = pipe_bytes - p.len;
         if (room == 0) {
-            if (slot.nonblock or dontwait) return if (done > 0) done else fail(.AGAIN);
+            if (noWait(s, slot) or dontwait) return if (done > 0) done else fail(.AGAIN);
             if (deadline) |d| if (s.now_ns >= d) return if (done > 0) done else fail(.AGAIN);
             if (!wait(s, deadline)) return if (done > 0) done else fail(.INTR);
             if (slot.gen != gen) return if (done > 0) done else fail(.BADF);
@@ -2048,7 +2070,7 @@ fn unixConnect(s: *Sim, slot: *Slot, addr_ptr: u64, len: u64) ?u64 {
         if (l.len < backlog_cap and l.len <= l.backlog) break at;
         // Linux's queue would have room: only this table is full.
         if (l.len <= l.backlog) s.limitHit(.sys_unix_backlog, s.currentNode());
-        if (slot.nonblock) return fail(.AGAIN);
+        if (noWait(s, slot)) return fail(.AGAIN);
         if (deadline) |d| if (s.now_ns >= d) return fail(.AGAIN);
         if (!wait(s, deadline)) return fail(.INTR);
     };
@@ -2099,7 +2121,7 @@ fn unixAccept(s: *Sim, slot: *Slot, addr_ptr: u64, len_ptr: u64, flags: u32) u64
     const deadline = deadlineOf(s, slot.recv_timeout);
     while (unixes[slot.object].len == 0) {
         if (unixes[slot.object].shut) return fail(.INVAL);
-        if (slot.nonblock) return fail(.AGAIN);
+        if (noWait(s, slot)) return fail(.AGAIN);
         if (deadline) |d| if (s.now_ns >= d) return fail(.AGAIN);
         if (!wait(s, deadline)) return fail(.INTR);
         if (slot.gen != gen) return fail(.BADF);
@@ -2184,7 +2206,7 @@ fn eventRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
     const gen = slot.gen;
     const counter = &counters[slot.object].value;
     while (counter.* == 0) {
-        if (slot.nonblock) return fail(.AGAIN);
+        if (noWait(s, slot)) return fail(.AGAIN);
         if (!wait(s, null)) return fail(.INTR);
         if (slot.gen != gen) return fail(.BADF);
     }
@@ -2203,7 +2225,7 @@ fn eventWrite(s: *Sim, slot: *Slot, buf: []const u8) u64 {
     const gen = slot.gen;
     const counter = &counters[slot.object].value;
     while (value > counter_max - counter.*) {
-        if (slot.nonblock) return fail(.AGAIN);
+        if (noWait(s, slot)) return fail(.AGAIN);
         if (!wait(s, null)) return fail(.INTR);
         if (slot.gen != gen) return fail(.BADF);
     }
@@ -2295,7 +2317,7 @@ fn timerRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
     while (true) {
         const now = t.settle(s);
         if (t.ticks > 0) break;
-        if (slot.nonblock) return fail(.AGAIN);
+        if (noWait(s, slot)) return fail(.AGAIN);
         // Until it is due, or another task sets it.
         if (!wait(s, t.due(s, now))) return fail(.INTR);
         if (slot.gen != gen) return fail(.BADF);
@@ -2350,7 +2372,7 @@ fn signalRead(s: *Sim, slot: *Slot, buf: []u8) u64 {
     while (done + signalfd_bytes <= buf.len) {
         const info = syssignal.takeFrom(s, signal_sets[slot.object].mask) orelse {
             if (done > 0) break;
-            if (slot.nonblock) return fail(.AGAIN);
+            if (noWait(s, slot)) return fail(.AGAIN);
             if (!wait(s, null)) return fail(.INTR);
             if (slot.gen != gen) return fail(.BADF);
             continue;
@@ -2412,7 +2434,7 @@ fn read(s: *Sim, slot: *Slot, buf: []u8, dontwait: bool) u64 {
         .signalfd => signalRead(s, slot, buf),
         .unix => fail(.INVAL), // not connected
         .pipe_write => fail(.BADF),
-        .epoll => fail(.INVAL),
+        .epoll, .uring => fail(.INVAL),
         .text => textRead(s, slot, buf, null),
         .free => unreachable,
     };
@@ -2424,7 +2446,7 @@ fn write(s: *Sim, slot: *Slot, buf: []const u8, dontwait: bool) u64 {
         .pair => pairWrite(s, slot, buf, dontwait),
         .eventfd => eventWrite(s, slot, buf),
         .pipe_read, .text => fail(.BADF),
-        .epoll, .timerfd, .signalfd => fail(.INVAL),
+        .epoll, .timerfd, .signalfd, .uring => fail(.INVAL),
         .unix => fail(.NOTCONN),
         .free => unreachable,
     };
@@ -2441,7 +2463,7 @@ const Iovec = extern struct { base: u64, len: u64 };
 fn vectors(s: *Sim, slot: *Slot, iov_ptr: u64, count: u64, comptime direction: enum { read, write }, dontwait: bool) u64 {
     // What cannot be read or written at all says so before its vectors
     // are looked at.
-    if (slot.kind == .epoll or ((slot.kind == .timerfd or slot.kind == .signalfd) and direction == .write)) return fail(.INVAL);
+    if (slot.kind == .epoll or slot.kind == .uring or ((slot.kind == .timerfd or slot.kind == .signalfd) and direction == .write)) return fail(.INVAL);
     if (slot.kind == if (direction == .read) Kind.pipe_write else .pipe_read) return fail(.BADF);
     if (count > 1024) return fail(.INVAL);
     if (count > 0 and iov_ptr == 0) return fail(.FAULT);
@@ -2571,6 +2593,7 @@ fn duplicate(s: *Sim, slot: *Slot) u64 {
         .epoll => epolls[from.object].holders += 1,
         .text => texts[from.object].holders += 1,
         .signalfd => signal_sets[from.object].holders += 1,
+        .uring => sysuring.duplicated(from.object),
     }
     return @intCast(fdOf(i));
 }
@@ -2668,9 +2691,9 @@ pub const poll_out = 0x4;
 pub const poll_err = 0x8;
 pub const poll_hup = 0x10;
 pub const poll_nval = 0x20;
-const rdnorm = 0x40;
-const wrnorm = 0x100;
-const poll_rdhup = 0x2000;
+pub const rdnorm = 0x40;
+pub const wrnorm = 0x100;
+pub const poll_rdhup = 0x2000;
 
 /// The events one of these descriptors has now, as `poll` names them.
 pub fn pollMask(s: *Sim, fd: i32) u16 {
@@ -2729,8 +2752,67 @@ pub fn pollMask(s: *Sim, fd: i32) u16 {
         .signalfd => if (syssignal.readable(s, signal_sets[slot.object].mask)) {
             m |= poll_in;
         },
+        .uring => m |= sysuring.pollMask(slot.object),
     }
     return m;
+}
+
+/// The ring descriptor `raw`, the program's or the simulator's, is for.
+pub fn ringOf(s: *Sim, raw: i32) ?u8 {
+    const slot = slotOf(sysemu.internalOf(s, raw)) orelse return null;
+    return if (slot.kind == .uring) slot.object else null;
+}
+
+/// A descriptor for ring `index`; null with no room for one.
+pub fn newRing(s: *Sim, index: u8) ?i32 {
+    const i = take(s, .uring) orelse return null;
+    slots[i].object = index;
+    return fdOf(i);
+}
+
+/// A ring has another completion: an edge for whoever watches it.
+pub fn ringChanged(index: u8) void {
+    if (epoll_count == 0) return;
+    for (&slots, 0..) |*slot, i| {
+        if (slot.kind == .uring and slot.object == index) touched(fdOf(i));
+    }
+}
+
+pub fn isSocket(fd: i32) bool {
+    const slot = slotOf(fd) orelse return false;
+    return slot.kind == .pair or slot.kind == .unix;
+}
+
+pub fn isRing(fd: i32) bool {
+    const slot = slotOf(fd) orelse return false;
+    return slot.kind == .uring;
+}
+
+pub fn isEvent(fd: i32) bool {
+    const slot = slotOf(fd) orelse return false;
+    return slot.kind == .eventfd;
+}
+
+/// One more on an eventfd's counter, from the kernel, which never waits.
+pub fn signalEvent(s: *Sim, fd: i32) void {
+    const slot = slotOf(fd) orelse return;
+    const value = &counters[slot.object].value;
+    if (value.* < counter_max) value.* += 1;
+    touchedCounter(slot.object);
+    s.wakeNetwork();
+}
+
+/// What changes with everything that happens on `fd`: how often it has
+/// been written, or expired, where that can be told.
+pub fn activityOf(fd: i32) u64 {
+    const slot = slotOf(fd) orelse return net_changes;
+    return switch (slot.kind) {
+        .pipe_read, .pair => pipes[slot.object].written,
+        .pipe_write => pipes[slot.object].consumed,
+        .eventfd => counters[slot.object].value,
+        .timerfd => timers[slot.object].expiries,
+        else => 0,
+    };
 }
 
 pub fn isEpoll(fd: i32) bool {

@@ -240,3 +240,6 @@ Free to change in any release, and marked "Experimental
   `processOf`, and the `catchSignal`, `ignoreSignal`, `waitSignal` and
   `takeSignal` of `Env` and `Process`.
 - what revision 219 added: `Limit.sys_signal_processes`.
+- what revision 220 has in system-call mode: processes (docs/threads.md).
+- what revision 221 has there: `io_uring`, and `Limit.sys_rings`,
+  `sys_ring_requests`, `sys_ring_completions` and `sys_ring_buffers`.

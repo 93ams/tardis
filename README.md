@@ -215,7 +215,7 @@ with `Options.mode`.
 |---|---|---|
 | The code does its I/O through | `std.Io` (`env.io`, `env.dir`) | its own system calls: `std.os.linux`, `std.posix`, a C library |
 | Platforms | every one TARDIS runs on | Linux on x86_64, kernel 5.11 or later |
-| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4, IPv6 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `poll` and `epoll`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
+| What is simulated | everything `std.Io` offers: files, the network, the clock, tasks | files, IPv4, IPv6 and Unix-domain stream sockets, pipes, `eventfd`, `timerfd`, `poll`, `epoll` and `io_uring`, clock reads, sleeping, random bytes, and threads (the lists are at the top of `src/sim/sysemu.zig`, `sysnet.zig`, `sysfd.zig` and `systhread.zig`) |
 | A call outside that | cannot be made through `env.io` | fails the run with `error.StraySyscall`, naming the call |
 
 Use `.std_io` when the code takes an `Io`: it is the complete simulation,
@@ -258,9 +258,13 @@ What to know before relying on it:
 - IPv4, IPv6 (`NetOptions.ipv6`) and Unix-domain stream sockets are emulated, blocking and non-blocking, with pipes,
   `eventfd`, `timerfd`, `poll` and `epoll`, and a file can be mapped (`mmap`). `select` and
   `pselect6` wait on descriptors (revision 157), and sleep when they name
-  none; `fork` is a stray call. Descriptors are numbered as Linux numbers them, lowest
+  none. `fork`, `vfork`, `execve` and `wait4` work, and what is built on
+  them (revision 220); a forked child shares its parent's heap and
+  globals, and the parent waits until it calls `execve` or ends. Descriptors are numbered as Linux numbers them, lowest
   free first, and `dup2`, `dup3` and `close_range` are answered (revision
   156).
+- `io_uring` works (revision 221); requests complete in any order the
+  kernel allows, and what is not there is in docs/threads.md.
 - Edge-triggered `epoll` reports every edge Linux does and some it does
   not: a program that fails to drain a descriptor is not caught.
 - Clock reads that libc answers through the vDSO are answered from the
@@ -268,7 +272,7 @@ What to know before relying on it:
 - A task dropped (by a crash, or the end of a run) inside a C library
   call can leave that library's lock or state behind for later runs; the
   run says so, and so do later failure reports.
-- Owners and permission bits are modelled when asked for (`Options.permissions`, revision 212); access lists, `setuid` and capabilities are not. Locks are: `flock`, open-file-description locks and POSIX record locks, as Linux has them between them (revisions 122, 139, 164), POSIX ones owned per process (`env.spawnProcess`, revision 170).
+- Owners and permission bits are modelled when asked for (`Options.permissions`, revision 212); access lists and capabilities are not. Locks are: `flock`, open-file-description locks and POSIX record locks, as Linux has them between them (revisions 122, 139, 164), POSIX ones owned per process (`env.spawnProcess`, revision 170).
 - State a library keeps for the life of the process is carried from one
   run to the next. `check` re-runs every 16th iteration and fails with
   `error.NonDeterministic` when that changes a run; reset such state at

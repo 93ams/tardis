@@ -29,6 +29,14 @@ pub const null_value: u32 = tag | 0x7FFF;
 /// Names nothing (`StdIo.close`): every use fails as on a closed handle.
 pub const closed_value: u32 = tag | 0x7FFE;
 
+/// A standard descriptor of a program that `execve` started, in
+/// system-call mode: the number from here (`numberOf`).
+pub const number_base: u32 = tag | 0x7F00;
+
+pub fn numberOf(value: u32) ?u8 {
+    return if (value >= number_base and value < number_base + 3) @intCast(value - number_base) else null;
+}
+
 pub const End = enum(u1) { read, write };
 
 pub const Pipe = struct {
@@ -90,7 +98,7 @@ pub const Pipes = struct {
     pub fn isPipeValue(value: u32) bool {
         if (value & 0xC000_8000 != tag) return false;
         const low = value & 0x7FFF;
-        return (low >= 1 and low <= pipes_max * 2) or value == null_value or value == closed_value;
+        return (low >= 1 and low <= pipes_max * 2) or value == null_value or value == closed_value or numberOf(value) != null;
     }
 
     pub fn encode(p: *const Pipes, slot: u8, end: End) u32 {

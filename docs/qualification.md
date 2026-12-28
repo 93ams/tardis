@@ -82,12 +82,14 @@ ran, no run broke a property the test stated. It does not mean more.
 - In system-call mode: clock reads through the vDSO are answered from
   the simulation (revision 78); a thread inside the vDSO when a run
   begins makes that run fail with `StraySyscall`. `select` naming a descriptor (until revision 157; a `select` naming none is a sleep, revision 151),
-  `mmap` of a file (until revision 123), `fork`, and `dup2` and `dup3` (until revision 156), are not
+  `mmap` of a file (until revision 123), `fork` (until revision 220), and `dup2` and `dup3` (until revision 156), are not
   emulated (each fails the run). Before revision 99 a test linked with libc did not find the
-  vDSO, and its C code read the host's clock. Edge-triggered
+  vDSO, and its C code read the host's clock. A forked child has the
+  heap and the globals of its parent, not a copy, and its parent waits
+  until it calls `execve` or ends (revision 220). Edge-triggered
   `epoll` reports more edges than Linux (revision 97). Owners and
   permission bits are modelled only with `Options.permissions` (revision
-  212), and access lists and `setuid` not at all. State a library keeps
+  212), and access lists not at all. State a library keeps
   for the life of the process is carried from one run to the next.
 - Shared memory between tasks, except through `tardis.atomic.Value`.
 - A property the test did not state.

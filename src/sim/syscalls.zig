@@ -217,8 +217,9 @@ fn emulatorFirst(number: u64) bool {
         // another in its place (`sysemu.zig`, numbers). The emulator
         // leaves it alone otherwise, and it is the test's own output.
         1, 20, 5, 16, 262 => true,
-        60, 186, 11 => thread_calls,
-        39 => process_calls,
+        60, 186 => thread_calls or process_calls,
+        11 => thread_calls,
+        39, 231 => process_calls,
         else => false,
     };
 }
@@ -702,13 +703,15 @@ pub fn enterUser(entry: *const anyopaque) noreturn {
     unreachable;
 }
 
-/// Calls `f(context)` on the stack that ends at `top`, for good.
+/// Calls `f(context)` on the stack that ends at `top`, for good. It has no
+/// caller, so that a stack trace ends there.
 pub fn fromStack(f: *const fn (context: *anyopaque) callconv(.c) noreturn, context: *anyopaque, top: usize) noreturn {
     if (!supported) unreachable;
     asm volatile (
         \\ movq %%rax, %%rsp
         \\ xorl %%ebp, %%ebp
-        \\ callq *%%rcx
+        \\ pushq $0
+        \\ jmpq *%%rcx
         :
         : [top] "{rax}" (top),
           [f] "{rcx}" (f),

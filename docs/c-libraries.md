@@ -8,9 +8,10 @@ SQLite test (`test/sqlite.zig`) taught, for someone doing the same with
 another library.
 
 The README's ["Choosing a mode"](../README.md#choosing-a-mode) has the
-table of what the mode simulates. Read its list of limits first: if the
-library needs `fork`, stop there (`select` is answered, on descriptors
-since revision 157).
+table of what the mode simulates. Read its list of limits first. A
+library that starts programs can do so (`posix_spawn`, `system`, `popen`,
+`fork` and `execve`, revision 220): the programs are functions of the
+test, registered by name (docs/threads.md, "Processes").
 
 ## 1. Build the library into the test
 

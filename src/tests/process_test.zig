@@ -342,7 +342,7 @@ test "an environment too large for a child is SystemResources" {
             var map: std.process.Environ.Map = .init(env.allocator);
             defer map.deinit();
             var name: [8]u8 = undefined;
-            for (0..33) |i| try map.put(try std.fmt.bufPrint(&name, "V{d}", .{i}), "1");
+            for (0..tardis.Sim.proc_env_max + 1) |i| try map.put(try std.fmt.bufPrint(&name, "V{d}", .{i}), "1");
             try testing.expectError(error.SystemResources, std.process.spawn(env.io, .{ .argv = &.{"where"}, .environ_map = &map }));
         }
     }.run, .{ .iterations = 2, .faults = .{ .io_error_ppm = 0 } });

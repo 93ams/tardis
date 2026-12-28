@@ -5,6 +5,46 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 221 (system-call mode: io_uring; plan5.md item 14)
+
+A program over `io_uring` could not run in system-call mode: its first call failed the run. Databases, runtimes and servers that use it could be tested only with their other backend.
+
+- **`io_uring_setup`, `io_uring_enter` and `io_uring_register`** work for std's `IoUring`, liburing or a program's own rings: some 40 operations, links and drains, linked timeouts, multishot requests, provided buffers and buffer rings, registered files and buffers, eventfds, `SQPOLL`, `SINGLE_ISSUER` and `DEFER_TASKRUN`.
+- **Requests complete in any order** that links and drains allow, chosen by the seed. A `write` and an `fsync` that are submitted together without a link go in either order, and a crash may lose the write. A program that counts on the order Linux mostly gives fails here.
+- What the requests do, they do to the simulated disk, network and clock, with their faults.
+
+**Changed behaviour.** `io_uring_setup` is no longer a stray call.
+
+**Limits.** 16 rings and 1,024 requests at once. Operations that are not there are stray calls (docs/threads.md has the list). `std.Io.Uring` does not compile in this Zig and was not run.
+
+**Evidence** (`src/tests/sysuring_test.zig`, `sysuring_use_test.zig`, `sysuring_edge_test.zig`): random sequences of requests complete with the same results, flags and bytes as in the running kernel: 2,998 of 3,000 by hand (in the other two, two requests that run beside each other finish in an order the kernel may also take: run again, one agrees), 300 in the suite. Programs of the usual shapes: an echo server on one ring with multishot requests and a buffer ring, a log whose write and sync are linked (and one where they are not, which loses a record), a ring behind `epoll`, one the kernel polls, one that threads share. Of 43 faults planted, one at a time, the tests find 35, six of them by not ending. Not found: three that change nothing a program can see, a buffer kept by a receive or while one tries (two), a cancelled request that goes on, descriptors of a closed ring closed by a task of another node, and memory kept after the campaign.
+
+**Review.** By a fresh agent, with some forty programs. Fixed: a `CONNECT` beside another request that waits was never finished; a node's ring could close another node's descriptors; a ring closed with a request at work could make the next one hang, put a file into its table, or change the next run; the requests of a thread that ended were cancelled at once, timeouts too; many requests at once left the program no task; lists of more than 384 vectors were read after `submit`; `SA_RESTART` restarted a ring's wait; memory was not given back after a campaign with workers, or after a crash; a multishot timeout of the longest kind panicked; and a ring could be sent over a socket. Tests written meanwhile found that a receive with nothing to read held a buffer for a moment, for which another was refused one.
+
+**Verified.** With revisions 220 and 221 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped. Two tests failed there and were repaired: one still held the old limit of 32 variables for a child's environment, and the random `io_uring` program wrote buffers it had never filled, which the security layer reported. After that those tests passed on Linux again, and the whole Windows suite did.
+
+## Revision 220 (system-call mode: fork, execve and wait; plan5.md item 14)
+
+`fork` ended a run in system-call mode, so nothing that starts a program with system calls could be tested: `posix_spawn`, `system`, `popen`, std's own `spawn`, or a supervisor with a loop around `waitpid`.
+
+- **`fork`, `vfork`, and `clone` as `posix_spawn` calls it** make a child with a number, descriptors, signals and a process group of its own. `execve` and `execveat` run a program the test registered, with the descriptors that are not close-on-exec, whose flag is now kept.
+- **`wait4` and `waitid`**, with their options; `SIGCHLD`; children nobody waits for.
+- **`exit_group`** ends a program or a child, not the test.
+- **Process groups and sessions**, `getppid`, `kill` of a group; `chdir`, `fchdir` and `getcwd` of a program; `setuid` and its kin with `Options.permissions`.
+- A program's environment may have 256 variables and 32 KiB (32 and 2 KiB before), as many as a machine's own.
+
+**How a child runs.** The simulation is one process, so a child stands on its parent's stack, and the parent waits until the child calls `execve` or ends, as after a `vfork`. What it changes on that stack is its own: the two versions change places whenever another task runs. The heap and the globals it shares with its parent. A child that sets up its descriptors and calls `execve`, as nearly all do, sees no difference.
+
+**Limits.** A server that forks workers which never call `execve` cannot be tested: the parent waits for ever. With a C library, `fork` is a stray call while the program has other threads. The rest is in docs/threads.md.
+
+**Changed behaviour.** `F_GETFD` tells what was set. A signal for a child that has ended and has not been waited for is accepted, as on Linux, and `kill` says `ESRCH` before it says `EINVAL`.
+
+**Evidence** (`src/tests/sysproc_test.zig`): random sequences of 60 calls, made by trees of up to five generations of processes on each other's groups, sessions, pipes and ends, give the same results here and in real processes on the running kernel: 24,000 by hand, 1,000 in the suite. Std's `spawn` through `std.Io.Threaded`, and with musl `fork`, `execvp`, `system`, `popen` and `posix_spawnp`, run as they are. Of 22 planted faults the tests find 21; the last concerns a `clone` that would have parent and child run on one stack at once, which no program asks for. The tests pass with musl, glibc and no C library.
+
+**Review.** By a fresh agent, which found fifteen things, all but one by a program that showed them. Fixed: two children that called `execve` at once could have each other's arguments; a `fork` while another task closed a descriptor copied a number that led nowhere; a child whose parent's program ended, or called `execve`, went on alone, on a stack that was no longer there; the threads of a child saw the parent's stack; a read of standard input after `execve` could be neither canceled nor given a timeout; `std.process.spawn` in such a program did not pass on its streams; `alarm` ended at `execve`, and the timers of `timer_create` did not; what a child had allocated was reported as a leak; `close_range` with a flag above every open number crashed; the flag of standard input could not be set; and glibc's `popen` and `posix_spawn` ended the run, since `prlimit64` was unknown. Two are limits now named in docs/threads.md: `execve` from a program's second thread, and system calls on 0 to 2 in a program `env.io` started.
+
+**Verified.** With revisions 220 and 221 together, on Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped. Two tests failed there and were repaired: one still held the old limit of 32 variables for a child's environment, and the random `io_uring` program wrote buffers it had never filled, which the security layer reported. After that those tests passed on Linux again, and the whole Windows suite did.
+
 ## Revision 219 (system-call mode: signals; plan5.md item 14)
 
 In system-call mode a program's handlers were given to the kernel and never ran for a simulated signal; one thread could not signal another, and nothing interrupted a wait. Servers that shut down on `SIGTERM`, retry on `EINTR` or use `alarm` could not be tested as they are.
