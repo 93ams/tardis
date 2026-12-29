@@ -92,15 +92,14 @@ pub const Persona = enum {
     /// changed since the last commit of the whole journal: a write, a
     /// change of length, a change to one of its names. An `fsync` of any
     /// other file commits nothing but that file's data, even data written
-    /// before that commit and still unsynced. Seen on ext4 (`docs/power-cut.md`);
-    /// XFS by its source as remembered, not run.
+    /// before that commit and still unsynced. Seen on ext4 and XFS
+    /// (`docs/power-cut.md`).
     pub fn syncNeedsOwnChange(p: Persona) bool {
         return p == .linux_ext4 or p == .linux_xfs;
     }
     /// The same condition for the `fsync` of a directory, where the change
     /// is to one of its entries. Not ext4, where a directory's `fsync`
-    /// commits the journal whatever the directory is (seen). XFS by its
-    /// source as remembered, not run.
+    /// commits the journal whatever the directory is. Both seen.
     pub fn dirSyncNeedsOwnChange(p: Persona) bool {
         return p == .linux_xfs;
     }
@@ -108,8 +107,9 @@ pub const Persona = enum {
     /// since the last commit the filesystem commits by itself. A change
     /// older than that is no longer the file's own waiting change, so the
     /// file's `fsync` commits nothing else. Five seconds seen on ext4
-    /// (`docs/power-cut.md`, the default `commit=5`); XFS's thirty is its
-    /// periodic log work as remembered, not run. The model takes this
+    /// (`docs/power-cut.md`, the default `commit=5`). XFS's thirty is its
+    /// periodic log work: seen not to have come after 7 seconds, and to
+    /// have come after 35. The model takes this
     /// commit to end the file's claim only: what it wrote out stays lost
     /// to a power cut in the model until an `fsync` of something those
     /// changes name commits them (`Vfs.timed_len`).
@@ -132,6 +132,14 @@ pub const Persona = enum {
     pub fn clockTickNs(p: Persona) ?u64 {
         return if (p.syncNeedsOwnChange()) 10 * std.time.ns_per_ms else null;
     }
+    /// An `fdatasync` of a file whose names have changed commits the
+    /// journal, as its `fsync` does; on ext4 it does not. Both seen
+    /// (`docs/power-cut.md`, row 4l). The model takes it for a commit that
+    /// may have been: nobody can rely on it, nor on the file's change
+    /// waiting still for the next `fsync` to carry others along.
+    pub fn dataSyncMayCommit(p: Persona) bool {
+        return p == .linux_xfs;
+    }
     /// A rename over an existing file that a crash keeps has kept the
     /// source's data: ZFS, whose changes reach the disk in their order.
     pub fn renameFlushesData(p: Persona) bool {
@@ -144,6 +152,16 @@ pub const Persona = enum {
     /// ext4 (`docs/power-cut.md`).
     pub fn renameFlushesLength(p: Persona) bool {
         return p == .linux_ext4;
+    }
+    /// XFS writes a file's unsynced data out at every change of its length,
+    /// and when a file that was cut short is closed. A crash can then find
+    /// that version though the file was written again since. A file set to
+    /// the length it has counts as cut short, a new one that is still
+    /// empty does not. ext4 does so only at the close of a file that was
+    /// emptied, and at a rename over another. Seen on both
+    /// (`docs/power-cut.md`).
+    pub fn resizeStartsWrite(p: Persona) bool {
+        return p == .linux_xfs;
     }
     /// A file can share its blocks with another (`Vfs.clone`: Linux's
     /// `FICLONE`, macOS's `clonefile`). XFS (made with `reflink=1`, the
@@ -408,7 +426,8 @@ pub const Inode = struct {
     /// How many states of the file the filesystem began to write out on its
     /// own since the last sync (`Vfs.startWrite`).
     started: u8 = 0,
-    /// Emptied, and no writer has closed it since.
+    /// Emptied (on XFS: cut short, or set to the length it had), and no writer has closed it since: the
+    /// close begins to write it out (`Vfs.startWrite`).
     emptied: bool = false,
     /// The owner and the permission bits, now and after a power loss: a
     /// change of them is a change of names' kind, in the journal.
@@ -968,11 +987,12 @@ pub const Vfs = struct {
 
     /// The filesystem begins to write the file's data out and nobody waits
     /// for it: ext4 does so when a file is renamed over another, and when
-    /// one that was emptied is closed. A crash finds the old data, or
-    /// this, also after the file was written again. Seen on ext4
+    /// one that was emptied is closed; for XFS see
+    /// `Persona.resizeStartsWrite`. A crash finds the old data, or this,
+    /// also after the file was written again. Seen on both
     /// (`docs/power-cut.md`). Only so many states are kept, the last.
     fn startWrite(v: *Vfs, ino: InodeId) void {
-        if (!v.persona.renameFlushesLength()) return;
+        if (!v.persona.renameFlushesLength() and !v.persona.resizeStartsWrite()) return;
         const i = &v.inodes[ino];
         if (i.kind != .file or !v.isDirty(ino)) return;
         const mine = v.curSlots(ino)[0..pagesFor(i.cur_len_bytes)];
@@ -1912,6 +1932,13 @@ pub const Vfs = struct {
         v.inodes[ino].touch_seq = v.commit_seq;
     }
 
+    /// Whether a change made at `seq` may still wait for its commit.
+    fn mayWait(v: *const Vfs, seq: u64) bool {
+        return seq == v.commit_seq or for (v.bumps[0..v.bumps_len]) |b| {
+            if (seq >= b.seq and seq <= b.last) break true;
+        } else false;
+    }
+
     /// `ino` has changed in a way an `fdatasync` must keep. After `touch`.
     fn touchData(v: *Vfs, ino: InodeId) void {
         v.inodes[ino].data_seq = v.inodes[ino].touch_seq;
@@ -2029,6 +2056,20 @@ pub const Vfs = struct {
         const remaining = v.journal_len - n;
         std.mem.copyForwards(JournalOp, v.journal[0..remaining], v.journal[n..v.journal_len]);
         v.journal_len = remaining;
+    }
+
+    /// Makes those of the waiting changes durable whose bit is set in
+    /// `which`, and forgets the others: what a crash may do where the
+    /// changes to names are not kept in their order (`posix_strict`).
+    pub fn commitSome(v: *Vfs, which: u64) void {
+        assert(v.journal_len <= 64);
+        for (v.journal[0..v.journal_len], 0..) |*op, k| {
+            if (which >> @intCast(k) & 1 != 0) v.applyOp(op);
+            v.dropOp(op);
+        }
+        v.journal_len = 0;
+        // Nothing waits any more.
+        v.commitJournal(0);
     }
 
     /// Makes every change of names, owners and bits so far durable.
@@ -2514,7 +2555,7 @@ pub const Vfs = struct {
             v.maybeFree(victim);
         }
         if (!replaced) v.told(.{ .what = .moved, .ino = ino, .parent = src.parent, .name = src.name, .new_parent = dst.parent, .new_name = dst.name });
-        if (replaced) v.startWrite(ino);
+        if (replaced and v.persona.renameFlushesLength()) v.startWrite(ino);
         v.journalAppend(v.makeOp(.rename, ino, src.parent, src.name, dst.parent, dst.name, replaced));
         const d = &v.cur_dentries[src_idx];
         d.parent = dst.parent;
@@ -2604,12 +2645,13 @@ pub const Vfs = struct {
         }
         const resized = i.cur_len_bytes != len_bytes;
         if (resized) v.lengthPassed(ino);
-        if (len_bytes == 0) i.emptied = true;
+        if (if (v.persona.resizeStartsWrite()) len_bytes <= i.cur_len_bytes and i.cur_len_bytes > 0 else len_bytes == 0) i.emptied = true;
         i.cur_len_bytes = len_bytes;
         i.mtime_ns = v.now_ns;
         v.touch(ino);
         if (resized) v.touchData(ino);
         v.contentsChanged(ino);
+        if (resized and v.persona.resizeStartsWrite()) v.startWrite(ino);
     }
 
     /// Makes `ino`'s data durable (no metadata).
@@ -2732,7 +2774,7 @@ pub const Vfs = struct {
         const seq = if (data_only and i.kind == .file) i.data_seq else i.touch_seq;
         const changed = seq == v.commit_seq;
         const own = changed or if (i.kind == .dir) !v.persona.dirSyncNeedsOwnChange() else !v.persona.syncNeedsOwnChange();
-        const allocates = i.kind == .file and v.needsBlocks(ino);
+        const may_commit = i.kind == .file and (v.needsBlocks(ino) or data_only and v.persona.dataSyncMayCommit() and v.mayWait(i.touch_seq));
         if (i.kind == .file) v.syncData(ino);
         if (v.persona.fileSyncCommitsJournal()) {
             if (own) {
@@ -2750,10 +2792,11 @@ pub const Vfs = struct {
                 if (upto > 0) v.commitJournal(upto);
             }
             // Data that needs new blocks or a new length commits after all,
-            // which was seen as well. Whether it did is not known here, so
+            // which was seen as well; so does `Persona.dataSyncMayCommit`.
+            // Whether it did is not known here, so
             // nothing counts on it, and nothing on what waited before it
             // to be waiting still.
-            if (!own and allocates) {
+            if (!own and may_commit) {
                 const seq_now = v.commit_seq;
                 v.commit_seq += 1;
                 // With no new change since the last, the two say the same.
@@ -3315,7 +3358,9 @@ pub const Vfs = struct {
             v.resetCurToDur(ino);
             return false;
         }
-        const new_len = if (!losesData(d, keep, report, named and (v.cutAt(ino) != null or i.cur_len_bytes != i.dur_len_bytes))) i.cur_len_bytes else v.lengthLeft(ino, d, keep);
+        // A length it had since may be left though it has the synced one again.
+        const other_len = v.cutAt(ino) != null or i.cur_len_bytes != i.dur_len_bytes or keep == .drawn and i.passed_len > 0;
+        const new_len = if (!losesData(d, keep, report, named and other_len)) i.cur_len_bytes else v.lengthLeft(ino, d, keep);
         const old_len = i.dur_len_bytes;
         // What the last sync kept past the least length since: there, or
         // gone with the truncation.

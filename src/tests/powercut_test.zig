@@ -22,6 +22,9 @@ fn number(w: *Words) !u64 {
     return std.fmt.parseInt(u64, w.next() orelse return error.BadData, 10);
 }
 
+/// A directory in which nothing changes.
+const above = "above";
+
 /// One line of a program: `scripts/powercut/ops.zig` says what they mean.
 fn step(v: *vfs.Vfs, line: []const u8) !void {
     var w = std.mem.tokenizeScalar(u8, line, ' ');
@@ -30,13 +33,30 @@ fn step(v: *vfs.Vfs, line: []const u8) !void {
     const what = w.next().?[0];
     if (what == 'z') return;
     if (what == 'd') return v.sync(root);
+    if (what == 'e') return v.sync(try v.lookup(root, above));
     const f = w.next().?;
     switch (what) {
         'c' => _ = try v.createFile(root, f, .{ .exclusive = true }),
         'u' => try v.deleteFile(root, f),
         'r' => try v.rename(root, f, root, w.next().?),
         'l' => try v.hardLink(try v.lookup(root, f), root, w.next().?),
-        't' => try v.setLength(try v.lookup(root, f), try number(&w)),
+        't' => {
+            const ino = try v.lookup(root, f);
+            const h = try v.openHandle(ino, false, true);
+            try v.setLength(ino, try number(&w));
+            v.closeHandle(h);
+        },
+        // The length set, then written from its start and closed.
+        's' => {
+            const ino = try v.lookup(root, f);
+            const h = try v.openHandle(ino, false, true);
+            try v.setLength(ino, try number(&w));
+            const len: usize = @intCast(try number(&w));
+            var bytes: [file_max]u8 = undefined;
+            @memset(bytes[0..len], w.next().?[0]);
+            _ = try v.write(ino, 0, bytes[0..len]);
+            v.closeHandle(h);
+        },
         'f' => v.sync(try v.lookup(root, f)),
         'y' => v.dataSync(try v.lookup(root, f)),
         // Opened with `O_TRUNC`, written and closed.
@@ -55,7 +75,10 @@ fn step(v: *vfs.Vfs, line: []const u8) !void {
             const len: usize = @intCast(try number(&w));
             var bytes: [file_max]u8 = undefined;
             @memset(bytes[0..len], w.next().?[0]);
-            _ = try v.write(try v.lookup(root, f), offset, bytes[0..len]);
+            const ino = try v.lookup(root, f);
+            const h = try v.openHandle(ino, false, true);
+            _ = try v.write(ino, offset, bytes[0..len]);
+            v.closeHandle(h);
         },
         else => return error.BadData,
     }
@@ -180,22 +203,25 @@ fn hold(data: []const u8, persona: vfs.Persona, say: bool) !Result {
 /// Whether a power cut after `done` steps, or while the next is under way,
 /// can leave `files[0]`: tries every choice the model has.
 fn canLeave(v: *vfs.Vfs, persona: vfs.Persona, steps: []const []const u8, done: usize, files: []Files) !bool {
-    std.debug.assert(persona.journalPrefixOnCrash());
+    const ordered = persona.journalPrefixOnCrash();
     for (done..@min(done + 1, steps.len) + 1) |n| {
+        // How many changes to names are kept, or which are not.
         var kept: u32 = 0;
         while (true) : (kept += 1) {
             var pending: u32 = 0;
             for ([_]?vfs.Keep{ .data, null }, 1..) |keep, i| {
                 v.reset(persona);
+                _ = try v.makeDir(root, above);
+                v.sync(root);
                 for (steps[0..n]) |line| try step(v, line);
                 pending = v.journalPending();
-                v.commitJournal(kept);
+                if (ordered) v.commitJournal(kept) else v.commitSome(~@as(u64, kept));
                 var d = decide.Decider.init(0);
                 _ = v.crashKeeping(.power_loss, &d, true, true, keep orelse break);
                 files[i].of(v);
             }
             if (files[0].between(&files[1], v, !persona.atomicWrites())) return true;
-            if (kept == pending) break;
+            if (kept == if (ordered) pending else (@as(u32, 1) << @intCast(pending)) - 1) break;
         }
     }
     return false;
@@ -205,6 +231,125 @@ test "power cut: whatever a real ext4 left, the model can leave" {
     const r = try hold(@embedFile("powercut_ext4.txt"), .linux_ext4, true);
     try testing.expect(r.programs > 0 and r.outcomes > 0);
     try testing.expectEqual(@as(u32, 0), r.refused);
+}
+
+test "power cut: whatever a real XFS left, the model can leave" {
+    const r = try hold(@embedFile("powercut_xfs.txt"), .linux_xfs, true);
+    try testing.expect(r.programs > 0 and r.outcomes > 0);
+    try testing.expectEqual(@as(u32, 0), r.refused);
+}
+
+test "power cut: whatever a real btrfs left, posix_strict can leave, and no ordered journal can" {
+    const data = @embedFile("powercut_btrfs.txt");
+    try testing.expectEqual(@as(u32, 0), (try hold(data, .posix_strict, true)).refused);
+    try testing.expect((try hold(data, .linux_ext4, false)).refused > 0);
+    try testing.expect((try hold(data, .linux_xfs, false)).refused > 0);
+}
+
+/// XFS begins to write a file out when its length changes, or at the close
+/// after it was cut short, and not when it is renamed over another.
+const resized =
+    \\p 1
+    \\c b @1
+    \\w b 0 6000 A @2
+    \\t b 3000 @3
+    \\w b 0 3000 B @60000
+    \\d @60001
+    \\S 5 b:3000:A3000
+    \\p 2
+    \\c b @1
+    \\w b 0 6000 A @2
+    \\f b @3
+    \\s b 1000 6000 B @4
+    \\w b 0 6000 C @60000
+    \\c c @60001
+    \\d @60002
+    \\S 7 b:6000:B6000 c:0:
+;
+// A new file has nothing to be cut short of.
+const new_file =
+    \\p 1
+    \\c b @1
+    \\s b 0 3000 A @2
+    \\w b 0 3000 B @60000
+    \\d @60001
+    \\S 4 b:3000:A3000
+;
+const renamed =
+    \\p 1
+    \\c a @1
+    \\c b @2
+    \\w b 0 3000 A @3
+    \\r b a @4
+    \\w a 0 3000 B @60000
+    \\d @60001
+    \\S 6 a:3000:A3000
+;
+
+/// The `fdatasync` has committed the rename and `d`, so the `fsync` of `d`
+/// has nothing to commit, and `c` is lost.
+const committed =
+    \\p 1
+    \\c b @1
+    \\f b @2
+    \\r b a @40000
+    \\c d @50000
+    \\y a @60000
+    \\c c @70000
+    \\f d @80000
+    \\S 7 a:0: d:0:
+;
+
+test "power cut: an fdatasync on XFS may have committed a rename" {
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 1, .refused = 0 }, try hold(committed, .linux_xfs, true));
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 1, .refused = 1 }, try hold(committed, .linux_ext4, false));
+}
+
+test "power cut: what XFS writes out by itself, and what it does not" {
+    try testing.expectEqual(Result{ .programs = 2, .outcomes = 2, .refused = 0 }, try hold(resized, .linux_xfs, true));
+    try testing.expectEqual(Result{ .programs = 2, .outcomes = 2, .refused = 2 }, try hold(resized, .linux_ext4, false));
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 1, .refused = 1 }, try hold(new_file, .linux_xfs, false));
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 1, .refused = 0 }, try hold(new_file, .linux_ext4, true));
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 1, .refused = 1 }, try hold(renamed, .linux_xfs, false));
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 1, .refused = 0 }, try hold(renamed, .linux_ext4, true));
+}
+
+/// What was synced is there, on the persona that loses the most.
+const synced =
+    \\p 1
+    \\c a @1
+    \\w a 0 3000 A @2
+    \\f a @3
+    \\d @4
+    \\S 4
+    \\S 4 a:0:
+    \\S 4 a:3000:.3000
+;
+
+test "power cut: a length the file had and has no more is told as a loss" {
+    for (std.enums.values(vfs.Persona)) |persona| {
+        var longer: usize = 0;
+        for (0..100) |seed| {
+            var v = try small(persona);
+            defer v.deinit();
+            const a = try v.createFile(root, "a", .{});
+            _ = try v.write(a, 0, "AAA");
+            v.sync(a);
+            v.sync(root);
+            try v.setLength(a, 9);
+            try v.setLength(a, 3);
+            var d = decide.Decider.init(seed);
+            const report = v.crash(.power_loss, &d, true, true);
+            if (v.inode(a).cur_len_bytes == 3) continue;
+            longer += 1;
+            try testing.expect(report.data_lost > 0);
+        }
+        try testing.expect((longer > 0) == !persona.atomicWrites());
+    }
+}
+
+test "power cut: posix_strict keeps what was synced" {
+    try testing.expectEqual(Result{ .programs = 1, .outcomes = 3, .refused = 3 }, try hold(synced, .posix_strict, false));
 }
 
 /// Outcomes nobody has measured, that the way ext4 works allows: a review
@@ -541,4 +686,24 @@ test "power cut: an fsync that commits nothing takes nothing from the next one" 
     var d = decide.Decider.init(0);
     _ = v.crashKeeping(.power_loss, &d, true, true, .nothing);
     _ = try v.lookup(root, "h");
+}
+
+// `TARDIS_POWERCUT=linux_xfs=FILE,FILE`: holds a persona to files `vm.py`
+// has written.
+test "power cut: outcomes named by TARDIS_POWERCUT" {
+    const gpa = testing.allocator;
+    const names = testing.environ.getAlloc(gpa, "TARDIS_POWERCUT") catch return error.SkipZigTest;
+    defer gpa.free(names);
+    const eq = std.mem.indexOfScalar(u8, names, '=') orelse return error.BadData;
+    const persona = std.meta.stringToEnum(vfs.Persona, names[0..eq]) orelse return error.BadData;
+    var it = std.mem.tokenizeScalar(u8, names[eq + 1 ..], ',');
+    var refused_all: u32 = 0;
+    while (it.next()) |file| {
+        const data = try std.Io.Dir.cwd().readFileAlloc(testing.io, file, gpa, .unlimited);
+        defer gpa.free(data);
+        const r = try hold(data, persona, true);
+        std.debug.print("{s}: {d} programs, {d} outcomes, {d} refused\n", .{ file, r.programs, r.outcomes, r.refused });
+        refused_all += r.refused;
+    }
+    try testing.expectEqual(@as(u32, 0), refused_all);
 }

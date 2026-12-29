@@ -49,12 +49,12 @@ An item is **done** when its last column holds. What cannot be done from this re
 
 | # | Item | Size | Done when |
 |---|---|---|---|
-| 22 (revision 228) | **Crash rules measured on more real filesystems.** xfs and btrfs can be measured on Linux here; APFS and NTFS need other means. | L | Each rule of each persona has a measurement or says it has none. Done for ext4, by 3,040 random programs; the others say they have none (docs/power-cut.md, "Rule by rule"). |
+| 22 (revision 228) | **Crash rules measured on more real filesystems.** xfs and btrfs can be measured on Linux here; APFS and NTFS need other means. | L | Each rule of each persona has a measurement or says it has none. Done for ext4 by 3,040 random programs, and in revision 238 for XFS and btrfs; the others say they have none (docs/power-cut.md, "Rule by rule"). |
 | 23 (revision 237) | **Trials on outside projects.** Local trials on public code can be done here; reporting anything to its maintainers is the owner's to decide. | M | Three projects tried; what was found is written down. |
 | 24 (revision 229) | **A failure as a page:** one HTML file with the timeline of the failing run. | M | Opens without a network; shows tasks, nodes, faults and the failing step. |
 | 25 (revision 230) | **Editor integration.** | M | Run and replay from one editor. |
 | 26 (revision 231) | **Ready-made services:** HTTP and object storage that fail as real ones do. | M | A client with a planted retry bug is caught by each. |
-| 27 (revision 236) | **TLA+ trace checking** (`plan4.md` M3). | M-L | A run's history is accepted or refused by TLC against a small spec. |
+| 27 (revision 236) | **TLA+ trace checking** (`plan4.md` M3). | M-L | A run's history is accepted or refused by TLC against a small spec (TLC itself run in revision 238). |
 
 ## E. Added on 2026-12-28
 

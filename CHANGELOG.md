@@ -5,6 +5,27 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 238 (XFS and btrfs measured, TLC run; plan5.md items 22 and 27)
+
+What revisions 228 and 236 had left open for want of a program on the machine.
+
+- **`linux_xfs` promised more than XFS gives in two places**, and is corrected. XFS writes a file's data out by itself at every change of its length, and when a file that was cut short is closed: written again since and not synced, the file can come back as that version in between. And an `fdatasync` of a renamed file may have committed what waited, so that the next `fsync` of another file has nothing to commit and takes nothing newer along.
+- **The other rules of `linux_xfs`, until now from memory, are what XFS does**: the `fsync` of an unchanged file or directory commits nothing else, the periodic commit comes after thirty seconds, and a rename over a file keeps none of the new file's data ([`docs/power-cut.md`](docs/power-cut.md), "XFS and btrfs").
+- **btrfs** loses changes to names out of their order, which no persona with an ordered journal gives. `posix_strict` gives all that was seen: test with it for btrfs.
+- **TLC** (1.8.0) refuses the runs of the lock without a fence and allows those of the one with it, as the test had been written to say. Nothing had to be changed.
+- **Fixed, on every persona but `freebsd_zfs`: a loss the report did not tell.** A file made longer and then set back to its synced length can be found with the longer one; `CrashReport` counted no loss. `Vfs.atRisk` still does not name it.
+- `scripts/powercut/rules.txt`: the rows of the document as programs. `TARDIS_POWERCUT=PERSONA=FILE,...` holds a persona to outcomes made elsewhere.
+
+**Changed behaviour.** On `linux_xfs` a file emptied or resized, written, closed and written again without a sync can be found as it was at the first writing, and an `fdatasync` no longer leaves the changes before it for another file's `fsync` to commit. A recorded seed may do something else there than before.
+
+**Limits.** One kernel, default mount options, one directory, files up to 32 KiB. The edge of the thirty seconds was not looked for. NTFS, APFS and ZFS have no measurement.
+
+**Evidence** (`src/tests/powercut_test.zig`). 1,520 random programs on XFS with the power cut at every write gave 15,810 outcomes; the model refused 7 before the two corrections and none after, and none of the 5,040 that were made after the last one. On btrfs 480 programs gave 5,093 outcomes, all of which `posix_strict` can leave. The tests hold the personas to a part of both, and check that `linux_ext4` and `linux_xfs` refuse some of btrfs'. `linux_ext4`'s rules are as they were, and 185 more outcomes on ext4 agree with them.
+
+**Review.** A fresh reviewer found that the close after a cut had been taken from memory and tested by nothing: it was measured then, and is so. A file set to the length it had began to be written out at once, and a new, empty file counted as emptied; XFS does neither. The untold loss above was theirs too.
+
+**Verified.** On Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 237 (trials: three public crates; plan5.md item 23)
 
 `tempfile`, `redis` and `hickory-resolver`, as published, under system-call mode (docs/trials.md, `zig build test-trials`).
@@ -33,7 +54,7 @@ A design checked in TLA+ says nothing of the program that is meant to be it.
 
 **Limits.** TLC is not part of TARDIS: the test names its `tla2tools.jar`, and Java runs it. TLC's numbers have 32 bits, a run 4,096 events. It is evidence that these runs were right, not that the program can do all the specification allows. Worker processes (a program that links libc) do not share what they record.
 
-**Evidence** (`src/tests/tla_test.zig`, `test/tla/`). **TLC itself has not been run**: it is not on the machine this was written on. What is written for it and how its answer is read are tested; the test that runs it is skipped unless `TARDIS_TLC` names its jar. Of ten planted faults, four were caught; tests were added for five more, and one changes nothing that can be seen.
+**Evidence** (`src/tests/tla_test.zig`, `test/tla/`). **TLC itself has not been run**: it is not on the machine this was written on (revision 238 has run it). What is written for it and how its answer is read are tested; the test that runs it is skipped unless `TARDIS_TLC` names its jar. Of ten planted faults, four were caught; tests were added for five more, and one changes nothing that can be seen.
 
 **Review.** A fresh reviewer found these, all fixed. The test's lock without a fence never outlived its lease, so the test with TLC would have failed on its first use: it goes on longer now, and a checker of that one specification, written by hand, holds both locks to it in every test run. Two checks at the same time wrote the same files, and a refused run could be reported as allowed: each has a directory of its own, and an answer about other runs is an error. The token did not replay a run of a guided campaign (140 of 672): it has the forced decisions now. `Next` was not asked, so a bound that stands only there was not kept. A null in a nested record, a reserved word as a field's name, and a text with `\x` in it were written wrong.
 

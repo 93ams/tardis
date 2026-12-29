@@ -1,0 +1,477 @@
+p 1
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+p 2
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+d
+p 3
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+f b
+p 4
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+w b 3000 100 z
+f b
+p 5
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+w b 3000 100 z
+u a
+f b
+p 6
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+e
+p 7
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+u a
+f c
+p 8
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+r b c
+f c
+p 9
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+w b 0 100 z
+c c
+w c 0 10 q
+f c
+u a
+f b
+p 10
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+w b 3000 100 z
+c c
+w c 0 10 q
+f c
+u a
+f b
+p 11
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+w b 3000 100 z
+y b
+p 12
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+z 200
+u a
+w b 0 100 z
+y b
+p 13
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+z 200
+u a
+w b 0 100 z
+f b
+p 14
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+w b 0 100 z
+f b
+p 15
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+r b c
+y c
+p 16
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+u a
+y c
+p 17
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+w b 4096 16000 z
+c c
+w c 0 10 q
+f c
+u a
+f b
+p 18
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+t b 20000
+f b
+u a
+w b 8192 4096 z
+y b
+p 19
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+t b 1000
+y b
+p 20
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+w c 0 3000 z
+r c b
+d
+p 21
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+w c 0 3000 z
+r c b
+z 7000
+p 22
+c b
+w b 0 6000 A
+t b 3000
+z 60
+w b 0 3000 B
+c c
+d
+p 23
+c b
+w b 0 6000 A
+t b 3000
+z 60
+c c
+d
+p 24
+c b
+w b 0 3000 A
+t b 3000
+z 60
+c c
+d
+p 25
+c b
+w b 0 3000 A
+t b 6000
+z 60
+c c
+d
+p 26
+c b
+w b 0 6000 A
+z 60
+c c
+d
+p 27
+c b
+w b 0 6000 A
+f b
+t b 3000
+w b 0 3000 B
+z 60
+c c
+d
+p 28
+c b
+w b 0 6000 A
+f b
+t b 0
+w b 0 3000 B
+z 60
+c c
+d
+p 29
+c a
+c b
+w b 0 3000 A
+d
+r b a
+z 60
+w a 0 3000 B
+c c
+d
+p 30
+c a
+c b
+w b 0 3000 A
+d
+r b a
+z 60
+c c
+d
+p 31
+c b
+w b 0 10 Z
+f b
+o b 3000 A
+z 60
+w b 0 3000 B
+c c
+d
+p 32
+c b
+w b 0 10 Z
+f b
+o b 3000 A
+z 60
+c c
+d
+p 33
+c b
+w b 0 10 Z
+f b
+o b 3000 A
+z 200
+p 34
+c b
+o b 3000 A
+z 60
+c c
+d
+p 35
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+z 7000
+u a
+f c
+p 36
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+z 35000
+u a
+f c
+p 37
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+c c
+z 65000
+u a
+f c
+p 38
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+z 7000
+p 39
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+z 35000
+p 40
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+z 65000
+p 41
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+u a
+z 35000
+f b
+p 42
+c a
+w a 0 100 x
+c b
+w b 0 3000 y
+f a
+f b
+d
+w b 3000 100 z
+z 35000
+u a
+f b
+p 43
+c b
+w b 0 6000 A
+f b
+s b 1000 6000 B
+z 60
+c c
+d
+p 44
+c b
+w b 0 6000 A
+f b
+s b 1000 6000 B
+z 60
+w b 0 6000 C
+c c
+d
+p 45
+c b
+w b 0 6000 A
+f b
+s b 1000 500 B
+z 60
+w b 0 500 C
+c c
+d
+p 46
+c b
+w b 0 6000 A
+f b
+s b 6000 12000 B
+z 60
+c c
+d
+p 47
+c b
+w b 0 6000 A
+f b
+s b 7000 14000 B
+z 60
+c c
+d
+p 48
+c b
+s b 0 3000 B
+z 60
+c c
+d

@@ -6,10 +6,12 @@
 //!
 //!   c F        create F            w F AT LEN CH  write LEN times CH at AT
 //!   o F LEN CH open F with O_TRUNC, write LEN times CH, close
+//!   s F SIZE LEN CH  open F, set the length, write LEN times CH at 0, close
 //!   t F SIZE   set the length      u F            unlink
 //!   r F G      rename F to G       l F G          link F as G
 //!   f F        fsync F             y F            fdatasync F
 //!   d          fsync the directory
+//!   e          fsync the directory above, which has not changed
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -57,6 +59,11 @@ pub fn step(dir: usize, line: []const u8) !void {
     var w: Words = .{ .it = std.mem.tokenizeScalar(u8, line, ' ') };
     const what = w.it.next() orelse return error.BadScript;
     if (what[0] == 'd') return void_(try done(sys(.fsync, dir, 0, 0, 0)));
+    if (what[0] == 'e') {
+        const up = try open(dir, "..", o_directory);
+        defer close(up);
+        return void_(try done(sys(.fsync, up, 0, 0, 0)));
+    }
     const f = try w.name();
     switch (what[0]) {
         'c' => close(try open(dir, @ptrCast(&f), o_wronly | o_creat | o_excl)),
@@ -78,6 +85,17 @@ pub fn step(dir: usize, line: []const u8) !void {
             if (len > buf.len) return error.BadScript;
             @memset(buf[0..len], ch);
             if (try done(sys(.write, fd, @intFromPtr(&buf), len, 0)) != len) return error.StepFailed;
+        },
+        's' => {
+            const fd = try open(dir, @ptrCast(&f), o_wronly);
+            defer close(fd);
+            _ = try done(sys(.ftruncate, fd, try w.number(), 0, 0));
+            const len = try w.number();
+            const ch = (try w.name())[0];
+            var buf: [16384]u8 = undefined;
+            if (len > buf.len) return error.BadScript;
+            @memset(buf[0..len], ch);
+            if (try done(sys(.pwrite64, fd, @intFromPtr(&buf), len, 0)) != len) return error.StepFailed;
         },
         'w', 't', 'f', 'y' => {
             const fd = try open(dir, @ptrCast(&f), o_wronly);

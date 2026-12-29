@@ -19,7 +19,8 @@ mounted, and everything is made in one directory (--work), removed at the end.
 
 SCRIPT may be `random:COUNT:SEED`: so many programs of random steps. With
 `replace:COUNT:SEED` many of them write files anew in place (`o`), rename
-them, and write them again after.
+them, and write them again after; with `names:COUNT:SEED` more of them change
+names and sync one file or another.
 src/tests/powercut_test.zig holds the simulated filesystem to such files.
 """
 
@@ -42,6 +43,7 @@ MKFS = {
 # How often each step is drawn.
 RANDOM = "ccwwwwturrlfffyyddz"
 REPLACE = "ccwooootrrrfffyddzz"
+NAMES = "cccwwoturrrlluffffyyyyydzz"
 
 
 def programs(count, seed, steps):
@@ -202,9 +204,9 @@ def main():
         files += [(os.path.basename(m), open(m, "rb").read()) for m in args.module]
         with open(path("init.cpio"), "wb") as f:
             f.write(cpio(files))
-        if args.script.startswith(("random:", "replace:")):
+        if args.script.startswith(("random:", "replace:", "names:")):
             kind, count, seed = args.script.split(":")
-            steps = {"random": RANDOM, "replace": REPLACE}[kind]
+            steps = {"random": RANDOM, "replace": REPLACE, "names": NAMES}[kind]
             script = programs(int(count), int(seed), steps).encode()
         else:
             script = open(args.script, "rb").read()

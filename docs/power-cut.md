@@ -2,11 +2,12 @@
 
 The crash model says what a power loss may undo. This page records where
 that has been checked against a real kernel, and where it has not
-(`plan3.md` A3). So far ext4 only: one rule step by step, with the SQLite
+(`plan3.md` A3). On ext4: one rule step by step, with the SQLite
 finding that rests on it (revisions 96 and 98), and then 3,040 random
 programs with the power cut at every write (revision 228, "Every power
-cut", below). Each found places where the model promised more than ext4
-gives, corrected since. "Rule by rule", at the end, says what of the model
+cut", below). On XFS and btrfs: the same rules and random programs
+(revision 238, "XFS and btrfs", below). Each found places where the model promised more than the
+filesystem gives, corrected since. "Rule by rule", at the end, says what of the model
 has a measurement and what has none.
 
 ## The claim
@@ -261,8 +262,8 @@ What the rule still gets wrong, or does not cover:
 - **The interval's edge.** Seven seconds were measured, and none. The
   model takes a change of 4.99 seconds ago to be the file's own. A real
   transaction may have begun earlier than the program's first change.
-- **XFS and `fdatasync` after a rename.** By its source as remembered XFS
-  commits there, where ext4 (4l) and the model do not. Loses more.
+- **XFS and `fdatasync` after a rename.** XFS commits there (measured,
+  revision 238), where ext4 (4l) and the model do not. Loses more.
 - **Changes the model does not see.** A change of length to the same
   length, an access time updated by a read, or the first use of a file
   the kernel had not yet loaded all make ext4 commit, by its source, where
@@ -270,12 +271,12 @@ What the rule still gets wrong, or does not cover:
   and a program would have to rely on such an accident to notice. It also
   means the third row depends on the unchanged file being one the kernel
   already had in memory, which it was.
-- **XFS is from its source as remembered, not from a run**: a file's
-  `fsync` forces the log only when the file's inode has a change in it,
-  and so does a directory's, which is why `linux_xfs` differs from
-  `linux_ext4` in row 4b. Its interval in the model is thirty seconds (its
-  periodic log work), and its `fdatasync` has ext4's rule; neither was
-  run. No `mkfs.xfs` was at hand.
+- **XFS** was modelled from its source as remembered: a file's `fsync`
+  forces the log only when the file's inode has a change in it, and so
+  does a directory's, which is why `linux_xfs` differs from `linux_ext4`
+  in row 4b. Its interval in the model is thirty seconds (its periodic
+  log work), and its `fdatasync` has ext4's rule. Measured since, and
+  right: "XFS and btrfs", below.
 - **Not changed:** `windows_ntfs`, `macos_apfs` and `freebsd_zfs`, where an
   `fsync` of any file still commits everything and nothing has been run.
 - **Other mount options** (`data=journal`, `nodelalloc`, fast commits) were
@@ -366,29 +367,108 @@ all files together, since the last sync (the oldest are forgotten); and a
 version in between that the kernel wrote out by its own timer (after 30
 seconds or so) or for want of memory, on any filesystem.
 
+## XFS and btrfs (revision 238)
+
+Run on 2026-12-28 with `vm.py` on the same kernel, xfsprogs 6.13.0 and
+btrfs-progs 6.14. `scripts/powercut/rules.txt` has the rows above as
+programs, with some more; what each left once all its steps were done:
+
+| Row | ext4 | XFS | btrfs |
+|---|---|---|---|
+| 1: unlink, no sync | back | back | back |
+| 2: `fsync` of the directory | gone | gone | gone |
+| 3: `fsync` of an unchanged file | back | back | back |
+| 4, 4a: another file written, and its `fsync` | gone | gone | gone |
+| 4b: `fsync` of an unchanged directory | gone | **back** | back |
+| 4c, 4m: a create, unlink, `fsync` or `fdatasync` of the created file | gone | gone | gone |
+| 4d: a rename, `fsync` | kept | kept | kept |
+| 4l: a rename, `fdatasync` | undone | **kept** | kept |
+| 4e: an overwrite, a commit, unlink, the file's `fsync` | back | back | gone |
+| 4f: an append, a commit, unlink, the file's `fsync` | back | **gone** | gone |
+| 4i, 4q, 4r: `fdatasync` after an append, into a hole, after shortening | gone | gone | gone |
+| 4j: `fdatasync` after an overwrite | back | back | gone |
+| 4k, 4n: `fsync` after an overwrite | gone | gone | gone |
+| 4g: a create, a pause, unlink, `fsync` of the created file | back after 7 s | gone after 7 s, back after 35 | not run |
+| 4h: unlink, a pause, no sync | gone after 7 s | back after 7 s, gone after 35 | not run |
+| a new file renamed over another, `fsync` of the directory | its length, zeros or data | **empty** | empty |
+
+The ext4 column is from the earlier runs. Three rules of `linux_xfs` that
+came from memory are what XFS does: 4b, the thirty seconds (4g and 4h),
+and that a rename writes nothing out. In 4f and 4l XFS keeps more than
+the model promises. The rows with a pause were run once, for 7, 35 and 65
+seconds.
+
+**Two rules were wrong, both in the unsafe direction**, and random
+programs found both:
+
+- **XFS too writes a file's data out by itself**: at every change of its
+  length, and when a file that was cut short is closed. Written again
+  after that and before any sync, such a file can be found with the
+  version in between, which `linux_xfs` refused in 5 of the first 4,175
+  outcomes. Now it can give it (`Persona.resizeStartsWrite`). The programs
+  of `rules.txt` from 22 on show when it happens, on XFS and on ext4,
+  which does so only for a file that was emptied, and for one renamed over
+  another.
+- **An `fdatasync` that has committed.** That XFS commits in row 4l was
+  known and left out, because the model then loses more. But what was
+  committed there no longer waits: a file created, another file's
+  `fdatasync` that takes it along, a third file made, and the `fsync` of
+  the first finds nothing to commit and loses the third, which the model
+  promised to keep. 2 of the next 6,595 outcomes were so. Now such an
+  `fdatasync` is one that may have committed
+  (`Persona.dataSyncMayCommit`), and nobody can rely on it either way.
+
+The check on the corrected model is another set of campaigns, run after
+the last change to it: 480 programs, half of them on blocks of 1 KiB and
+most made of changes to names and of syncs, with 5,040 outcomes, none
+refused. In all there were 1,520 random programs and 15,810 outcomes on
+XFS: `random` with seeds 1 to 4 and 11 to 18, `replace` with 41 to 46, 51
+to 58, 71 and 72, `names` with 61 to 70, 40 programs each; from 11 on the
+even ones have `--mkfs-args=-bsize=1024`.
+
+**btrfs has no persona, and `posix_strict` covers it.** An `fsync` there
+writes a log of that one file, and changes to names made earlier are lost
+while later ones are kept. No persona with an ordered journal gives that:
+`linux_ext4` and `linux_xfs` each refuse some of the outcomes.
+`posix_strict` gives them all (480 random programs, 5,093 outcomes). It also loses what btrfs never
+does. A program meant for btrfs is tested with `posix_strict`.
+
+The tests hold the model to a part of these outcomes
+(`src/tests/powercut_xfs.txt`, `src/tests/powercut_btrfs.txt`). To hold it
+to others:
+
+```sh
+python3 scripts/powercut/vm.py --kernel IMAGE --guest PROGRAM --fs xfs --out FILE random:40:SEED
+TARDIS_POWERCUT=linux_xfs=FILE zig build test
+```
+
+btrfs is a module of many kernels: `--module` with its `raid6_pq.ko`,
+`xor.ko` and `btrfs.ko`.
+
 ## Rule by rule
 
 | Rule (`Persona`) | ext4 | XFS | NTFS, APFS, ZFS |
 |---|---|---|---|
-| a crash keeps a prefix of the changes to names (`journalPrefixOnCrash`) | measured, at every write | none | none |
-| a file's `fsync` commits them (`fileSyncCommitsJournal`) | measured | none | none |
-| only with a change of its own (`syncNeedsOwnChange`, `dirSyncNeedsOwnChange`) | measured | from its source as remembered | the model says it always does; none |
-| the commit by time (`commitIntervalNs`) | measured at 7 s, not its edge | from its source as remembered | none in the model |
+| a crash keeps a prefix of the changes to names (`journalPrefixOnCrash`) | measured, at every write | measured, at every write | none |
+| a file's `fsync` commits them (`fileSyncCommitsJournal`) | measured | measured | none |
+| only with a change of its own (`syncNeedsOwnChange`, `dirSyncNeedsOwnChange`) | measured | measured | the model says it always does; none |
+| the commit by time (`commitIntervalNs`) | measured at 7 s, not its edge | measured: later than 7 s, sooner than 35 | none in the model |
 | the clock's tick (`clockTickNs`) | inferred | inferred | none in the model |
-| what a rename over a file keeps, and what it or a close starts to write (`renameFlushesLength`, `renameFlushesData`) | measured: the length | the model says nothing is kept; none | ZFS: the data, by its design as documented. NTFS, APFS: nothing is kept; none |
-| unsynced data by sectors, or whole (`atomicWrites`) | by sectors: measured that no outcome is outside it | none | ZFS: whole, by its design as documented; none |
+| what a rename over a file keeps, and what it or a close starts to write (`renameFlushesLength`, `renameFlushesData`) | measured: the length | measured: nothing is kept | ZFS: the data, by its design as documented. NTFS, APFS: nothing is kept; none |
+| an `fdatasync` commits a change to the file's names (`dataSyncMayCommit`) | measured: no | measured: yes; the model says perhaps | the model says it always does; none |
+| what a change of length, or the close after one, starts to write (`resizeStartsWrite`) | measured: only a file that was emptied, at its close | measured | none in the model |
+| unsynced data by sectors, or whole (`atomicWrites`) | by sectors: measured that no outcome is outside it | by sectors: the same | ZFS: whole, by its design as documented; none |
 
 "None" is no measurement. `posix_strict` is no filesystem: it loses what
 POSIX lets it.
 
-`vm.py` also knows XFS and btrfs. They have not been run: `mkfs.xfs` and
-`mkfs.btrfs` were not on the machine. btrfs has no persona. NTFS, APFS and
-ZFS need another system in the virtual machine.
+btrfs has no persona ("XFS and btrfs", above). NTFS, APFS and ZFS need
+another system in the virtual machine.
 
 ## What this does not show
 
-- **One filesystem, one kernel, one set of mount options.** XFS, btrfs,
-  NTFS, APFS and ZFS have not been run.
+- **Three filesystems, one kernel, one set of mount options.** NTFS, APFS
+  and ZFS have not been run.
 - **One transaction.** Wherever a file's `fsync` carried the unlink out,
   the file's change and the unlink were made within moments of each other,
   inside one of ext4's commit intervals. Row 4g is the one case across

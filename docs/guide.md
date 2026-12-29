@@ -772,11 +772,11 @@ alone.
 | Persona | What sets it apart in the model |
 |---|---|
 | `linux_ext4` | after a rename over an existing file the new file has its length, and may have zeros for its data; an `fsync` of a file that has not changed commits no other metadata |
-| `linux_xfs` | no flush on rename: a rename can be durable before the data it names; an `fsync` of a file or directory that has not changed commits no other metadata |
+| `linux_xfs` | no flush on rename: a rename can be durable before the data it names, and the file is then empty; a file whose length was changed can come back as it was then; an `fsync` of a file or directory that has not changed commits no other metadata |
 | `windows_ntfs` | names ignore case, `\` separates, Win32 name rules; byte-range locks are mandatory; an open file can be deleted and renamed (std shares delete, Windows 10 1809 and later), but a directory with something open below it is not renamed |
 | `macos_apfs` | names ignore case and Unicode normalization; `fsync` is taken to be durable |
 | `freebsd_zfs` | copy-on-write: no torn sectors, and a rename is ordered after the data written before it |
-| `posix_strict` | the least POSIX allows: an `fsync` of a file does not commit other metadata, and any subset of unsynced metadata operations may be lost |
+| `posix_strict` | the least POSIX allows: an `fsync` of a file does not commit other metadata, and any subset of unsynced metadata operations may be lost. The one to use for btrfs, whose losses it covers ([power-cut.md](power-cut.md)) |
 
 On every persona but `posix_strict`, the metadata operations lost in a
 power cut are the most recent ones. These rules are the functions of
