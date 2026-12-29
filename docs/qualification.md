@@ -105,8 +105,8 @@ ran, no run broke a property the test stated. It does not mean more.
   whole-file and positional I/O, renames, directories and links, on 2,000
   random sequences per run. It has not been compared for several handles
   open at once, directory listing, or on APFS, XFS or ZFS. Permissions
-  have been compared with ext4 for one ordinary user (revision 212); the
-  rules between several users have not.
+  have been compared with ext4 for one ordinary user (revision 212) and
+  between three (revision 239); for root as one of the users they have not.
   That comparison found eight errors in the model when it was first run
   (revisions 59 and 60); it is reasonable to assume it has not found the
   last.

@@ -29,7 +29,7 @@ An item is **done** when its last column holds. What cannot be done from this re
 | 9 (revision 215) | **Threads that switch between system calls** in system-call mode, so that a spinning thread does not hang a run. | L | A spin lock and a lock-free queue run; the switch points replay. |
 | 10 (revision 216) | **Data races in ordinary tests**, without a separate object. May need a change in Zig, which only the owner can propose. | L | A planted race in a test's own module is reported, or the obstacle is written down with the change that would remove it. |
 | 11 (revision 217) | **ARM and C11 memory ordering** for `tardis.atomic.Value`. | L | The litmus tests MP, LB, SB, IRIW and CoRR give the outcomes C11 allows and no others. |
-| 12 (revision 212) | **Owners and permission bits.** | M | The filesystem comparison covers them as an ordinary user. |
+| 12 (revision 212) | **Owners and permission bits.** | M | The filesystem comparison covers them as an ordinary user, and in revision 239 between several. |
 | 13 (revision 214) | **IPv6.** | M | The network comparisons run on both families. |
 | 14 | **More Linux calls:** `fork`, signals, `io_uring`. | L | Each compared with the kernel by random sequences. |
 | 15 (revision 218) | **Fuller child processes:** signals other than kill, inherited files; what a program started by `std.process.spawn` left open is closed when it ends, as `Env.spawnProcess`'s is. | S-M | A program that handles a termination request is tested. |

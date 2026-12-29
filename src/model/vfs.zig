@@ -1685,6 +1685,12 @@ pub const Vfs = struct {
     /// Resolves a full path relative to `dir`. Symlinks in intermediate
     /// components are always followed; the last one only if `follow_last`.
     pub fn lookupEx(v: *Vfs, dir: InodeId, path: []const u8, follow_last: bool) Error!InodeId {
+        return v.walk(dir, path, follow_last, false);
+    }
+
+    /// `more`: `path` is the front of a longer one, so that no link in it
+    /// is at the end.
+    fn walk(v: *Vfs, dir: InodeId, path: []const u8, follow_last: bool, more: bool) Error!InodeId {
         var cur = v.startDir(dir, path);
         var rest = path;
         var hops: u32 = 0;
@@ -1698,7 +1704,7 @@ pub const Vfs = struct {
                 rest = c.rest;
                 continue;
             }
-            if (is_last) try v.sharedDir(cur, next, false);
+            if (is_last and !more) try v.sharedDir(cur, next, false);
             hops += 1;
             if (v.resources.symlink_hops) |max| if (hops > max) {
                 v.refused(.symlink_hops, max, 0);
@@ -1737,7 +1743,7 @@ pub const Vfs = struct {
         const name = v.canonicalName(last_name);
         try v.validateName(name);
         const prefix = path[0 .. @intFromPtr(last_name.ptr) - @intFromPtr(path.ptr)];
-        const parent = try v.lookupEx(dir, prefix, true);
+        const parent = try v.walk(dir, prefix, true, true);
         if (v.inodes[parent].kind != .dir) return v.throughNonDir();
         try v.need(parent, .{ .execute = true });
         // A directory deleted while a handle held it: nothing is made in
@@ -2423,7 +2429,7 @@ pub const Vfs = struct {
                 cur = if (v.inodes[found].kind == .symlink) blk: {
                     if (v.persona.win32Names()) break :blk try v.lookupEx(cur, name, true);
                     if (!last_may_be_link and v.nextComponent(rest) == null) return error.NotDir;
-                    break :blk v.lookupEx(cur, name, true) catch |err| return if (err == error.FileNotFound) error.NotDir else err;
+                    break :blk v.walk(cur, name, true, v.nextComponent(rest) != null) catch |err| return if (err == error.FileNotFound) error.NotDir else err;
                 } else found;
                 if (v.inodes[cur].kind != .dir) return error.NotDir;
                 status = .existed;

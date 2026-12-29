@@ -5,6 +5,24 @@ numbers (§) are `plan2.md`'s unless an entry names `plan.md`. Revision 1
 was the first draft of `plan2.md`; the core's earlier history is in
 `plan.md` §9 and §14.
 
+## Revision 239 (permissions between several users, compared with Linux; plan5.md item 12)
+
+What revision 212 had left open: the comparison had been run by one ordinary user only.
+
+- **Fixed: a link on the way was refused.** In a directory like `/tmp`, sticky and open to others, Linux does not follow a symbolic link of someone else's at the end of a path. The model also refused one in the middle (`tmp/link/file`) where a name is made, removed or renamed, and in `createDirPath`: `error.AccessDenied` where Linux goes on.
+- The other rules between users that the comparison reaches are Linux's.
+- **`src/tests/diff_permissions_test.zig` as root** had never been run, and did not work: it set bits through a handle that only names a path, and looked at what was left as root on one side and as the user on the other. It needs no more now than the rights to change user, group and owner.
+
+**Changed behaviour.** With `Options.permissions` on `linux_ext4` and `linux_xfs`, such a path goes through. A recorded seed that met the refusal does something else.
+
+**Limits.** Root as one of the users was not compared: that takes the right to pass over permission bits, which the test was not given. `access` is compared for one user only. ext4 on one kernel, with `protected_symlinks` 1, `protected_hardlinks` 1 and `protected_regular` 2.
+
+**Evidence.** On Linux 6.18's ext4, 3,000 random sequences of 48 operations by three users, half of them around a shared directory, and 48,000 more from other seeds: they agree. Before the correction 19 of 3,000 did not. Of eight faults planted in the rules between users the comparison catches seven. The eighth, a hard link to another's set-group file, it does not reach in 24,000 sequences: that rule was measured by itself, and a unit test holds the model to it.
+
+**Review.** A fresh reviewer found no fault in the correction and three in the comparison, all fixed: no link in it ever led to a directory, so that the case corrected here was only seen failing in another way; it took the kernel's `protected_*` settings for granted, and is skipped now where they differ; and root's own groups stayed with every user on the real side.
+
+**Verified.** On Windows 11 and on Linux 6.18 (WSL2), x86_64, the whole suite in debug builds, plain and with the security layer attached, and on Linux each of those also with stray system calls trapped: passes.
+
 ## Revision 238 (XFS and btrfs measured, TLC run; plan5.md items 22 and 27)
 
 What revisions 228 and 236 had left open for want of a program on the machine.

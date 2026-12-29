@@ -358,6 +358,29 @@ test "permissions: what an ordinary user is refused, operation by operation" {
     }.body, quiet);
 }
 
+test "permissions: a hard link to another's file, by its bits" {
+    // Measured on Linux 6.18 (revision 239).
+    try check(struct {
+        fn body(env: *Env) !void {
+            try env.setFileAttrs("/", .{ .mode = 0o777, .uid = 2, .gid = 2 });
+            env.setUser(.{ .uid = 2, .gid = 2 });
+            for ([_]struct { u12, bool }{
+                .{ 0o777, true },   .{ 0o666, true },   .{ 0o2767, true },
+                .{ 0o2777, false }, .{ 0o4777, false }, .{ 0o4666, false },
+                .{ 0o755, false },
+            }, 0..) |case, i| {
+                var buf: [2][8]u8 = undefined;
+                const file = try std.fmt.bufPrint(&buf[0], "f{d}", .{i});
+                const other = try std.fmt.bufPrint(&buf[1], "l{d}", .{i});
+                try write(env, file, "x");
+                try env.setFileAttrs(file, .{ .mode = case[0], .uid = 1, .gid = 1 });
+                const linked = env.dir.hardLink(file, env.dir, other, env.io, .{});
+                if (case[1]) try linked else try testing.expectError(error.PermissionDenied, linked);
+            }
+        }
+    }.body, quiet);
+}
+
 test "permissions: a planted link in a shared directory is not followed" {
     try check(struct {
         fn body(env: *Env) !void {
@@ -382,6 +405,18 @@ test "permissions: a planted link in a shared directory is not followed" {
             try write(env, "tmp/back", "z");
             const f = try env.dir.openFile(env.io, "tmp/other", .{ .mode = .read_write });
             f.close(env.io);
+            // On the way to something else theirs is followed: Linux asks
+            // only of the link a path ends in (as measured, revision 239).
+            try env.dir.createDir(env.io, "home", .default_dir);
+            env.setUser(.{ .uid = 2, .gid = 2 });
+            try env.dir.symLink(env.io, "../home", "tmp/way", .{});
+            env.setUser(.{});
+            try write(env, "tmp/way/a", "1");
+            try env.dir.access(env.io, "tmp/way/a", .{});
+            try env.dir.createDirPath(env.io, "tmp/way/b/c");
+            try env.dir.rename("tmp/way/a", env.dir, "home/d", env.io);
+            try testing.expectError(error.AccessDenied, env.dir.access(env.io, "tmp/way", .{}));
+            try testing.expectError(error.AccessDenied, env.dir.access(env.io, "tmp/way/", .{}));
         }
     }.body, quiet);
 }
